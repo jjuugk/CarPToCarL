@@ -44,6 +44,9 @@ object MediaSessionFallback {
     @Volatile
     private var announcedPkg: String? = null
 
+    /** 黏性选台：与通知监听器一致，列表重排时优先保持上次选中的会话。 */
+    private var preferredToken: android.media.session.MediaSession.Token? = null
+
     /**
      * 连续「服务未连上」的轮数。
      *
@@ -117,9 +120,16 @@ object MediaSessionFallback {
         // 剔除本应用自己的保活会话（同服务的 activeSessions 口径，别把自己的
         // 「车机音频直通」当成用户正在听的东西）
         val others = controllers.filterNot { it.packageName == context.packageName }
+        val previous = others.firstOrNull { it.sessionToken == preferredToken }
         val picked =
-            others.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
-                ?: others.firstOrNull { it.metadata != null }
+            when {
+                previous?.playbackState?.state == PlaybackState.STATE_PLAYING -> previous
+                else ->
+                    others.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                        ?: previous
+                        ?: others.firstOrNull { it.metadata != null }
+            }
+        preferredToken = picked?.sessionToken
         MediaSessionsState.accessGranted = true
         MediaSessionsState.activeController = picked
         if (picked == null) {

@@ -47,6 +47,7 @@ import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.ArtworkDedupe
+import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
 import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
@@ -137,6 +138,11 @@ private const val ARTWORK_MAX_EDGE = 500
 
 /** 封面 JPEG 质量：500px + 85 通常 20~40KB。 */
 private const val ARTWORK_QUALITY = 85
+
+/** 封面协议 v2（默认关）的图像上限：600px / 256KB / 质量阶梯 82→70→58→46。 */
+private const val ARTWORK_V2_MAX_EDGE = 600
+private const val ARTWORK_V2_MAX_BYTES = 256 * 1024
+private val ARTWORK_V2_QUALITY_STEPS = listOf(82, 70, 58, 46)
 
 /**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
@@ -514,6 +520,9 @@ object SessionController {
         CarLifeHijack.navigationNowPlayingEnabled = DisplayPrefs.navigationNowPlaying(context)
         // AMcar 式车机麦桥：默认关；偏好在这里读一次，关闭时报文逐字不变。
         AmcarMicUplinkOption.load(context.applicationContext)
+        // 封面协议 v2：默认关；打开才启用 SUCCESS 回发 / 15ms 分片泵 / 450ms 心跳等
+        // 尚未实车逐项验证的行为，关闭时已通车型报文逐字节不变。
+        ArtworkProtocolOption.load(context.applicationContext)
         // 高德数据源：开关打开才绑定（不打开就不碰高德的私有服务，连包都懒得查）。
         AmapNaviSource.configure(context.applicationContext, ::appendLog)
         AmapNaviSource.setEnabled(context.applicationContext, DisplayPrefs.amapNaviSource(context))
@@ -1256,12 +1265,20 @@ object SessionController {
      */
     @Synchronized
     private fun ensureArtwork(key: String): Int? {
-        if (key == artworkKey) return artworkId.takeIf { it != 0 && artworkBytes != null }
         val bytes =
             encodedArtworkForCurrent()
                 .onFailure { appendLog("ART: 封面编码异常 - ${it.message}") }
                 .getOrNull()
-        artworkKey = key
+        // v2：键里带上内容哈希——同歌换了封面图也能识别，不必靠位图实例身份。
+        // 关掉时键就是原来的字符串，逐字节行为不变。
+        val effectiveKey =
+            if (ArtworkProtocolOption.enabled && bytes != null && bytes.isNotEmpty()) {
+                "$key|sha256:${sha256Hex(bytes)}"
+            } else {
+                key
+            }
+        if (effectiveKey == artworkKey) return artworkId.takeIf { it != 0 && artworkBytes != null }
+        artworkKey = effectiveKey
         if (bytes == null || bytes.isEmpty()) {
             artworkBytes = null
             artworkId = 0
@@ -1312,11 +1329,46 @@ object SessionController {
      */
     private fun encodeArtwork(): ByteArray? {
         val art = MediaSessionsState.nowPlaying?.art ?: return null
-        val scaled = scaleArtworkForCar(art)
-        val out = java.io.ByteArrayOutputStream()
-        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, ARTWORK_QUALITY, out)
-        return out.toByteArray()
+        if (!ArtworkProtocolOption.enabled) {
+            val scaled = scaleArtworkForCar(art)
+            val out = java.io.ByteArrayOutputStream()
+            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, ARTWORK_QUALITY, out)
+            return out.toByteArray()
+        }
+        // v2：中心正方形裁剪 + ≤600×600 + 有界质量阶梯（82→70→58→46），
+        // 任一级落在 256KB 内即收工；全超则放弃这张图。
+        val source =
+            if (art.config == android.graphics.Bitmap.Config.HARDWARE) {
+                art.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+            } else {
+                art
+            }
+        val square = centerSquare(source)
+        val scaled = scaleArtworkForCar(square, ARTWORK_V2_MAX_EDGE)
+        for (quality in ARTWORK_V2_QUALITY_STEPS) {
+            val out = java.io.ByteArrayOutputStream()
+            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, out)
+            val bytes = out.toByteArray()
+            if (bytes.size <= ARTWORK_V2_MAX_BYTES || quality == ARTWORK_V2_QUALITY_STEPS.last()) {
+                return bytes.takeIf { it.size <= ARTWORK_V2_MAX_BYTES }
+            }
+        }
+        return null
     }
+
+    /** 中心正方形裁剪；返回的可能是入参本身（已经是正方形时）。 */
+    private fun centerSquare(src: android.graphics.Bitmap): android.graphics.Bitmap {
+        val side = minOf(src.width, src.height)
+        if (src.width == side && src.height == side) return src
+        val left = (src.width - side) / 2
+        val top = (src.height - side) / 2
+        return android.graphics.Bitmap.createBitmap(src, left, top, side, side)
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it) }
 
     /**
      * 缩到最长边 [ARTWORK_MAX_EDGE]。
@@ -1324,10 +1376,16 @@ object SessionController {
      * 返回的 Bitmap **可能与入参是同一个**（本来就够小），所以调用方不许 recycle —
      * 那张图是 [MediaSessionsState] 与界面共用的，回收会让音乐卡片直接崩。
      */
-    private fun scaleArtworkForCar(src: android.graphics.Bitmap): android.graphics.Bitmap {
+    private fun scaleArtworkForCar(src: android.graphics.Bitmap): android.graphics.Bitmap =
+        scaleArtworkForCar(src, ARTWORK_MAX_EDGE)
+
+    private fun scaleArtworkForCar(
+        src: android.graphics.Bitmap,
+        maxEdge: Int,
+    ): android.graphics.Bitmap {
         val longest = maxOf(src.width, src.height)
-        if (longest <= ARTWORK_MAX_EDGE) return src
-        val ratio = ARTWORK_MAX_EDGE.toFloat() / longest
+        if (longest <= maxEdge) return src
+        val ratio = maxEdge.toFloat() / longest
         val width = (src.width * ratio).toInt().coerceAtLeast(1)
         val height = (src.height * ratio).toInt().coerceAtLeast(1)
         return android.graphics.Bitmap.createScaledBitmap(src, width, height, true)

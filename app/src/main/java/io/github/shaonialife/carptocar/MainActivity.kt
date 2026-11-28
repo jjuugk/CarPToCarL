@@ -38,6 +38,7 @@ import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
 import io.github.shaonialife.carptocar.audio.AudioRatePreference
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioQueueOption
+import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
 import io.github.shaonialife.carptocar.session.VideoReadyGateOption
@@ -2030,6 +2031,20 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.btnAmapDiagnose).setOnClickListener {
             showAmapDiagnoseDialog(ctx)
+        }
+
+        // 封面协议增强（实验，默认关）：开/关即时生效，不需要重连
+        val artworkV2Switch = findViewById<SwitchCompat>(R.id.switchArtworkProtocolV2)
+        artworkV2Switch.isChecked = ArtworkProtocolOption.enabled
+        artworkV2Switch.setOnCheckedChangeListener { _, checked ->
+            ArtworkProtocolOption.setEnabled(ctx, checked)
+            snack(
+                if (checked) {
+                    "已开启：封面 SUCCESS 回发 / 暂停续传 / 15ms 分片泵 / 450ms 心跳（实验）"
+                } else {
+                    "已关闭：封面链路回到已通车型逐字节不变的旧路径"
+                },
+            )
         }
 
         // 「转向箭头加深色底」：默认关。只影响媒体卡片里箭头那几张字节的编码方式，

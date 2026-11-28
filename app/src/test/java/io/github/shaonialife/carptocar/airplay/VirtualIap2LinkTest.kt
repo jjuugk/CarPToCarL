@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.airplay
 
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
+import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer
@@ -51,10 +52,13 @@ class VirtualIap2LinkTest {
         controlChannelEnabled: Boolean = true,
         deviceUuid: String? = null,
     ) {
-        val controlSent = ArrayList<ByteArray>()
-        val allControl = ArrayList<ByteArray>()
+        val controlSent = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
+        val allControl = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
         val eventSent = ArrayList<ByteArray>()
-        val logs = ArrayList<String>()
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+
+        /** v2 分片泵是独立线程，读日志必须先拿快照。 */
+        fun snapshotLogs(): List<String> = synchronized(logs) { logs.toList() }
         val car = Iap2LinkEngine()
         /** 可变歌名源：测试「订阅先于歌名」「内容变化」两条路径。 */
         var nowPlaying: CarPlayNowPlaying? = null
@@ -97,9 +101,16 @@ class VirtualIap2LinkTest {
 
         /** 手机→车机：把控制通道出站字节喂回车机引擎。 */
         fun linkToCar() {
-            while (controlSent.isNotEmpty()) {
-                val batch = controlSent.toList()
-                controlSent.clear()
+            while (true) {
+                var empty = false
+                val batch =
+                    synchronized(controlSent) {
+                        empty = controlSent.isEmpty()
+                        val copy = controlSent.toList()
+                        controlSent.clear()
+                        copy
+                    }
+                if (empty) break
                 batch.forEach { car.feed(it, now) }
             }
         }
@@ -184,7 +195,8 @@ class VirtualIap2LinkTest {
          *  不是 CSM，共用有状态解析器会污染后续帧的边界。 */
         fun controlFrames(): List<Pair<ByteArray, Int>> {
             val out = ArrayList<Pair<ByteArray, Int>>()
-            for (chunk in allControl) {
+            val snapshot = synchronized(allControl) { allControl.toList() }
+            for (chunk in snapshot) {
                 splitLinkFrames(chunk).forEach { payload ->
                     Iap2Csm.Parser().offer(payload).forEach { frame ->
                         out.add(payload to frame.messageId)
@@ -1276,5 +1288,166 @@ class VirtualIap2LinkTest {
         val last = h.lastRawFrameOf(0x5001)!!
         assertEquals("普通歌名", nowPlayingText(last, 0, 0x0001))
         assertEquals("歌手", nowPlayingText(last, 0, 0x000C))
+    }
+
+    @Test
+    fun v2HeartbeatCarriesPlaybackOnly() {
+        Iap2ArtworkSupport.reset()
+        ArtworkProtocolOption.setEnabledForTest(true)
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.nowPlaying = song("心跳测试").copy(artworkId = 51)
+            h.artwork = mapOf(51 to byteArrayOf(1, 2, 3))
+            h.carSends(0x5000)
+            h.settle()
+            val before = h.controlFrames().count { it.second == 0x5001 }
+            h.clock += VirtualIap2Link.ARTWORK_HEARTBEAT_MILLIS
+            h.tick()
+            h.exchange()
+            val frames = h.controlFrames().filter { it.second == 0x5001 }
+            assertTrue("450ms 后应多出一帧心跳", frames.size > before)
+            val groups = Iap2Csm.parseParams(frames.last().first.copyOfRange(6, frames.last().first.size)).map { it.id }
+            assertEquals("心跳只能带 playback 组，绝不能带 media 组/0x001A", listOf(1), groups)
+        } finally {
+            ArtworkProtocolOption.setEnabledForTest(false)
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun v2SuccessReplyAndPauseResume() {
+        Iap2ArtworkSupport.reset()
+        ArtworkProtocolOption.setEnabledForTest(true)
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(61 to ByteArray(4_000) { (it % 251).toByte() })
+            h.nowPlaying = song("v2 封面").copy(artworkId = 61)
+            h.carSends(0x5000)
+            h.carSendsFileTransfer(byteArrayOf(61, Iap2ArtworkTransfer.CMD_START.toByte()))
+            assertTrue("v2 应启用分片泵", h.snapshotLogs().any { "v2 分片泵" in it })
+
+            h.carSendsFileTransfer(byteArrayOf(61, Iap2ArtworkTransfer.CMD_PAUSE.toByte()))
+            assertTrue("FT_PAUSE 必须记录 offset", h.snapshotLogs().any { "收到 FT_PAUSE——停在 offset=" in it })
+            h.carSendsFileTransfer(byteArrayOf(61, Iap2ArtworkTransfer.CMD_START.toByte()))
+            assertTrue("FT_START 必须从原 offset 续传", h.snapshotLogs().any { "从 offset=" in it && "续传" in it })
+
+            h.carSendsFileTransfer(byteArrayOf(61, Iap2ArtworkTransfer.CMD_SUCCESS.toByte()))
+            assertTrue("v2 必须回发 FT_SUCCESS 完成握手", h.snapshotLogs().any { "回发 FT_SUCCESS" in it })
+            h.link.close()
+        } finally {
+            ArtworkProtocolOption.setEnabledForTest(false)
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun switchingArtworkDropsPreviouslyQueuedChunksBeforeCancel() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork =
+                mapOf(
+                    1 to ByteArray(4_500) { (it % 251).toByte() },
+                    2 to byteArrayOf(9),
+                )
+            h.nowPlaying = song("第一首").copy(artworkId = 1)
+            h.carSends(0x5000)
+            h.carSendsFileTransfer(byteArrayOf(1, Iap2ArtworkTransfer.CMD_START.toByte()))
+            assertTrue("旧封面应已收到 START 并开始排队", h.logs.any { "封面传输 START id=1" in it })
+
+            h.nowPlaying = song("第二首").copy(artworkId = 2)
+            assertTrue(h.link.pushNowPlaying())
+            repeat(2) {
+                h.tick()
+                h.exchange()
+            }
+
+            // 字节序由 supersedingPendingArtworkCancelsPreviousSetupBeforeSendingNext 覆盖；
+            // 这里验证「先撤队列再排 CANCEL」的状态机顺序。
+            val dropIndex = h.logs.indexOfFirst { "撤回" in it && "id=1" in it }
+            val cancelIndex = h.logs.indexOfFirst { "封面传输 CANCEL id=1" in it }
+            val setupIndex = h.logs.indexOfFirst { "封面传输 SETUP id=2" in it }
+            assertTrue("切歌必须先撤回旧 id 的排队分块", dropIndex >= 0)
+            assertTrue("撤回后要给旧 id 发 CANCEL", cancelIndex > dropIndex)
+            assertTrue("新 id 的 SETUP 要在 CANCEL 之后", setupIndex > cancelIndex)
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun stopNowPlayingUpdatesCancelsArtworkAndStopsPolling() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(7 to ByteArray(3_000) { (it % 251).toByte() })
+            h.nowPlaying = song("订阅中").copy(artworkId = 7)
+            h.carSends(0x5000)
+            h.settle()
+            assertTrue("订阅后应发起封面传输", h.logs.any { "封面传输 SETUP id=7" in it })
+
+            h.carSends(0x5002)
+            assertTrue("退订必须取消在途封面", h.logs.any { "0x5002 退订——取消在途封面 id=7" in it })
+            val before = h.controlFrames().count { it.second == 0x5001 }
+            h.clock += 5_000
+            repeat(5) {
+                h.tick()
+                h.exchange()
+            }
+            assertEquals("退订后不得再推 0x5001", before, h.controlFrames().count { it.second == 0x5001 })
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun artworkIdleTimeoutOnlyInvalidatesCurrentId() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(31 to byteArrayOf(1), 32 to byteArrayOf(2))
+            h.nowPlaying = song("第一首").copy(artworkId = 31)
+            h.carSends(0x5000)
+            h.settle()
+
+            h.clock += VirtualIap2Link.ARTWORK_IDLE_TIMEOUT_MILLIS
+            h.tick()
+            assertTrue("空闲超时只作废当前 id", h.logs.any { "封面 id=31 失败" in it })
+            assertFalse("不得再全局关掉封面", Iap2ArtworkSupport.unsupported)
+
+            h.nowPlaying = song("第二首").copy(artworkId = 32)
+            assertTrue(h.link.pushNowPlaying())
+            h.tick()
+            h.settle()
+            assertTrue("下一首歌的新 id 必须照常发起传输", h.logs.any { "封面传输 SETUP id=32" in it })
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun artworkTotalTimeoutAfterStartWithoutSuccess() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(41 to ByteArray(3_000) { (it % 251).toByte() })
+            h.nowPlaying = song("等待 SUCCESS").copy(artworkId = 41)
+            h.carSends(0x5000)
+            h.carSendsFileTransfer(byteArrayOf(41, Iap2ArtworkTransfer.CMD_START.toByte()))
+            h.clock += VirtualIap2Link.ARTWORK_TOTAL_TIMEOUT_MILLIS
+            h.tick()
+            assertTrue(
+                "START 后 SUCCESS 不来必须有总超时兜底：actual=${h.logs.filter { "封面" in it }}",
+                h.logs.any { "封面 id=41 失败" in it && "没有 SUCCESS" in it },
+            )
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
     }
 }

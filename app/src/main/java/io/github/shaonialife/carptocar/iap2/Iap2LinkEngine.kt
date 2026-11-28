@@ -643,6 +643,27 @@ class Iap2LinkEngine(
         }
     }
 
+    /**
+     * 对端 SYN 声明的单个链路帧能承载的最大载荷字节数。
+     *
+     * 封面分片必须再扣掉 2B `[transferId][flags]`，并封顶 1800B（外部规范 v2），
+     * 但只有开关打开时才参与分片计算——老车机固定 2000B 的字节路径不动。
+     */
+    fun maxFilePayload(): Int = ((peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1).coerceAtLeast(0)
+
+    /**
+     * 分片泵发送前的背压门：链路 NORMAL、无排队帧、在途未确认控制帧未满窗。
+     *
+     * 满窗时让路给控制帧（0x5000/0x5001/媒体键），避免一张图把车机控制面堵死。
+     */
+    fun canSendFileNow(): Boolean {
+        if (state != State.NORMAL || sendBacklog.isNotEmpty()) return false
+        val peer = peerSynchronization ?: return true
+        if (peer.maxRetransmissions <= 0) return true
+        val last = lastSentAcknowledged ?: return true
+        return sequenceDistance(sentSequence, last) < effectiveSendWindow(peer)
+    }
+
     // ---- 接收解析 ----
 
     private fun parseAvailable(nowMillis: Long): Boolean {
