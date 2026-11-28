@@ -2,8 +2,12 @@ package io.github.shaonialife.carptocar
 
 import android.content.Context
 import android.view.KeyEvent
+import io.github.shaonialife.carptocar.amap.AmapNaviEmission
+import io.github.shaonialife.carptocar.amap.AmapNaviSource
+import io.github.shaonialife.carptocar.amap.brief
 import io.github.shaonialife.carptocar.airplay.AirPlayClient
 import io.github.shaonialife.carptocar.airplay.AirPlayResourceState
+import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.CarPlayAudioIntent
 import io.github.shaonialife.carptocar.airplay.CarPlayResourceStreams
 import io.github.shaonialife.carptocar.airplay.FreshAuthPolicy
@@ -13,27 +17,33 @@ import io.github.shaonialife.carptocar.airplay.PairingMemory
 import io.github.shaonialife.carptocar.airplay.PostRecordWatch
 import io.github.shaonialife.carptocar.airplay.StreamOrderMemory
 import io.github.shaonialife.carptocar.airplay.VirtualIap2Link
+import io.github.shaonialife.carptocar.audio.AmcarCarMicReceiver
+import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioProfile
 import io.github.shaonialife.carptocar.audio.AudioProfileMemory
+import io.github.shaonialife.carptocar.audio.AudioQueueOption
 import io.github.shaonialife.carptocar.audio.AudioSender
 import io.github.shaonialife.carptocar.audio.AudioTuning
 import io.github.shaonialife.carptocar.audio.MicUplink
-import io.github.shaonialife.carptocar.audio.NavAudioRoute
+import io.github.shaonialife.carptocar.audio.NavigationDucking
 import io.github.shaonialife.carptocar.airplay.AirPlaySessionPolicy
+import io.github.shaonialife.carptocar.bt.AudioGuardGate
+import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.BtSessionGate
 import io.github.shaonialife.carptocar.bt.Iap2BluetoothClient
 import io.github.shaonialife.carptocar.bt.Iap2BluetoothServer
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
-import io.github.shaonialife.carptocar.capture.HiddenDisplaySource
 import io.github.shaonialife.carptocar.carlife.CarGpsFix
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeMediaInfo
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol
+import io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide
 import io.github.shaonialife.carptocar.carlife.LyricLines
+import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
+import io.github.shaonialife.carptocar.carlife.AmcarMicWriter
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
-import io.github.shaonialife.carptocar.carlife.VoiceKeyGesture
 import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.ArtworkDedupe
@@ -41,22 +51,28 @@ import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
 import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
+import io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
+import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.iap2.NavRefreshGate
 import io.github.shaonialife.carptocar.iap2.NmeaAssembler
 import io.github.shaonialife.carptocar.iap2.NmeaLocation
 import io.github.shaonialife.carptocar.iap2.NowPlayingSourcePolicy
 import io.github.shaonialife.carptocar.iap2.ReceiverProfile
 import io.github.shaonialife.carptocar.input.ConsumerKeys
 import io.github.shaonialife.carptocar.input.HidDescriptorSummary
+import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.input.KnobReports
 import io.github.shaonialife.carptocar.input.KnobRouter
 import io.github.shaonialife.carptocar.input.MediaKeyRoute
 import io.github.shaonialife.carptocar.input.TouchReports
 import io.github.shaonialife.carptocar.input.TouchRouter
-import io.github.shaonialife.carptocar.launcher.VirtualLauncher
-import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
+import io.github.shaonialife.carptocar.media.MediaSessionFallback
 import io.github.shaonialife.carptocar.media.MediaSessionsState
+import io.github.shaonialife.carptocar.media.NavigationDisplay
+import io.github.shaonialife.carptocar.media.NavigationIcon
+import io.github.shaonialife.carptocar.media.NavigationNowPlaying
 import io.github.shaonialife.carptocar.media.NotificationAccess
 import io.github.shaonialife.carptocar.net.AirPlayFeatures
 import io.github.shaonialife.carptocar.net.CarNetworkReadiness
@@ -64,21 +80,33 @@ import io.github.shaonialife.carptocar.net.CarPlayCtrlAdvertiser
 import io.github.shaonialife.carptocar.net.CarPlayServiceBrowser
 import io.github.shaonialife.carptocar.net.EndpointHosts
 import io.github.shaonialife.carptocar.net.HotspotHint
+import io.github.shaonialife.carptocar.net.NetworkMemory
 import io.github.shaonialife.carptocar.net.NetworkReusePolicy
 import io.github.shaonialife.carptocar.net.SilentJoinPolicy
 import io.github.shaonialife.carptocar.net.WifiCarPlayConnector
 import io.github.shaonialife.carptocar.net.WifiJoinGate
 import io.github.shaonialife.carptocar.net.WifiLinkWatchdog
 import io.github.shaonialife.carptocar.net.WifiSavedNetworks
+import io.github.shaonialife.carptocar.protocol.Capability
+import io.github.shaonialife.carptocar.protocol.CarLifeModule
+import io.github.shaonialife.carptocar.protocol.CarPlayModule
+import io.github.shaonialife.carptocar.protocol.Delivery
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
+import io.github.shaonialife.carptocar.protocol.ProtocolEvent
 import io.github.shaonialife.carptocar.protocol.ProtocolGeneration
+import io.github.shaonialife.carptocar.protocol.ProtocolId
+import io.github.shaonialife.carptocar.protocol.ProtocolRegistry
 import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.service.ProcFreeze
 import io.github.shaonialife.carptocar.session.AppStateReporter
 import io.github.shaonialife.carptocar.session.AsyncSessionStop
+import io.github.shaonialife.carptocar.session.CarNightMode
 import io.github.shaonialife.carptocar.session.ConnectionPreflight
+import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
+import io.github.shaonialife.carptocar.session.ReconnectGate
 import io.github.shaonialife.carptocar.session.SessionAttemptGate
-import io.github.shaonialife.carptocar.ui.ScreenDimmer
+import io.github.shaonialife.carptocar.session.VideoReadyGateOption
+import io.github.shaonialife.carptocar.session.VoiceSessionGate
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.ConnectBudget
 import io.github.shaonialife.carptocar.util.ConnectStage
@@ -93,6 +121,8 @@ import io.github.shaonialife.carptocar.video.VideoSender
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.Timer
+import java.util.TimerTask
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -169,6 +199,13 @@ object SessionController {
      */
     private const val PROBE_INTERVAL_MS = 30_000L
 
+    /**
+     * CarLife 导航引导心跳周期。DiPlay `BydHudRouteState.STALE_ROUTE_NS` 是 30s，
+     * 取 10s 留 3 倍余量：即使某一拍被主线程卡顿/链路忙吞掉，也还有下一拍兜住，
+     * 不会在 CarLife 引擎静默期把 HUD 引导误判成「导航结束」清空。
+     */
+    private const val ROUTE_GUIDANCE_HEARTBEAT_MS = 10_000L
+
     /** 一次探测等 `_airplay._tcp` 的时长；局域网内 Bonjour 应答通常 <500ms。 */
     private const val PROBE_TIMEOUT_MS = 8_000L
 
@@ -182,8 +219,10 @@ object SessionController {
      * `joinCarWifiSpecifier` 会一直失败）。配套开关是
      * `onCarPlayEndpoint(..., onCurrentWifi = true)`：告诉交接流程「网络已经绑好了，
      * 别再走加入热点那一段」。
+     *
+     * 值来自 [NetworkMemory]（那边用它判断「合成端点不能进复用记忆」），单一来源。
      */
-    private const val CURRENT_WIFI_LABEL = "(当前WiFi)"
+    private const val CURRENT_WIFI_LABEL = NetworkMemory.CURRENT_WIFI_LABEL
 
     /**
      * 等车机 ctrl 邀请的上限（事件驱动，收到即走）。
@@ -310,6 +349,14 @@ object SessionController {
     private const val MIC_UPLINK_ENABLED = true
 
     /**
+     * 导航播报独立流的 `audioType`（1.2.72 起固定，不提供设置项）。
+     *
+     * 与 101 AltAudio 配对：真 CarPlay 的导航提示音就走 `type=101 + audioType=default`，
+     * 车机自己当提示音处理（要不要压低媒体由它决定）。混音器已删，这条流是导航唯一的出路。
+     */
+    private const val NAV_AUDIO_TYPE = "default"
+
+    /**
      * 「音频流在 RECORD 之后加入会话」时，是否补发一次 RECORD 把它纳入会话。
      *
      * 标准 AirPlay 语义要求补（1.0.x 起一直如此；2026-10-17 奥迪实测：不补则音频包在发、
@@ -404,26 +451,16 @@ object SessionController {
     private const val WIFI_JOIN_DEDUPE_MS = 5_000L
 
     /**
-     * 建链失败后的自动重试退避（毫秒）。
+     * 自动重连的唯一预算与互斥（建链失败 / 解冻恢复共用）。
      *
-     * 车机侧会话残留时立刻重连必然失败（对方还没清干净旧会话），等它一拍才有机会：
      * 3s 覆盖「刚被拆、马上能重进」，10s 覆盖「车机重启 AirPlay 服务」，30s 覆盖
-     * 「上一轮被硬断后 TCP 端口彻底关掉再开」。三次用完还在失败就是车机侧真坏了
-     * （2026-11-02 MBUX：SETUP 回 200 却 7ms 后 FIN），继续怼只会刷屏。
-     */
-    private val CONNECT_RETRY_BACKOFF_MS = longArrayOf(3_000L, 10_000L, 30_000L)
-
-    /**
-     * 建链失败自动重试的互斥 + 序号。
+     * 「端口彻底关掉再开」；三次用完还在失败就是车机侧真坏了（2026-11-02 MBUX：
+     * SETUP 回 200 却 7ms 后 FIN），继续怼只会刷屏并把 CarLife 引擎反复踢下线。
      *
-     * [retryGeneration] 是「这一轮重试还算不算数」的令牌：车机 ctrl 邀请到达时
-     * 会把它 +1 并立刻另起一轮，挂在退避睡眠里的旧线程醒来后发现令牌变了就安静退出，
-     * 不会叠出两轮并行交接（两轮同时配对必然互相 retireSession）。
+     * 以前解冻恢复另有一套 3/6/12/24 秒循环，与本预算叠加成每 10~20 秒一轮的
+     * 重连风暴（MGU-81 日志 17:43~17:47）；现在两个触发源都走 [ReconnectGate]。
      */
-    private val connectRetryLock = Any()
-    private var connectRetryScheduled = false
-    private var connectRetryAttempt = 0
-    private var connectRetryGeneration = 0
+    private val reconnectGate = ReconnectGate(log = { line -> appendLog(line) })
 
     /**
      * 「复用网络 ≠ 复用认证」：同一接收端连续两轮没建立起会话，下一轮强制重做认证。
@@ -448,22 +485,50 @@ object SessionController {
     private var streamingInviteCount = 0
     private var lastStreamingInviteAt = 0L
 
+    /** 只打一次的日志闸：高德接管与「车机不收 0x52xx」各一条，避免每秒刷屏。 */
+    private var amapReplacingLogged = false
+    private var amapBlockedLogged = false
+
+    /** `0x5201` 的 `0x13` 来源名：让车机与本机日志都能分辨这条诱导是谁给的。 */
+    private const val AMAP_NAVI_SOURCE_NAME = "高德地图"
+
     init {
         CarLifeHijack.onSourceAudioPlayback = ::onSourceAudioPlayback
+        // 引擎断开 → 同步清 HUD 的回调必须**进程级常驻**：
+        // 以前它挂在 installNowPlayingBridge() 里，那里有 nowPlayingBridgeInstalled
+        // 幂等锁（只在 ensure() 跑一次），而 retireSessionResources() 每轮配对起步
+        // 都会把回调置 null，结果本轮引擎真断开时上层根本收不到事件（2026-11-22
+        // 实装日志：只有 CarLifeHijack 的「控制通道断开」，没有 SessionController
+        // 的 EVENT 行，clear 帧没发、10s 心跳还在跑）。这里改成 init 里注册一次，
+        // retire 不再摘；跨轮误触发由回调内的 isSessionRunning()/活跃导航守卫挡住。
+        CarLifeHijack.onNaviSourceDisconnected = ::onCarLifeNavSourceDisconnected
+        // 高德 linksdk 数据源（设置里的「使用手机高德地图获取导航数据」）同样是进程级：
+        // 开关打开时它**替换** CarLife 0x10030 成为唯一的仪表导航数据源。
+        AmapNaviSource.onEmission = ::onAmapNaviEmission
     }
 
     /** Activity onCreate 时调用：登记 applicationContext 并创建会话对象（幂等）。 */
     fun ensure(context: Context) {
         appContext = context.applicationContext
         ensureSessionObjects(context.applicationContext)
-        // 横屏兼容写入失败的原因（user build 限制 / shell 无权限）只有这里能落盘：
-        // 车机侧设置面板的 toast 只给用户看，排查需要日志。
-        AppOrientationCompat.diagSink = ::appendLog
+        CarLifeHijack.navigationNowPlayingEnabled = DisplayPrefs.navigationNowPlaying(context)
+        // AMcar 式车机麦桥：默认关；偏好在这里读一次，关闭时报文逐字不变。
+        AmcarMicUplinkOption.load(context.applicationContext)
+        // 高德数据源：开关打开才绑定（不打开就不碰高德的私有服务，连包都懒得查）。
+        AmapNaviSource.configure(context.applicationContext, ::appendLog)
+        AmapNaviSource.setEnabled(context.applicationContext, DisplayPrefs.amapNaviSource(context))
         // 主线程调用 shell 的告警（历史上两次真机 ANR 都源于此；HKS 下 logcat 不可读）
         SysShell.violationSink = ::appendLog
         installNowPlayingBridge()
         installAppStateBridge()
+        installProtocolModules()
         startMediaWatchdog()
+        // 音频自愈：音频流被 stop 掉（发包失败/收尾没建回来）后自动重建，
+        // 不必等用户手动「重启一次」或整轮重连（2026-11-21 实车：断一次就永久没声音）
+        startAudioSelfHealWatchdog()
+        // 监听器没被系统绑上时的兜底（荣耀常态）：自己枚举会话，
+        // 媒体键直投不再依赖「服务是否被绑上」。
+        MediaSessionFallback.start(context.applicationContext, ::appendLog)
         // 「车机只认苹果设备」兼容模式（默认开，2026-11-08 起）：App 一起来就挂上
         // 占位 SDP 并常开监听——车机是在 discovery/配对阶段就把设备判成「不支持
         // Apple CarPlay」的，等用户点「启动连接」才注册已经晚了。
@@ -504,16 +569,26 @@ object SessionController {
                 val context = appContext ?: continue
                 attempts++
                 NotificationAccess.requestSystemRebind(context, ::appendLog)
-                // requestRebind 在部分 ROM（荣耀 MagicOS 实测）不生效：系统只认
-                // 「通知使用权」设置页里的手动关→开。3 次（≈24s）仍没绑上就明说，
-                // 免得用户对着没有歌名的车机猜。
+                // requestRebind 在荣耀 MagicOS 上不生效（实测：只写日志、系统不动）。
+                // 再补一次「组件开关」——它等价于重装 APK 触发的 PACKAGE_CHANGED 重绑，
+                // 且改自己的组件不需要任何权限。两招都无效时由 MediaSessionFallback
+                // 顶着，用户不需要去设置页手动关开。
+                if (attempts == 2) NotificationAccess.toggleComponentForRebind(context, ::appendLog)
+                // 3 次（≈24s）仍没绑上：兜底在出数据就只在日志里说明，不再要求用户操作。
                 if (!hinted && attempts >= 3) {
                     hinted = true
                     appendLog(
-                        "MEDIA: ⚠ 通知使用权已授权但系统始终没绑定监听器——" +
-                            "请到「设置 → 通知使用权」把本应用关掉再打开一次（车机歌名依赖它）",
+                        if (MediaSessionFallback.isWorking) {
+                            "MEDIA: 通知监听器未被系统绑定——已由会话轮询兜底接管" +
+                                "（媒体键/播放状态正常，封面可能缺失）"
+                        } else {
+                            "MEDIA: 通知监听器未被系统绑定，兜底轮询也没拿到会话——" +
+                                "请到「设置 → 通知使用权」把本应用关掉再打开一次"
+                        },
                     )
-                    uiHintSink?.invoke("车机歌名不显示：请到「设置 → 通知使用权」把本应用关掉再打开")
+                    if (!MediaSessionFallback.isWorking) {
+                        uiHintSink?.invoke("车机歌名不显示：请到「设置 → 通知使用权」把本应用关掉再打开")
+                    }
                 }
             }
         }, "media-watchdog").apply { isDaemon = true }.start()
@@ -545,6 +620,54 @@ object SessionController {
         appStateBridgeInstalled = true
         CarLifeHijack.onVoiceSession = { active -> appStateReporter.onEngineVoice(active) }
         CarLifeHijack.onSpeechAudio = { appStateReporter.onSpeechAudio() }
+        // AMcar 车机麦桥：引擎 0x10024/0x10023 才会走到这里，默认无消费者时是空操作。
+        CarLifeHijack.onCarMicRequest = { active -> onCarMicRequest(active) }
+    }
+
+    /** 协议门面是否已装配进聚合层（幂等）。 */
+    private var protocolModulesInstalled = false
+
+    /**
+     * 把两个协议门面注册进 [ProtocolRegistry]（幂等，见 [ensure]）。
+     *
+     * 这是「按协议分模块 + 统一聚合」的接线点：门面不持有状态，能力声明是静态的，
+     * 真实动作全部委托回本类已有函数，所以装配前后**行为等价**——
+     * 变的只是入口：手写的三段式变成「按 [Capability] 路由」。
+     *
+     * 已收口：媒体键（→ [consumeMediaKeyByCar]）、语音键（→ [sendVoiceHardKey]）、
+     * 触摸（→ `CarLifeHijack.handleTouch`）、播放意图（→ [applyPlaybackIntent]）。
+     * 共同点：上游状态机（`VoiceKeyRouter` 的边沿判定与 PTT 收尾、`TouchRouter` 的槽位分流、
+     * `AudioIntent` 的周期登记）都留在原处，只把**判定完的动作**投出来，所以换入口不改时序。
+     *
+     * **刻意不接：GPS。** `CarGpsFix` 是 CarLife 协议的单位约定（度 / 0.1 米 / 0.01 km/h），
+     * 且只有 CarLife 一个消费者。做成通用事件只有两条路：把 CarLife 的单位搬进聚合层
+     * （让 protocol 认识 0x18010 的编码约定），或者砍掉 DOP / 卫星数 / UTC 时分秒
+     * （引擎会拿到半份快照）。两条都比现状差，所以这条留在 `onCarLocation` 里不动。
+     * 将来真有第二种协议要发定位，再按那时的单位差异设计事件体也不迟。
+     *
+     * 注意：这里**不**把 `start()`/`stop()` 绑到 `CarLifeHijack.prewarm()`/`.stop()`。
+     * 门面的生命周期归会话流程管（`ensureSessionObjects` 与会话结束路径），
+     * 注册表只负责事件路由，不该顺手拉起或停掉引擎。
+     */
+    private fun installProtocolModules() {
+        if (protocolModulesInstalled) return
+        protocolModulesInstalled = true
+        ProtocolRegistry.register(
+            CarPlayModule(
+                onPlaybackIntent = { media, navigation, newMediaIntent ->
+                    applyPlaybackIntent(media, navigation, newMediaIntent)
+                    true
+                },
+            ),
+        )
+        ProtocolRegistry.register(
+            CarLifeModule(
+                onMediaKey = ::consumeMediaKeyByCar,
+                onVoiceKey = { keycode, _ -> sendVoiceHardKey(keycode) },
+                onTouch = { down, x, y, slot -> CarLifeHijack.handleTouch(slot, x, y, down) },
+            ),
+        )
+        appendLog("PROTO: 协议门面已装配 —— ${ProtocolRegistry.all().joinToString { it.id.name }}")
     }
 
     /** 注册 CarLife 媒体信息 → iAP2 0x5001 的桥接（幂等，见 [ensure]）。 */
@@ -569,7 +692,8 @@ object SessionController {
         // 数据源 A：CarLife 内置播放器（0x10035）——兜底，仅其内置播放器会推。
         // 逐行歌词也走这条（`artist == "<专辑>-<画家>"`），日志里单独标出来。
         CarLifeHijack.addMediaInfoListener { info ->
-            val kind = if (LyricLines.isLyricLine(info)) "歌词行" else "歌名"
+            val kind =
+                if (LyricLines.isLyricLine(info, CarLifeHijack.mediaInfoSnapshot?.song)) "歌词行" else "歌名"
             appendLog(
                 "EVENT: CarLife $kind「${info.song}」→ 补推 iAP2 0x5001 NowPlayingUpdate",
             )
@@ -587,6 +711,227 @@ object SessionController {
         // 数据源 C：播放位置（引擎每秒一条 0x10036）。必须逐秒补推 0x5001，
         // 否则车机只在换歌那刻收到一次位置，进度条永远停在 0:00。真 iPhone 也按秒推。
         CarLifeHijack.addMediaProgressListener { pushNowPlayingPosition() }
+
+        // 数据源 D：CarLife+ 导航诱导（0x10030）。编码成 Apple iAP2 0x5201/0x5202
+        // 后推给车机；是否真发由 Iap2RouteGuidance 按「该链路已订阅 0x5200」决定。
+        CarLifeHijack.addNaviNextTurnListener { info ->
+            // 监听器是进程级常驻的；会话退役后 CarLife 引擎可能还在推诱导，
+            // 这时不能重新激活 iAP2 心跳，否则断链后还有一个 10s 空转节拍。
+            if (!isSessionRunning()) return@addNaviNextTurnListener
+            // 开关「使用手机高德地图获取导航数据」打开时，仪表只认高德：
+            // CarLife 的 0x10030 到此为止，不再编码成 0x5201/0x5202。
+            // 这是**替换**语义——两路同时推会让 HUD 箭头互相顶。
+            if (AmapNaviSource.isReplacingCarLife()) {
+                if (!amapReplacingLogged) {
+                    amapReplacingLogged = true
+                    appendLog("EVENT: 已切换高德导航数据源 → CarLife 0x10030 不再上仪表（关开关即恢复）")
+                }
+                return@addNaviNextTurnListener
+            }
+            val ending = info.action == CarLifeNaviGuide.ACTION_END
+            val detail =
+                "${CarLifeNaviGuide.actionLabel(info.action)} " +
+                    "raw=${info.rawNextTurn} → ${CarLifeNaviGuide.label(info.nextTurn)}" +
+                    "(${info.nextTurn}) · ${info.roadName} · " +
+                    "${info.remainDistance}m / ${info.totalDistance}m"
+            // 车机可收清单明确无 0x52xx 时一律不发送：连订阅应答、主动帧、心跳都不发。
+            // 清单未到（null）仍按未知放行，与「清单只能证明有、不能证明没有」的长期判据一致。
+            if (Iap2RouteGuidance.blockedByDeclaration()) {
+                appendLog(
+                    "EVENT: CarLife 导航诱导 $detail → 车机可收清单无 0x52xx" +
+                        "（不支持 iAP2 导航引导）→ 明确不发送 0x5201/0x5202，也不启心跳",
+                )
+                return@addNaviNextTurnListener
+            }
+            val effect =
+                if (ending) "同步补推 iAP2 0x5201 清除帧并停止心跳"
+                else "补推 iAP2 0x5201/0x5202 + 启动 10s 心跳"
+            appendLog("EVENT: CarLife 导航诱导 $detail → $effect")
+            Iap2RouteGuidance.publish(info)
+            // 显式结束帧也要当场扇出；不能只停心跳等 DiPlay 30s 兜底清 HUD。
+            pushRouteGuidanceAll()
+            refreshRouteGuidanceHeartbeat()
+        }
+        // 数据源 E（引擎断开）在 init 里进程级注册，见 onCarLifeNavSourceDisconnected。
+    }
+
+    /**
+     * 高德数据源的发送出口（开关打开时唯一一条）。
+     *
+     * 三条处理与 CarLife 那条刻意保持一致，因为下游是同一个 `Iap2RouteGuidance`：
+     * 守声明 → 发布 → 扇出 → 心跳/清除。
+     *
+     * 与 CarLife 的区别只有来源名：`0x13` 里写「高德地图」而不是「CarLife」，
+     * 车机（和事后看日志的人）才能分清这帧是谁给的。
+     */
+    private fun onAmapNaviEmission(emission: AmapNaviEmission) {
+        if (!isSessionRunning()) return
+        // 车机可收清单明确无 0x52xx 时一个字节都不发，连心跳都不启（与 CarLife 同判据）。
+        if (Iap2RouteGuidance.blockedByDeclaration()) {
+            if (!amapBlockedLogged) {
+                amapBlockedLogged = true
+                appendLog("EVENT: 高德导航诱导 → 车机可收清单无 0x52xx（不支持 iAP2 导航引导）→ 明确不发送")
+            }
+            return
+        }
+        when (emission) {
+            is AmapNaviEmission.Guide -> {
+                appendLog(
+                    "EVENT: 高德导航诱导 ${emission.turn.brief()}" +
+                        " → 补推 iAP2 0x5201/0x5202 + 启动 10s 心跳",
+                )
+                Iap2RouteGuidance.publish(emission.turn, sourceName = AMAP_NAVI_SOURCE_NAME)
+                pushRouteGuidanceAll()
+                refreshRouteGuidanceHeartbeat()
+                // 媒体卡片与仪表同一份影子状态：清除帧两侧必然同步，不会「仪表空了卡片还挂着」。
+                pushNowPlayingGuide()
+            }
+
+            AmapNaviEmission.Clear -> {
+                appendLog("EVENT: 高德导航结束 → 同步补推 iAP2 0x5201 清除帧并停止心跳")
+                Iap2RouteGuidance.endRoute()
+                pushRouteGuidanceAll()
+                stopRouteGuidanceHeartbeat()
+                // 立刻把媒体卡片交还真实歌曲，不等下一次歌名变化。
+                pushNowPlayingGuide()
+            }
+        }
+    }
+
+    /**
+     * 媒体卡片（iAP2 `0x5001` NowPlaying 覆盖层）的导航数据源。
+     *
+     * 三道闸的顺序有意义，不要调换：
+     *
+     * 1. `navigation_now_playing` 是**总闸**——关着就交还真实媒体，
+     *    两个数据源一个都不看。它管的是「要不要用导航占住媒体的显示位置」，
+     *    与「导航数据从哪来」是两件事，所以不能因为高德开关开着就绕过它。
+     * 2. 高德开关打开时**只认高德**，与仪表链路的替换语义一致。
+     *    不这么分流的话，CarLife `0x10030` 会把高德刚写上去的转向顶掉——
+     *    这就是文档里说的「两路同时推，箭头互相打架」。
+     * 3. 否则回到 CarLife 引擎的 `0x10030`。
+     */
+    private fun nowPlayingGuide(): NavigationDisplay.Guide? =
+        when {
+            !CarLifeHijack.navigationNowPlayingEnabled -> null
+            AmapNaviSource.isReplacingCarLife() -> AmapNaviSource.currentGuide()
+            else -> CarLifeHijack.navigationDisplay()
+        }
+
+    private val cardGuideLock = Any()
+
+    /** 卡片上「已生效」的导航版本：窗口内所有 0x5001 都复用它（含箭头图编号）。 */
+    @Volatile
+    private var frozenCardGuide: NavigationDisplay.Guide? = null
+
+    private var frozenCardGuideAtMs = 0L
+
+    /**
+     * 媒体卡片用的导航引导（带刷新间隔，2026-11-25）。
+     *
+     * `nowPlayingOverride` 是在**每次构造 `0x5001` 时**被调用的，而媒体进度每秒一条
+     * `0x10036`（见 [pushNowPlayingPosition]）——所以导航箭头与文案也跟着每秒重取一次，
+     * 这条路径原先**完全没有节流**。这里把窗口内的版本冻结住：卡片内容每 N 秒才换一次，
+     * 进度条仍由 `0x5001` 自己每秒推进，不受影响。
+     *
+     * 导航结束（`null`）直通：卡片要立刻退出导航态，不能等窗口。
+     */
+    private fun nowPlayingGuideForCard(): NavigationDisplay.Guide? {
+        val current = nowPlayingGuide()
+        val interval = NavCardRefreshOption.intervalMillis
+        synchronized(cardGuideLock) {
+            val now = android.os.SystemClock.uptimeMillis()
+            if (current == null) {
+                frozenCardGuide = null
+                frozenCardGuideAtMs = now
+                return null
+            }
+            val frozen = frozenCardGuide
+            if (interval > 0L && frozen != null && now - frozenCardGuideAtMs < interval) return frozen
+            frozenCardGuide = current
+            frozenCardGuideAtMs = now
+            return current
+        }
+    }
+
+    /**
+     * CarLife+ 引擎控制通道意外断开（非本进程主动停止，例如手机上强杀引擎进程）。
+     * 手机端来不及下发 action=3，如果不主动补一帧 clear，车机会一直保留 HUD 引导，
+     * 10s 心跳还会继续刷新 DiPlay 的 30s 超时——这是 2026-11-22 实装复现的现象。
+     *
+     * 这道守卫替代原先「retire 时把回调置 null」的做法：回调本身进程级常驻，
+     * 但只有本轮会话还在、且确实发过 CarLife 诱导时才动 iAP2 状态，
+     * 防止旧 socket 晚到的断开把新一轮（比如 Apple Maps）的 HUD 清掉。
+     */
+    private fun onCarLifeNavSourceDisconnected() {
+        if (!isSessionRunning() || !Iap2RouteGuidance.hasActiveRoute()) {
+            appendLog("EVENT: CarLife+ 引擎断开，但本轮无活跃导航/会话，忽略 clear")
+            return
+        }
+        appendLog("EVENT: CarLife+ 引擎断开 → 同步补推 iAP2 0x5201 清除帧并停止心跳")
+        Iap2RouteGuidance.endRoute()
+        // clear 帧推进了 sequence，这里立刻扇出到所有已订阅链路（含 WiFi 隧道）。
+        pushRouteGuidanceAll()
+        stopRouteGuidanceHeartbeat()
+    }
+
+    /** 把最新导航引导扇出到三条链路（与 [pushNowPlayingAll] 同样的分发形态）。 */
+    private fun pushRouteGuidanceAll() {
+        currentClient?.pushRouteGuidance()
+        bluetoothServer?.pushRouteGuidance()
+        bluetoothClient?.pushRouteGuidance()
+    }
+
+    /**
+     * 导航心跳节拍。用守护线程 Timer 而不是主线程 Handler：
+     * SessionController 是 object，不能在 <clinit> 里碰 `Looper.getMainLooper()`，
+     * 否则纯 JVM 单测加载这个类会直接 `Looper not mocked`（2026-11-22 实测）。
+     * 真正发送仍由各链路在自己的锁内完成，不会和 200ms 常规拍抢发送锁。
+     */
+    private val routeGuidanceHeartbeatTimer = Timer("carlife-nav-heartbeat", true)
+
+    @Volatile
+    private var routeGuidanceHeartbeatTask: TimerTask? = null
+
+    /** 新诱导重排 10s 计时；结束/断链撤掉待执行节拍。 */
+    @Synchronized
+    private fun refreshRouteGuidanceHeartbeat() {
+        stopRouteGuidanceHeartbeatLocked()
+        if (!Iap2RouteGuidance.hasActiveRoute()) return
+        val task =
+            object : TimerTask() {
+                override fun run() {
+                    try {
+                        if (!Iap2RouteGuidance.hasActiveRoute()) {
+                            appendLog("IAPLINK: 导航引导心跳已停止（导航结束或会话退役）")
+                            stopRouteGuidanceHeartbeat()
+                            return
+                        }
+                        currentClient?.pushRouteGuidanceHeartbeat()
+                        bluetoothServer?.pushRouteGuidanceHeartbeat()
+                        bluetoothClient?.pushRouteGuidanceHeartbeat()
+                    } catch (t: Throwable) {
+                        appendLog("IAPLINK: 导航引导心跳异常，停止本轮心跳：${t.javaClass.simpleName} ${t.message ?: ""}")
+                        stopRouteGuidanceHeartbeat()
+                    }
+                }
+            }
+        routeGuidanceHeartbeatTask = task
+        routeGuidanceHeartbeatTimer.schedule(
+            task,
+            ROUTE_GUIDANCE_HEARTBEAT_MS,
+            ROUTE_GUIDANCE_HEARTBEAT_MS,
+        )
+    }
+
+    @Synchronized
+    private fun stopRouteGuidanceHeartbeat() {
+        stopRouteGuidanceHeartbeatLocked()
+    }
+
+    private fun stopRouteGuidanceHeartbeatLocked() {
+        routeGuidanceHeartbeatTask?.cancel()
+        routeGuidanceHeartbeatTask = null
     }
 
     /** 上次进度补推日志时刻（只影响日志，不影响发包）。 */
@@ -634,15 +979,135 @@ object SessionController {
         // 各自的 provider 构造（隧道带封面、蓝牙不带），这里先编码一遍纯属浪费。
         val np = buildNowPlaying(includeArtwork = false) ?: return
         val key = "${np.title}|${np.artist}"
-        if (key == lastPushedNowPlayingKey) return
-        lastPushedNowPlayingKey = key
+        val lyric = np.lyricTrack?.line
+        val previous = lastPushedNowPlaying.getAndSet(key to lyric)
+        if (previous != null && key == previous.first) {
+            // 歌名没变、只有歌词推进到下一句：只补 WiFi 隧道那条。
+            // 蓝牙链路的订阅端没有歌词语义，为每句歌词再刷两帧只是噪音。
+            if (!lyric.isNullOrBlank() && lyric != previous.second) {
+                currentClient?.pushNowPlaying(lyricOnly = true)
+            }
+            return
+        }
         currentClient?.pushNowPlaying()
         bluetoothServer?.pushNowPlaying()
         bluetoothClient?.pushNowPlaying()
     }
 
-    /** 上次推送的 0x5001 内容键（title|artist），用于去重。 */
-    private var lastPushedNowPlayingKey: String? = null
+    /** 媒体回调共用的去重状态：(`title|artist`, 当前歌词行)。歌词推进但歌名不变时靠它补推。 */
+    private val lastPushedNowPlaying =
+        java.util.concurrent.atomic.AtomicReference<Pair<String, String?>?>()
+
+    /** 上次推到媒体卡片的导航文案（转向+距离+路名），用于去重。 */
+    private var lastPushedGuideKey: String? = null
+
+    /**
+     * 导航引导变化 → 立刻刷一次媒体卡片（`0x5001`）。
+     *
+     * **不能复用 [pushNowPlayingAll]**：它按 `title|artist`（真实歌曲）去重，
+     * 导航期间歌名没变，调用会直接被挡掉，卡片永远停在上一首歌。
+     *
+     * 这段是 2026-11-24 实机缺口的补丁：媒体卡片原本只跟随「媒体事件」刷新
+     * （歌名变化 / CarLife 0x10036 进度），纯 CarPlay 场景下高德 1Hz 推诱导时
+     * 一个 0x5001 都不会发 —— 仪表箭头在动，媒体卡片一动不动。
+     */
+    private fun pushNowPlayingGuide(force: Boolean = false) {
+        // 总闸关着时这条通道不存在，不要制造无意义的发包。
+        if (!CarLifeHijack.navigationNowPlayingEnabled) return
+        // 影子状态已由 AmapNaviSource.dispatch / CarLifeHuClient 先写入，这里只读。
+        val guide = nowPlayingGuide()
+        val key = guide?.let { "${it.title}|${it.road}" }
+        if (key == lastPushedGuideKey) {
+            // 内容没变：之前排过的尾发已经没有意义，撤掉。
+            clearPendingGuidePush()
+            return
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        navCardGate.intervalMillis = NavCardRefreshOption.intervalMillis
+        // 清卡片（guide == null，导航结束）与尾发帧直通，其余按间隔合并。
+        if (!navCardGate.shouldEmitNow(now, forced = force || guide == null)) {
+            scheduleGuideTailFlush(navCardGate.dueDelayMs(now))
+            return
+        }
+        // **只有真的发出去了才记账**：链路未识别 / displayNowPlaying 为空时 push 返回 false，
+        // 那时若同样写 lastPushedGuideKey，后续每秒都会被判成「内容未变」而永久跳过——
+        // 现象就是仪表箭头在动、媒体卡片一动不动，日志里连一条 0x5001 都没有
+        // （2026-11-24 真机实锤：箭头图与文案都没到车机）。
+        if (currentClient?.pushNowPlaying(quiet = true) == true) {
+            lastPushedGuideKey = key
+            navCardGate.markEmitted(now)
+            clearPendingGuidePush()
+        }
+    }
+
+    /**
+     * 媒体卡片导航刷新的节流闸门。
+     *
+     * 间隔来自 [NavCardRefreshOption]（默认 3 秒，1–15 秒或「不限」），
+     * 每次发帧时读一次，改设置立即生效、不必重连。
+     */
+    private val navCardGate = NavRefreshGate()
+
+    private val navCardLock = Any()
+
+    /** 待执行的尾发任务（与 10s 导航心跳共用同一个 Timer，不额外起线程）。 */
+    private var navCardTailTask: TimerTask? = null
+
+    /** 窗口内还有一版没发出去。 */
+    @Volatile
+    private var navCardPending = false
+
+    /**
+     * 排一次媒体卡片尾发。
+     *
+     * 为什么必须有：`pushNowPlayingGuide` 是**事件驱动**的（CarLife 0x10030 / 高德 1Hz），
+     * 窗口内最后一次变化之后如果没人再触发，那一版就永远发不出去——卡片的距离数字
+     * 会停在窗口开始那一刻。这里显式定时补发。
+     */
+    private fun scheduleGuideTailFlush(delayMs: Long) {
+        navCardPending = true
+        if (delayMs <= 0L) {
+            flushPendingGuidePush()
+            return
+        }
+        synchronized(navCardLock) {
+            navCardTailTask?.cancel()
+            val task =
+                object : TimerTask() {
+                    override fun run() {
+                        try {
+                            flushPendingGuidePush()
+                        } catch (t: Throwable) {
+                            appendLog(
+                                "CARD: 导航卡片尾发异常，已丢弃本版：" +
+                                    "${t.javaClass.simpleName} ${t.message ?: ""}",
+                            )
+                        }
+                    }
+                }
+            navCardTailTask = task
+            routeGuidanceHeartbeatTimer.schedule(task, delayMs)
+        }
+    }
+
+    private fun flushPendingGuidePush() {
+        synchronized(navCardLock) {
+            navCardTailTask = null
+            if (!navCardPending) return
+            navCardPending = false
+        }
+        if (!isSessionRunning()) return
+        // 重新读一次当前 guide：窗口内它可能又变了几版，这里发的是最新的。
+        pushNowPlayingGuide(force = true)
+    }
+
+    private fun clearPendingGuidePush() {
+        synchronized(navCardLock) {
+            navCardTailTask?.cancel()
+            navCardTailTask = null
+            navCardPending = false
+        }
+    }
 
     /**
      * 新一轮连接开始：清掉 0x5001 去重键。
@@ -652,13 +1117,24 @@ object SessionController {
      * 「真爱假说」后，18:35 重连的整轮会话即使媒体事件触发也会被这行去重静默吞掉
      * ——车机端持续空白，日志里连一行「补推」都没有（2026-10-25 实测）。
      */
+    @Synchronized
     fun resetNowPlayingDedupe() {
-        lastPushedNowPlayingKey = null
+        lastPushedNowPlaying.set(null)
+        // 导航卡片的去重键同理，且原先漏了这一条：上一轮推过的「300 米右转」会吞掉
+        // 这一轮完全一样的内容——重连后卡片停在空白，日志里连「补推」都没有。
+        lastPushedGuideKey = null
+        clearPendingGuidePush()
+        navCardGate.reset()
         // 封面同理：新会话是新的车机上下文，编号与缓存都得从头来（车机侧按 id 缓存，
         // 沿用旧 id 会让它直接用缓存、根本不来要图）。
         artworkKey = null
         artworkBytes = null
         artworkId = 0
+        navigationArtwork = null
+        // 指纹表同属「上一轮车机上下文」：新会话的编号空间从 1 重新开始，
+        // 留着旧 id 只会让车机按编号去查它根本没有的缓存。
+        navigationArtworks.clear()
+        frozenCardGuide = null
         artworkSeq = 0
         lastEncodedSource = null
         lastEncodedBytes = null
@@ -686,6 +1162,73 @@ object SessionController {
 
     /** 标识符分配序号，1..255 循环 —— **换了 id 车机才会重新要图**（同 id 走它的缓存）。 */
     private var artworkSeq: Int = 0
+
+    private data class NavigationArtwork(
+        val id: Int,
+        /** 实际发给车机的字节（原样 PNG 或深底白箭头 JPEG，见 [NavigationIcon.toCardJpeg]）。 */
+        val bytes: ByteArray,
+        /** 转换前的箭头 PNG：1Hz 复查时只比它，命中就不再解码+重压。 */
+        val source: ByteArray,
+        /** 编码时「加深色底」开关的状态：开关一变必须换新编号，否则车机会一直用缓存里的旧图。 */
+        val darkTile: Boolean,
+    )
+
+    @Volatile
+    private var navigationArtwork: NavigationArtwork? = null
+
+    /** 箭头图「内容指纹 → 已分配编号」的对照表（同一张图永远同一个编号）。 */
+    private class CachedNavArtwork(
+        val id: Int,
+        val bytes: ByteArray,
+    )
+
+    /** 12 种箭头 × 深色底开关两种状态 = 24，留一倍余量；真超了整表清空重来。 */
+    private val navArtworkCacheMax = 32
+
+    /** 只在 [ensureNavigationArtwork] 的锁内访问。 */
+    private val navigationArtworks = LinkedHashMap<String, CachedNavArtwork>()
+
+    @Synchronized
+    private fun ensureNavigationArtwork(png: ByteArray): Int {
+        // 官方箭头是**纯白透明底 PNG**，浅色媒体卡片上等于隐形。是否转成深底 JPEG
+        // 由「转向箭头加深色底」开关决定（默认关：原样发，深色卡片上最好看）。
+        val dark = appContext?.let { DisplayPrefs.arrowDarkTile(it) } == true
+        val reuse = NavCardRefreshOption.reuseArtwork
+        // 「相同图片不换编号」（[NavCardRefreshOption.reuseArtwork]，默认开）：
+        // 按**内容指纹**复用编号，而不是只比「最近一张」。只比最近一张有个漏：
+        // 转向 A→B→A 时上一张是 B，A 会被再分配一个新编号，车机为同一张图存两份。
+        // 12 种形状 × 深色底开关两种状态，最多 24 个编号。
+        // 关掉这个开关就每次都分配新编号，车机会重新拉图——用于排查「箭头图不跟着变」，
+        // 代价是图片被反复传输。
+        val fingerprint = "${if (dark) 1 else 0}#${png.size}#${png.contentHashCode()}"
+        if (reuse) {
+            navigationArtworks[fingerprint]?.let { hit ->
+                navigationArtwork = NavigationArtwork(hit.id, hit.bytes, png, dark)
+                return hit.id
+            }
+        }
+        val previous = navigationArtwork
+        if (previous != null && previous.darkTile == dark && previous.source.contentEquals(png)) {
+            return previous.id
+        }
+        val converted = if (dark) NavigationIcon.toCardJpeg(png) else png
+        val bytes = if (converted.isEmpty()) png else converted
+        val id = allocateArtworkId(exclude = artworkId)
+        navigationArtwork = NavigationArtwork(id, bytes, png, dark)
+        if (reuse) {
+            if (navigationArtworks.size >= navArtworkCacheMax) navigationArtworks.clear()
+            navigationArtworks[fingerprint] = CachedNavArtwork(id, bytes)
+        }
+        return id
+    }
+
+    // 音乐封面与箭头共享同一个车机编号空间，环回时避开另一张仍保留的图片。
+    private fun allocateArtworkId(exclude: Int): Int {
+        do {
+            artworkSeq = artworkSeq % 254 + 1
+        } while (artworkSeq == exclude)
+        return artworkSeq
+    }
 
     /**
      * 上次编码用的**源图对象**与它的编码结果。
@@ -730,8 +1273,7 @@ object SessionController {
             appendLog("ART: 封面与上一张相同 ${bytes.size}B —— 沿用 id=$artworkId（不重传）")
             return artworkId
         }
-        artworkSeq = artworkSeq % 254 + 1
-        artworkId = artworkSeq
+        artworkId = allocateArtworkId(exclude = navigationArtwork?.id ?: 0)
         artworkBytes = bytes
         appendLog("ART: 封面就绪 id=$artworkId ${bytes.size}B（$key）")
         return artworkId
@@ -808,24 +1350,52 @@ object SessionController {
      */
     private fun buildNowPlaying(includeArtwork: Boolean = true): CarPlayNowPlaying? {
         val session = MediaSessionsState.nowPlaying
-        val carLifeLatest = CarLifeHijack.latestMediaInfo
-        val carLifeBase = CarLifeHijack.latestSongMediaInfo
+        val carLife = CarLifeHijack.mediaInfoSnapshot
+        val carLifeLatest = carLife?.latest
+        val carLifeBase = carLife?.song
         if (session != null && session.title != null) {
+            val now = android.os.SystemClock.uptimeMillis()
+            val carLifeAt = carLife?.receivedAtMs ?: 0L
             val lyricTakeover =
                 carLifeLatest != null &&
                     NowPlayingSourcePolicy.shouldShowCarLifeLyric(
-                        nowMillis = android.os.SystemClock.uptimeMillis(),
-                        lastMediaInfoAtMillis = CarLifeHijack.latestMediaInfoAtMillis,
+                        nowMillis = now,
+                        lastMediaInfoAtMillis = carLifeAt,
                         latest = carLifeLatest,
                         base = carLifeBase,
                         sessionTitle = session.title,
                         sessionArtist = session.artist,
                     )
-            if (lyricTakeover) return carLifeNowPlaying(carLifeLatest, carLifeBase, includeArtwork)
+            if (lyricTakeover) {
+                return carLifeNowPlaying(
+                    carLifeLatest,
+                    carLifeBase,
+                    includeArtwork,
+                    mediaSessionPackage = session.pkg,
+                    sessionTitle = session.title,
+                    sessionArtist = session.artist,
+                )
+            }
+            // 联唱场景：CarLife 只报联唱名单的第一位，普通三条门过不去，
+            // 但歌词其实属于当前曲目——歌名仍用 MediaSession 的，歌词单独挂上去。
+            val lyricLine =
+                if (carLifeLatest != null && carLifeBase != null) {
+                    NowPlayingSourcePolicy.lyricForMultipleArtists(
+                        nowMillis = now,
+                        lastMediaInfoAtMillis = carLifeAt,
+                        latest = carLifeLatest,
+                        base = carLifeBase,
+                        sessionTitle = session.title,
+                        sessionArtist = session.artist,
+                        sessionDurationMs = session.durationMs,
+                    )
+                } else {
+                    null
+                }
             return CarPlayNowPlaying(
                 title = session.title,
                 artist = session.artist,
-                album = null, // MediaSession 未单独暴露专辑名，这里留空
+                album = session.album?.takeIf { it.isNotBlank() },
                 durationMs = session.durationMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
                 status =
                     if (session.playing) {
@@ -847,6 +1417,19 @@ object SessionController {
                     } else {
                         null
                     },
+                itemId = persistentIdOf(carLifeBase?.songId),
+                queueCount = carLifeBase?.playlistNum?.takeIf { it > 0 },
+                trackNumber = session.trackNumber,
+                trackCount = session.trackCount,
+                discNumber = session.discNumber,
+                genre = session.genre?.takeIf { it.isNotBlank() },
+                composer = session.composer?.takeIf { it.isNotBlank() },
+                appBundleId = session.pkg,
+                appDisplayName = mediaAppLabel(session.pkg),
+                lyricTrack =
+                    lyricLine?.let {
+                        CarPlayNowPlaying.LyricTrack(session.title, session.artist, it)
+                    },
             )
         }
         val info = carLifeLatest ?: return null
@@ -860,17 +1443,37 @@ object SessionController {
      * 画家一栏会显示 `总有春风为你而来 (女版)-悠禾` 这种拼接串。
      * 封面同理按「专辑|真实画家」归一化：歌词行共用一个键，`ensureArtwork` 直接命中，
      * 不会每行重编码重传一遍（参考项目当年每行都重传 19.5KB）。
+     *
+     * [sessionTitle]/[sessionArtist] 来自系统媒体会话（CarLife 分支外那层），
+     * 用来给歌词分阶段提供一个「真实曲目名」；[mediaSessionPackage] 供订阅了包名的
+     * 车机认播放器。
      */
     private fun carLifeNowPlaying(
         info: CarLifeMediaInfo,
         base: CarLifeMediaInfo?,
         includeArtwork: Boolean,
+        mediaSessionPackage: String? = null,
+        sessionTitle: String? = null,
+        sessionArtist: String? = null,
     ): CarPlayNowPlaying {
-        val lyric = LyricLines.isLyricLine(info)
+        val lyric = LyricLines.isLyricLine(info, base)
         val source = if (lyric) base else null
         val artist = source?.artist ?: info.artist
         val album = source?.album ?: info.album
         val duration = source?.duration?.takeIf { it > 0 } ?: info.duration
+        val real = source ?: info
+        // 只有**归属已校验**的歌词行才挂 lyricTrack：没校验的一律按老路径直接把歌词
+        // 当 title 发出去，行为与改动前逐字节一致（宁可保持原样，也不拿未证实的歌词
+        // 去顶掉真实歌名）。
+        val verified = if (lyric) base?.takeIf { LyricLines.matchesSong(info, it) } else null
+        val lyricTrack =
+            verified?.let {
+                CarPlayNowPlaying.LyricTrack(
+                    title = sessionTitle?.takeUnless { s -> s.isBlank() } ?: it.song,
+                    artist = sessionArtist?.takeUnless { s -> s.isBlank() } ?: it.artist,
+                    line = info.song.takeIf { s -> s.isNotBlank() },
+                )
+            }
         return CarPlayNowPlaying(
             title = info.song.takeIf { it.isNotBlank() },
             artist = artist.takeIf { it.isNotBlank() },
@@ -886,7 +1489,34 @@ object SessionController {
                 } else {
                     null
                 },
+            itemId = persistentIdOf(real.songId),
+            queueCount = real.playlistNum.takeIf { it > 0 },
+            appBundleId = mediaSessionPackage,
+            appDisplayName = mediaAppLabel(mediaSessionPackage),
+            lyricTrack = lyricTrack,
         )
+    }
+
+    /**
+     * CarLife `songId` → `0x5001` 的曲目持久 ID。
+     *
+     * 数字串直接转；非数字串退化为 32 位无符号哈希（同一条 songId 每次算出来一样，
+     * 车机只需「同曲同 ID」）。掩到 32 位是为了不把负号扩成 `0xFFFFFFFF........`，
+     * 那种值在车机侧看着像一整个地址空间。
+     */
+    private fun persistentIdOf(songId: String?): Long? {
+        val raw = songId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return raw.toLongOrNull() ?: (raw.hashCode().toLong() and 0xFFFF_FFFFL)
+    }
+
+    /** 包名 → 应用可读名（车机媒体卡上显示哪个播放器）。取不到就不发。 */
+    private fun mediaAppLabel(packageName: String?): String? {
+        if (packageName.isNullOrBlank()) return null
+        val pm = appContext?.packageManager ?: return null
+        return runCatching {
+            pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
+                .takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     /** 追加一行日志：logcat + 文件 + 进程级缓冲 + 挂屏渲染（增量行直送）。任意线程可调。 */
@@ -940,15 +1570,23 @@ object SessionController {
      * 媒体信息、没有新的音频格式宣告、PCM 电平也不变。而 [CarLifeHijack.sendMediaKey]
      * 的返回值只是「socket 写成功」，却被当成「已接管」直接 `return`，把第 3 条——通知
      * 使用权坏掉（`requestRebind` 在某些 ROM 上无效）时**唯一还能用**的那条路——挡死了。
+     *
+     * 前两步现在住在 [consumeMediaKeyByCar] 里，入口有两条且**互斥**：
+     * 装配了协议门面就走 [ProtocolRegistry] 的 FIRST_MATCH 能力路由（CarLifeModule
+     * 委托回同一个函数），没装配就直接调本地函数。互斥是为了让同一次按键只被消费一次。
      */
     fun dispatchMediaKey(keyCode: Int) {
-        val action = MediaSessionsState.transportActionFor(keyCode)
-        if (action >= 0 && MediaSessionsState.dispatchTransport(action)) {
-            return
-        }
-        if (MediaKeyRoute.carLifeHardKeyTakes(keyCode) && CarLifeHijack.sendMediaKey(keyCode)) {
-            return
-        }
+        val handled =
+            if (ProtocolRegistry.hasConsumer(Capability.MEDIA_KEY)) {
+                ProtocolRegistry
+                    .route(
+                        ProtocolEvent.MediaKey(keyCode = keyCode, from = ProtocolId.SYSTEM),
+                        Delivery.FIRST_MATCH,
+                    ).handled
+            } else {
+                consumeMediaKeyByCar(keyCode)
+            }
+        if (handled) return
         // 回退：无活跃会话 / 动作不受支持时走系统焦点路由
         val ctx = appContext ?: return
         val audioManager = ctx.getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
@@ -957,6 +1595,93 @@ object SessionController {
         // 这一行是「按键最终落到哪」的唯一凭据：只有直投与硬键都没接管才会出现。
         // 缺席即代表直投生效；出现且用户仍说没反应，才该去查系统焦点归属。
         appendLog("MEDIA: 直投未生效 → 系统焦点路由 ${MediaKeyRoute.label(keyCode)}")
+    }
+
+    /**
+     * 媒体键的两级原生消费：先让系统媒体会话直投，再让 CarLife 硬键接管。
+     *
+     * 这是 [dispatchMediaKey] 第三段兜底之前的全部逻辑，抽出来是为了让
+     * 「未装配协议门面的本地路径」与「CarLifeModule 的委托」共用**同一份实现**——
+     * 两处各写一遍必然分叉，而这段代码的每一行都对应过一次回归（见 [dispatchMediaKey] 的 KDoc）。
+     *
+     * @return true 表示已接管，调用方不应再走系统焦点路由。
+     */
+    private fun consumeMediaKeyByCar(keyCode: Int): Boolean {
+        val action = MediaSessionsState.transportActionFor(keyCode)
+        if (action >= 0 && MediaSessionsState.dispatchTransport(action)) return true
+        return MediaKeyRoute.carLifeHardKeyTakes(keyCode) && CarLifeHijack.sendMediaKey(keyCode)
+    }
+
+    /**
+     * 语音键硬键下发。由 [VoiceKeyRouter] 在判定出「起/停识别」后调用，
+     * 已经在 `carlife-cmd` 队列线程上——这里不再切线程。
+     *
+     * 与 [dispatchMediaKey] 同一套互斥双路径：装配了协议门面就走 Registry 的
+     * FIRST_MATCH（`CarLifeModule.onVoiceKey` 委托回 [sendVoiceHardKey]），
+     * 未装配直接调本地函数；两路共用同一份实现，不会重复下发。
+     *
+     * 日志里的「已送达 / 未送达」只在 [CarLifeHijack.sendVoiceKey] 返回 false 时才有信息量，
+     * 它表示「socket 写失败」，不是「引擎收到了」——语音控制（0x10066）同样没有回执，
+     * 唯一的凭据是引擎自己回的 `65574 … 语音=1`（见 [CarLifeProtocol.Module]）。
+     */
+    private fun dispatchVoiceHardKey(keycode: Int) {
+        val ok =
+            if (ProtocolRegistry.hasConsumer(Capability.VOICE_KEY)) {
+                ProtocolRegistry
+                    .route(
+                        ProtocolEvent.VoiceKey(keyCode = keycode, from = ProtocolId.CARPLAY),
+                        Delivery.FIRST_MATCH,
+                    ).handled
+            } else {
+                sendVoiceHardKey(keycode)
+            }
+        appendLog(
+            "CARLIFE: 车机语音键 0x%02X → 0x68008".format(keycode) +
+                if (ok) " 已送达" else " 未送达（CarLife 未接管）",
+        )
+    }
+
+    /** 语音硬键的唯一实现：门面委托与未装配路径都落在这里。 */
+    private fun sendVoiceHardKey(keycode: Int): Boolean = CarLifeHijack.sendVoiceKey(keycode)
+
+    // ---- 旋钮原生硬键实验（默认关，见 KnobHardKeyOption）----
+
+    /**
+     * 旋钮硬键专用单线程池。不复用 [carLifeCommandSender]：那条只有 2 槽 + DiscardOldest，
+     * 快速连转时绝大多数格会被丢；旋钮要「每格一次」才能验证引擎是否逐格响应。
+     * 这里同样不在收帧线程直接写本地 socket——引擎卡住时会阻塞 iAP2 ACK。
+     */
+    private val knobHardKeySender =
+        java.util.concurrent.ThreadPoolExecutor(
+            1,
+            1,
+            0L,
+            java.util.concurrent.TimeUnit.MILLISECONDS,
+            java.util.concurrent.LinkedBlockingQueue(64),
+            { runnable -> Thread(runnable, "knob-hardkey").apply { isDaemon = true } },
+            java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy(),
+        )
+
+    /**
+     * 旋钮动作 → CarLife 原生硬键 0x68008。仅当 [KnobHardKeyOption.enabled] 时调用。
+     *
+     * 反编译实证的键码：6=顺时针 / 7=逆时针 / 20=按下确认 / 14=返回。
+     * 前两项在 CarLife+ 内部有 `MultiScreenManager.isRemoteAlive()` 前置门——
+     * 本 debug 就是用来验证那道门在普通连接下是否已经置位。
+     * 发送失败**不回退触摸**：两种动作叠加会让实车日志无法判读。
+     */
+    private fun dispatchKnobHardKey(keycode: Int) {
+        knobHardKeySender.execute {
+            // 2026-11-28 定谳：0x68008 是 touch 通道（9340）消息，开源车机端用
+            // writeCarlifeTouchMessage 发。此前走 command 通道 socket 写成功但引擎不理，
+            // 这正是「已送达却不动」的根因。改走 CarLifeHijack.sendKnobHardKey（touch 通道）。
+            // 不经 sendVoiceHardKey：那条走 command 通道，且会被语音路由截走。
+            val ok = CarLifeHijack.sendKnobHardKey(keycode)
+            appendLog(
+                "KNOB: 硬键 0x%02X → 0x68008 touch 通道".format(keycode) +
+                    if (ok) " 已入队（看焦点是否随 6/7 移动）" else " 未入队（CarLife 未接管）",
+            )
+        }
     }
 
     /** 车机定位样本合并器：GGA/RMC/GSA 分条到达，必须拼成一份完整快照再下发。 */
@@ -994,24 +1719,119 @@ object SessionController {
      */
     private val voiceKey =
         VoiceKeyRouter(
-            send = { keycode ->
-                carLifeCommandSender.execute {
-                    val ok = CarLifeHijack.sendVoiceKey(keycode)
-                    appendLog(
-                        "CARLIFE: 车机语音键 0x%02X → 0x68008 ".format(keycode) +
-                            if (ok) "已送达" else "未送达（CarLife 未接管）",
-                    )
+            // AMcar 语义：500ms 长按确认、松手不补结束键、60s 租约补发；
+            // 这里拿到的已经是「判定完的动作」（VR_START/VR_STOP 硬键码），只负责下发。
+            send = { keycode -> carLifeCommandSender.execute { dispatchVoiceHardKey(keycode) } },
+            log = ::appendLog,
+            onVoiceEnd = {
+                // 等助手回答播完再重建音频（不能松手就拆，否则回答被掐掉）。
+                audioRestartWorker.execute {
+                    Thread.sleep(1_200)
+                    if (!appStateReporter.engineVoiceActive()) {
+                        restartAudioNow("方控语音键松开——助手回答结束")
+                    }
                 }
             },
-            log = ::appendLog,
-            // 短按三次 = 重启音频（见 VoiceKeyGesture 注释）。回调里只做一次线程切换：
-            // 重启要跑 RTSP SETUP/RECORD，绝不能占 iAP2 事件线程，也不该挤 CarLife 命令队列。
-            gestureEnabled = { VoiceKeyGesture.tripleTapRestartEnabled },
-            onTripleTap = {
-                appendLog("AUDIO: 语音键三连击 → 安排一次音频重启")
-                audioRestartWorker.execute { restartAudioNow("方向盘语音键三连击") }
-            },
         )
+
+    // ---- AMcar 式车机麦克风桥（默认关，关闭时整条链不构造）----
+
+    /** 一次车机麦请求独占一份输入流资源，代次令牌防止旧 SETUP 污染新会话。 */
+    private val carMicGate = VoiceSessionGate<AmcarCarMicReceiver>()
+
+    /** 9242 写回器；只在实验开关打开且引擎真的请求车机麦时创建。 */
+    @Volatile
+    private var carMicWriter: AmcarMicWriter? = null
+
+    /**
+     * 引擎请求（0x10024）/ 结束（0x10023）使用车机麦克风。
+     *
+     * 关闭实验开关时这里直接返回；0x10023 在手机麦模式下也会到，因此结束分支
+     * 不能写「输入流已关闭」这种会误导排障的日志。
+     */
+    private fun onCarMicRequest(active: Boolean) {
+        if (!active) {
+            val receiver = carMicGate.cancel()
+            carMicWriter?.record(false)
+            if (receiver != null) {
+                appendLog("CAR-MIC: 引擎结束识别——关闭输入流")
+                carMicSessionClient?.closeCarMicrophone(receiver)
+            }
+            carMicSessionClient = null
+            return
+        }
+        if (!AmcarMicUplinkOption.enabled || connectCancelled) return
+        val client = currentClient
+        if (client == null || client.cancelled || !client.sessionEstablished) {
+            appendLog("CAR-MIC: 引擎请求车机麦克风，但 AirPlay 会话未就绪——跳过")
+            return
+        }
+        val token = carMicGate.begin() ?: return
+        carMicSessionClient = client
+
+        fun isCurrent(): Boolean =
+            carMicGate.isCurrent(token) &&
+                currentClient === client &&
+                !connectCancelled &&
+                !client.cancelled &&
+                AmcarMicUplinkOption.enabled
+
+        fun failVoice(reason: String) {
+            if (!carMicGate.isCurrent(token)) return
+            val receiver = carMicGate.fail(token)
+            receiver?.close()
+            if (receiver != null) Bg.run("car-mic-failed") { client.closeCarMicrophone(receiver) }
+            appendLog("CAR-MIC: $reason；本次输入已停止，请在 CarWith 中确认麦克风来源")
+        }
+
+        Bg.run("car-mic-setup") {
+            if (!isCurrent()) return@run
+            val writer =
+                carMicWriter ?: CarLifeHijack.openMicWriter(
+                    closeSocket = { carMicWriter = null },
+                    failed = { failVoice("语音下游 socket 卡死") },
+                )?.also { carMicWriter = it }
+            if (writer == null) {
+                failVoice("VR(9242) 写回通道未就绪")
+                return@run
+            }
+            val secret = airplaySharedSecret
+            if (secret == null) {
+                failVoice("没有配对共享密钥，无法派生输入流密钥")
+                return@run
+            }
+            client.openCarMicrophone(
+                secret = secret,
+                output = { pcm -> carMicGate.offerIfCurrent(token) { isCurrent() && writer.offer(pcm) } },
+                isCurrent = ::isCurrent,
+                onPrepared = { receiver -> isCurrent() && carMicGate.attach(token, receiver) },
+                onReady = { isCurrent() && carMicGate.markWaiting(token) },
+                onForwarding = {
+                    if (isCurrent() && carMicGate.forwarding(token) { writer.record(true) }) {
+                        appendLog("CAR-MIC: ✓ 车机麦克风已接入 CarLife 9242（0x58001）")
+                    }
+                },
+                onFailure = { reason -> failVoice(reason) },
+            ) ?: failVoice("输入流 SETUP 未建立")
+        }
+    }
+
+    @Volatile
+    private var carMicSessionClient: AirPlayClient? = null
+
+    /** 会话退役时一并收掉 AMcar 车机麦桥；开关关着时全部是空操作。 */
+    private fun closeAmcarMicBridge() {
+        val receiver = carMicGate.cancel()
+        carMicWriter?.close()
+        carMicWriter = null
+        if (receiver != null) {
+            carMicSessionClient?.closeCarMicrophone(receiver)
+        } else {
+            carMicSessionClient?.closeCarMicrophone()
+        }
+        carMicSessionClient = null
+        airplaySharedSecret = null
+    }
 
     /**
      * 重启音频专用线程。
@@ -1173,10 +1993,6 @@ object SessionController {
 
     // ---- 「显示」运行时生效值（会话建立时快照；英雄卡展示运行时值而非偏好值）----
 
-    /** 本会话流分辨率缩放百分比（按车机分辨率的百分比生成；100=原尺寸）。 */
-    @Volatile
-    var activeScalePercent: Int = 100
-
     /**
      * 本会话目标帧率：车机 `/info displays[0].maxFPS` 有值就跟随，没声明按 60
      * （判定见 [StreamFps]）。会话建立前是 60，SETUP 之后才是最终值。
@@ -1215,11 +2031,13 @@ object SessionController {
     var audioSender: AudioSender? = null
 
     /**
-     * 导航播报的**独立音频流**（实验，见 [io.github.shaonialife.carptocar.audio.NavAudioRoute]）。
+     * 导航播报的**独立音频流**（**101 AltAudio / `default`**）。
      *
-     * null = 导航与媒体混在 [audioSender] 里（默认行为）。非空 = 设置里选了
-     * speechRecognition 且车机确实声明了该档、第二条流也建成了——此时 9241 的 PCM 由
-     * [io.github.shaonialife.carptocar.carlife.CarLifeAudioSink] 直接投给它，不再进主混音器。
+     * 真 CarPlay 的导航提示音就走这条：它是一条独立的 alt audio 通道，车机自己把它当
+     * 「导航/提示」类音频，要不要压低媒体由车机决定。1.2.72 把手机侧混音器删掉之后，
+     * 9241 的 TTS 只能投这里；这条流建不起来时导航就没有声音（日志会说明原因）。
+     *
+     * null = 车机没声明 `default` 档（或 SETUP 失败、发送端起不来）。
      *
      * 这条流**不需要额外的 RECORD**：RECORD 激活的是整个会话（空 plist），不是某条流，
      * 所以它刻意在第一次 RECORD **之前** SETUP，一次 RECORD 覆盖两条——宝马车机收到
@@ -1228,7 +2046,14 @@ object SessionController {
     @Volatile
     var navAudioSender: AudioSender? = null
 
-    /** 本会话导航独立流实际用的档位（诊断用；null = 没建或已回退混音）。 */
+    /**
+     * 导航播报压低状态机。只在 101 导航流真建起来时创建——没有那条流时发 duck
+     * 只会把音乐压低、却拿不到导航补偿。会话退役时 close() 保证恢复音量。
+     */
+    @Volatile
+    private var navigationDucking: NavigationDucking? = null
+
+    /** 本会话导航独立流实际用的档位（诊断用；null = 没建）。 */
     @Volatile
     var activeNavAudioProfile: AudioProfile? = null
 
@@ -1241,14 +2066,15 @@ object SessionController {
     @Volatile
     var micUplink: MicUplink? = null
 
+    /** 本会话的 AirPlay 配对共享密钥，AMcar 车机麦输入流用它派生 Input key。 */
+    @Volatile
+    private var airplaySharedSecret: ByteArray? = null
+
     @Volatile
     var currentClient: AirPlayClient? = null
 
     /** 通话状态看门狗线程（音频会话期间每秒看一次 AudioManager.mode）。 */
     private var callWatcher: Thread? = null
-
-    @Volatile
-    var currentHiddenSource: HiddenDisplaySource? = null
 
     /** 当前会话的共享密钥与接收端地址：投影授权晚于连接时，动态补启音频用。 */
     @Volatile
@@ -1272,6 +2098,16 @@ object SessionController {
     /** 本轮真正用上的音频档位（拆链归因与记忆回写用；null = 本次没有音频）。 */
     @Volatile
     private var activeAudioProfile: AudioProfile? = null
+
+    /**
+     * 当前媒体音频流的 `streamConnectionID`（0 = 没有/已拆）。
+     *
+     * 重建音频流时必须**先按这个 id TEARDOWN 旧流**：宝马车机对同一
+     * `(type, audioType)` 上的第二条流一律 `400 Bad Request`（1.2.81 现场连按 4 次
+     * 「立即重启一次」全是 400），旧流不拆就永远建不起来。
+     */
+    @Volatile
+    private var activeAudioConnectionId: Long = 0L
 
     /**
      * 当前发给车机的音频档采样率（Hz）；0 = 本次没有音频流。
@@ -1336,6 +2172,8 @@ object SessionController {
         }
         // 导航借用归还时若正在通话，通话流不拆
         if (audioInCallMode && client.phoneOwnsAudio) return audioSender?.isRunning == true
+        navigationDucking?.close()
+        navigationDucking = null
         val type = activeCallProfile?.streamType ?: activeAudioProfile?.streamType
         // 导航独立流的类型可能和主音频不同（例如语音档落在 101 上就是 101/100 各一条），
         // 拆链要按各自类型分别 TEARDOWN，漏掉的那条只能等车机自己超时回收。
@@ -1364,9 +2202,15 @@ object SessionController {
         when (audioIntent.onCarAudioTransfer(transfer, MediaSessionsState.nowPlaying?.playing == true)) {
             CarPlayAudioIntent.MediaCommand.PAUSE -> {
                 appendLog("RESOURCE: 车机接管/静音借用主音频（$transfer）——暂停本机媒体播放")
-                // 混音器里排队的媒体 PCM 一并丢掉：静音后不再漏出一截音乐
-                audioSender?.clearPcm(io.github.shaonialife.carptocar.audio.AudioSource.MEDIA)
-                CarLifeHijack.pauseMediaFromCar("车机接管/静音借用主音频")
+                // 媒体流待发的 PCM 一并丢掉：静音后不再漏出一截音乐
+                audioSender?.clearPcm()
+                // 只有临时借用（静音键/原车通话）才给门禁开「超时自恢复」出口：车机常在
+                // 100ms 内就把主音频还回来却漏发归还通知，永久拦会让再播一直无声。
+                // 永久接管（切原车 FM）保持真让出——否则 PCM 会与车机原生音源双声。
+                CarLifeHijack.pauseMediaFromCar(
+                    "车机接管/静音借用主音频",
+                    autoRelease = transfer == AirPlayResourceState.CarAudioTransfer.BORROWED_CONSTRAINED,
+                )
             }
 
             CarPlayAudioIntent.MediaCommand.RESUME -> {
@@ -1447,17 +2291,6 @@ object SessionController {
      */
     private const val AUDIO_REBUILD_DELAY_MS = 2_500L
 
-    /**
-     * 解冻后重建会话的退避序列（ms）。
-     *
-     * 车机撤会话到重新开放 AirPlay 端口之间有一段空窗，紧贴着重连只会被
-     * Connection refused 打回；3/6/12/24 秒四轮覆盖 45 秒，足够它把旧会话收干净。
-     */
-    private val recoveryBackoffMillis = longArrayOf(3_000L, 6_000L, 12_000L, 24_000L)
-
-    /** 每次重建后给交接流程的观察窗：配对 + SETUP + RECORD 正常 3~6 秒出首帧。 */
-    private const val RECOVERY_SETTLE_MILLIS = 8_000L
-
     /** 兼容模式常开监听的复检间隔：监听/占位记录掉了多久之内必须被发现。 */
     private const val BT_COMPAT_REVIVE_MILLIS = 30_000L
 
@@ -1528,6 +2361,9 @@ object SessionController {
             // 旋钮的锚点是「上一笔真触摸的位置」，跨会话残留会让新会话的第一次转动
             // 落在上轮的用户停手处；顺手把积压动作丢掉（此时已经没有触摸通道可走）。
             KnobRouter.reset()
+            // 硬键按钮位的边沿状态同理：跨会话残留会让新会话第一帧误判成「刚按下」。
+            lastKnobPressed = false
+            lastKnobBackPressed = false
             // 挂起的「等车机归还后重启音频」属于上一轮会话，不能带进下一轮。
             pendingAudioRebuild = null
             retireSessionResources()
@@ -1540,11 +2376,7 @@ object SessionController {
                 // 同时记录对端断链避让窗口，交由车机主动回连或下发新的连接邀请。
                 BtSessionGate.noteRemoteSessionEnded()
                 pendingInviteAtMs = 0L
-                synchronized(connectRetryLock) {
-                    connectRetryGeneration++
-                    connectRetryScheduled = false
-                    connectRetryAttempt = 0
-                }
+                reconnectGate.reset("已建立会话由对端结束")
                 phaseHint = "车机已断开本次会话，等待车机重连邀请…"
                 appendLog("SESSION: 已建立会话由对端结束（$reason）——转入被动等待车机邀请或蓝牙回连")
             } else {
@@ -1642,9 +2474,6 @@ object SessionController {
      */
     @Volatile
     private var pendingInviteAtMs: Long = 0L
-
-    /** 解冻恢复的互斥：一次只允许一条恢复线程，避免冻结抖动叠出好几轮并行重建。 */
-    private val freezeRecovery = AtomicBoolean(false)
 
     /** 用户当前是否希望保持连接（「启动连接」置 true、「断开」置 false）——解冻恢复的前置条件。 */
     @Volatile
@@ -1746,26 +2575,21 @@ object SessionController {
             appendLog("PROC: 解冻后用户已断开——不自动恢复")
             return
         }
-        if (!freezeRecovery.compareAndSet(false, true)) {
-            appendLog("PROC: 上一次解冻恢复还在进行——本次跳过")
-            return
-        }
         Bg.run("freeze-recovery") {
             try {
                 recoverAfterFreeze(frozenMillis)
             } catch (error: Exception) {
                 appendLog("PROC: 解冻恢复异常 - ${error.message ?: error.javaClass.simpleName}")
-            } finally {
-                freezeRecovery.set(false)
             }
         }
     }
 
     /**
-     * 解冻后的恢复流程：先给积压的帧一点时间自己缓过来，仍无画面才按退避重建。
+     * 解冻后的恢复流程：先给积压的帧一点时间自己缓过来，仍无画面才交给 [reconnectGate]。
      *
-     * 退避间隔逐轮翻倍（3/6/12/24 秒）：车机撤会话后要先关旧会话、再重新开放 AirPlay
-     * 端口，这段时间里猛怼只会被 Connection refused 打回来，还多刷一堆失败日志。
+     * 车机撤会话后要先关旧会话、再重新开放 AirPlay 端口，紧贴着重连只会被
+     * Connection refused 打回来。退避与互斥统一由 [ReconnectGate] 负责，与建链失败
+     * 重试共用同一份预算——两套并行会让 MGU-81 每 10~20 秒重连一次。
      */
     private fun recoverAfterFreeze(frozenMillis: Long) {
         val seconds = frozenMillis / 1_000
@@ -1789,46 +2613,24 @@ object SessionController {
                 } +
                 "，推流=" + (if (isStreaming()) "在" else "已断"),
         )
-        if (endpoint == null) {
+        if (endpoint == null || lastSessionTarget == null) {
             // 还没有热点凭据：重连只能靠车机重新下发 0x4301，先把蓝牙监听拉起来等
             appendLog("PROC: 无端点可重走——重新拉起蓝牙链路，等车机回连")
             restartBluetoothForRecovery()
             return
         }
-        recoveryBackoffMillis.forEachIndexed { index, delay ->
-            if (connectCancelled || isStreaming()) return
-            sleepQuietly(delay)
-            if (connectCancelled || isStreaming()) return
-            appendLog(
-                "PROC: 重建会话 第 ${index + 1}/${recoveryBackoffMillis.size} 次" +
-                    "（退避 ${delay}ms · 端点 ${endpoint.ssid}）",
-            )
-            // 上一轮可能卡在「会话处理中」：冻结后它已不可能再推进，强释放让本轮进场。
-            // 不清的话 onCarPlayEndpoint 会直接以「已有会话在处理中」把恢复请求丢掉。
-            if (attemptGate.isActive) {
-                appendLog("PROC: 上一轮仍占着闸门——" + attemptGate.describe())
-                attemptGate.end("解冻后自动恢复——强制释放上一轮")
-            }
-            restartBluetoothForRecovery()
-            onCarPlayEndpoint(endpoint, "解冻后自动恢复 #${index + 1}")
-            // 给这一轮交接起步的时间：配对 + SETUP + RECORD 正常在 3~6 秒内出首帧
-            var waited = 0L
-            while (waited < RECOVERY_SETTLE_MILLIS) {
-                sleepQuietly(500)
-                waited += 500
-                if (connectCancelled || isStreaming()) break
-            }
-            if (isStreaming()) {
-                appendLog("PROC: ✓ 会话已自动恢复（第 ${index + 1} 次尝试）")
-                return
-            }
+        // 冻结期间 onSenderLinkClosed 会把取消标志置真；判据是用户意图（sessionWanted），
+        // 用户没断开就把它清掉，否则统一的重试入口会把自己拦下来。
+        connectCancelled = false
+        // 上一轮可能卡在「会话处理中」：冻结后它已不可能再推进，强释放让恢复进场。
+        if (attemptGate.isActive) {
+            appendLog("PROC: 上一轮仍占着闸门——" + attemptGate.describe())
+            attemptGate.end("解冻后自动恢复——强制释放上一轮")
         }
-        if (!connectCancelled && !isStreaming()) {
-            appendLog(
-                "PROC: 自动恢复未成功（${recoveryBackoffMillis.size} 次退避都没起来）——" +
-                    "请手动点「启动连接」；若反复如此，把日志发出来",
-            )
-        }
+        // 退避、互斥、令牌作废全部交给 scheduleConnectRetry（建链失败也走同一条路）。
+        // 以前这里另有一套 3/6/12/24 秒循环，与建链失败重试叠加成每 10~20 秒一轮的
+        // 重连风暴（MGU-81 日志 17:43~17:47）；两套必须合一。
+        scheduleConnectRetry("解冻后自动恢复（冻结 ${seconds}s）")
     }
 
     /** 恢复前把蓝牙组件拉起来（已运行则空操作）。真车/测试台两条路径都拉，判断交给组件自身。 */
@@ -1995,6 +2797,12 @@ object SessionController {
     /** 音频配置守卫是否在跑（一轮 connect 只拉一条线程）。 */
     private val audioGuardRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    /** P1 主动取主音频每轮只排一次；随会话退役复位。 */
+    private val proactiveAudioScheduled = AtomicBoolean(false)
+
+    /** 连上后主动取一次主音频的延迟（ms）：等首帧出屏、控制会话就绪后再动，别让车机看门狗盯空屏。 */
+    private const val PROACTIVE_AUDIO_DELAY_MS = 1_500L
+
     /**
      * 音频配置守卫：会话期间**持续**断开目标车机的 HFP/A2DP（2026-11-08 按宝马 fork 移植）。
      *
@@ -2004,16 +2812,47 @@ object SessionController {
      * 2~4 分钟的连/断循环——守卫在工作，但用户看着像「蓝牙坏了」，所以日志里
      * 每次重断都写一行，便于事后区分「守卫在干活」与「真的在抖」。
      *
-     * 退出条件（任一命中）：用户断开、iAP2 会话建立（[BtSessionGate.sessionActive]）、
-     * 已经开始推流、或盯满 [AudioProfileGuardPolicy.MAX_MILLIS]。
+     * 退出条件（任一命中）：用户断开、**本轮 RFCOMM 已连入**、iAP2 bring-up、
+     * CarPlay 端点拿到、已经开始推流、或盯满 [AudioProfileGuardPolicy.MAX_MILLIS]。
+     *
+     * 2026-11-21 收紧：原先用 `iap2Ready`（完整 bring-up）作退出条件，别克卡在
+     * `0x4300` ACK 时它就一直不来——08:17 那轮连踢 6 次、跨 90 秒，而踢 HFP 会带
+     * ACL 一起断。改为「车机一连入 `…caff` 就停」（bmw134 的收敛结论），并用
+     * 本轮连入计数区分上一轮残留；RFCOMM 后另留 1 次上限兜竞态。
+     *
+     * 2026-11-19 收紧：会话一旦激活就**连一轮都不跑**（以前是先起线程、下一拍才发
+     * 现该停，这中间仍可能把刚连上的 HFP/A2DP 掐一次），断开动作前还会二次确认，
+     * 收工时把「因为哪个条件停的」写进日志——见 [AudioGuardGate]。
      */
     private fun startAudioProfileGuard() {
+        // 用户开关（[BtAudioHoldOption]，默认关）：打开后建链期完全不碰车机的
+        // HFP/A2DP。2026-11-26 的 MBUX issue：守卫在车机还没连入时反复断配置文件，
+        // 车机把整条 ACL 一起拽掉，HyperOS 在这种异常断链下丢链路密钥，下一轮
+        // 加密失败 → `bond-loss reason: 2`。日志里守卫自己也写着「再踢只会把 ACL
+        // 一起打掉」。做成开关而不是按车型门控：建链早期还拿不到可靠的车型串。
+        if (BtAudioHoldOption.enabled) {
+            appendLog(
+                "BT-GUARD: 「建链期不断开音频配置文件」开关已打开——本轮不盯 HFP/A2DP" +
+                    "（奔驰 MBUX 等连上就断的车机用这个）",
+            )
+            return
+        }
+        // 快照必须在起线程前取：否则上一轮残留的 RFCOMM 会被误判成本轮连入。
+        val connectCountAtStart = BtSessionGate.controlConnectCount
+        guardStopReason(connectCountAtStart)?.let { reason ->
+            appendLog(
+                "BT-GUARD: $reason——会话已激活，" +
+                    "本轮不再盯音频配置文件（不主动断开 HFP/A2DP）",
+            )
+            return
+        }
         if (!audioGuardRunning.compareAndSet(false, true)) return
         Thread({
             val ctx = appContext
             try {
                 if (ctx == null) return@Thread
                 val appCtx = ctx.applicationContext
+                val controlConnected = { BtSessionGate.controlConnectCount > connectCountAtStart }
                 val drops =
                     BtProfiles.guardAudioProfiles(
                         appCtx,
@@ -2021,15 +2860,12 @@ object SessionController {
                             BtSessionGate.activePeerAddress
                                 ?: TargetDevicePrefs.get(appCtx)?.address
                         },
-                        shouldStop = {
-                            !sessionWanted ||
-                                BtSessionGate.iap2Ready ||
-                                BtSessionGate.sessionActive ||
-                                isStreaming()
-                        },
+                        shouldStop = { guardStopReason(connectCountAtStart) != null },
                         onEvent = { line -> appendLog(line) },
+                        stopLabel = { guardStopReason(connectCountAtStart) ?: "会话状态已变化" },
+                        controlConnected = controlConnected,
                     )
-                appendLog("BT-GUARD: 守卫收工（共断开 $drops 次）")
+                appendLog("BT-GUARD: 守卫线程结束（共断开 $drops 次）")
             } catch (error: Throwable) {
                 appendLog("BT-GUARD: 守卫异常 - ${error.message ?: error.javaClass.simpleName}")
             } finally {
@@ -2040,6 +2876,22 @@ object SessionController {
             start()
         }
     }
+
+    /**
+     * 守卫收工原因。
+     *
+     * [connectCountAtStart] = 本轮守卫启动时 RFCOMM 连入计数；之后计数变大才说明是
+     * **本轮**车机连进来了，不能用上一轮残留的连接状态误判（那会让新一轮守卫根本不启动）。
+     */
+    private fun guardStopReason(connectCountAtStart: Long = -1): String? =
+        AudioGuardGate.stopReason(
+            sessionWanted = sessionWanted,
+            iap2Ready = BtSessionGate.iap2Ready,
+            sessionActive = BtSessionGate.sessionActive,
+            streaming = isStreaming(),
+            controlConnected =
+                connectCountAtStart >= 0 && BtSessionGate.controlConnectCount > connectCountAtStart,
+        )
 
     /**
      * 一轮建链失败后的自动重试（3s / 10s / 30s 三档）。
@@ -2055,41 +2907,16 @@ object SessionController {
     private fun scheduleConnectRetry(reason: String) {
         if (connectCancelled || !sessionWanted || isStreaming()) return
         val target = lastSessionTarget ?: return
-        var delay = 0L
-        var attempt = 0
-        var generation = 0
-        synchronized(connectRetryLock) {
-            if (connectRetryScheduled) {
-                appendLog("RETRY: 已有一轮重试在排队——本次失败不再叠加")
-                return
-            }
-            if (connectRetryAttempt >= CONNECT_RETRY_BACKOFF_MS.size) {
-                appendLog(
-                    "RETRY: 已连续失败 ${connectRetryAttempt} 轮，停止自动重试——" +
-                        "请在车机上把 CarPlay 关掉再打开（或熄火重上电）后，手动点「启动连接」",
-                )
-                return
-            }
-            attempt = connectRetryAttempt
-            delay = CONNECT_RETRY_BACKOFF_MS[attempt]
-            connectRetryScheduled = true
-            // 令牌必须与「占用排队位」在同一把锁里取：分两步读时，中间若有用户点击/
-            // 车机邀请把令牌 +1，这一次退避就会把**新一轮**的令牌当成自己的，
-            // 醒来后判定「没过期」并再起一轮 —— 正是要避免的两轮并行交接。
-            generation = connectRetryGeneration
-        }
+        // 排队位、退避序号与作废令牌在同一把锁里一次性取到（见 ReconnectGate）
+        val reserved = reconnectGate.reserve(reason) ?: return
         Bg.run("connect-retry") {
             try {
                 appendLog(
-                    "RETRY: $reason——${delay / 1_000}s 后自动重试" +
-                        "（第 ${attempt + 1}/${CONNECT_RETRY_BACKOFF_MS.size} 次）",
+                    "RETRY: $reason——${reserved.delayMillis / 1_000}s 后自动重试" +
+                        "（第 ${reserved.attempt + 1}/${reconnectGate.maxAttempts} 次）",
                 )
-                sleepQuietly(delay)
-                val stale =
-                    synchronized(connectRetryLock) {
-                        connectRetryGeneration != generation
-                    }
-                if (stale) {
+                sleepQuietly(reserved.delayMillis)
+                if (reconnectGate.isStale(reserved)) {
                     appendLog("RETRY: 等待期间已有新一轮接手（车机邀请/用户操作）——本次重试作废")
                     return@run
                 }
@@ -2097,11 +2924,17 @@ object SessionController {
                     appendLog("RETRY: 条件已变（取消/正在连/已出画面）——跳过本次重试")
                     return@run
                 }
-                synchronized(connectRetryLock) { connectRetryAttempt = attempt + 1 }
-                appendLog("RETRY: 发起第 ${attempt + 1} 次自动重试（端点 ${target.endpoint.ssid}）")
-                onCarPlayEndpoint(target.endpoint, "建链失败自动重试 #${attempt + 1}", onCurrentWifi = target.onCurrentWifi)
+                reconnectGate.noteStarted(reserved)
+                appendLog("RETRY: 发起第 ${reserved.attempt + 1} 次自动重试（$reason · 端点 ${target.endpoint.ssid}）")
+                // 解冻恢复也走这里：重连前先确保 BT 监听还活着（已运行则空操作）
+                restartBluetoothForRecovery()
+                onCarPlayEndpoint(
+                    target.endpoint,
+                    "自动重试 #${reserved.attempt + 1}（$reason）",
+                    onCurrentWifi = target.onCurrentWifi,
+                )
             } finally {
-                synchronized(connectRetryLock) { connectRetryScheduled = false }
+                reconnectGate.finish()
             }
         }
     }
@@ -2134,21 +2967,12 @@ object SessionController {
             appendLog("CTRL: 车机邀请到达——本轮已有会话在处理中，交给它（不并行再起一轮）")
             return
         }
-        val exhausted =
-            synchronized(connectRetryLock) {
-                if (connectRetryAttempt >= CONNECT_RETRY_BACKOFF_MS.size) {
-                    true
-                } else {
-                    // 邀请打断退避：令牌 +1，挂在睡眠里的重试线程醒来就作废
-                    connectRetryGeneration++
-                    connectRetryScheduled = false
-                    false
-                }
-            }
+        // 邀请比退避计时器权威：令牌 +1，挂在睡眠里的旧重试醒来就作废
+        val exhausted = reconnectGate.invalidateForInvite()
         if (exhausted) {
             appendLog(
                 "CTRL: 车机仍在邀请（本轮共 ${ctrlAdvertiser?.inviteCount ?: 0} 次），" +
-                    "但已连续失败 ${CONNECT_RETRY_BACKOFF_MS.size} 轮——不再自动重连；" +
+                    "但已连续失败 ${reconnectGate.maxAttempts} 轮——不再自动重连；" +
                     "请重启车机侧 CarPlay 后手动点「启动连接」",
             )
             return
@@ -2376,6 +3200,50 @@ object SessionController {
         "wifi=${wifiConnector?.currentNetwork != null} " +
             "bt=${bluetoothServer?.isRunning == true} ctrl=${(ctrlAdvertiser?.port ?: -1) > 0}"
 
+    /**
+     * 首页「连接阶段」卡片的一次只读取样（每 1s 由 MainActivity 调用）。
+     *
+     * 这里只集合已经存在的事实，不改任何会话状态：
+     *  - RECORD / SETUP / 归属取当前 AirPlayClient；
+     *  - 视频帧取 VideoSender 与 CarLife 引擎已送达帧；
+     *  - 计时取 TimingServer 的请求/应答计数；
+     *  - TCP 的 ack/队列/重传本机无采样，卡片显示「—」而不是伪造 0。
+     */
+    fun connectionStageSnapshot(): ConnectionStageSnapshot {
+        val client = currentClient
+        val video = videoSender
+        val audio = audioSender
+        val timing = client?.timingStats
+        val carW = activeCarWidth
+        val carH = activeCarHeight
+        val streamW = activeStreamWidth
+        val streamH = activeStreamHeight
+        return ConnectionStageSnapshot(
+            active = isSessionEstablished() || sessionStarting,
+            hint = phaseHint ?: (connectBudget.currentStage?.label ?: "尚未发起连接"),
+            stage = connectBudget.currentStage?.label ?: if (isStreaming()) "推流中" else "空闲",
+            recordAccepted = client?.recordAccepted == true,
+            resourcesAccepted = client?.wasSessionEstablished == true,
+            controlReady = client?.controlSessionAlive == true,
+            wifiReady = BtSessionGate.iap2Ready || client?.sessionEstablished == true ||
+                wifiConnector?.currentNetwork != null && video?.isRunning == true,
+            videoChannelReady = video?.isRunning == true,
+            audioChannelReady = audio?.isRunning == true,
+            screenOwnedByPhone = client?.phoneOwnsScreen,
+            displaySize = if (carW > 0 && carH > 0) "${carW}×${carH}" else null,
+            videoFormat = if (streamW > 0 && streamH > 0) "${streamW}×${streamH} H.264" else null,
+            writtenFrames = video?.framesSentTotal ?: 0L,
+            sourceFrames = CarLifeHijack.framesDelivered,
+            uiRequests = resourceStreams?.screenLossCount?.toLong() ?: 0L,
+            screenRebuilds = resourceStreams?.screenResumeCount?.toLong() ?: 0L,
+            audioPackets = audio?.packetsSentTotal ?: 0L,
+            signalPackets = audio?.nonSilentPacketsTotal ?: 0L,
+            timingRequests = timing?.requests ?: 0L,
+            timingReplies = timing?.replies ?: 0L,
+            timingReplyAgeMs = timing?.lastReplyAgeMs,
+        )
+    }
+
     /** 会话是否活跃（推出流进程或 BT 任一在跑）。 */
     fun isSessionRunning(): Boolean =
         videoSender?.isRunning == true ||
@@ -2451,6 +3319,9 @@ object SessionController {
         // 车机声明快照同样按轮清空：上一台车的「可收清单」绝不能拿来裁这一台
         // （清单是 MIB3 突发两条专用消息的裁剪判据，串轮次会误裁）。
         AccessoryDeclaration.reset()
+        // 导航订阅是链路级状态：上一轮车机的 0x5200 声明不能带到这一轮
+        Iap2RouteGuidance.reset()
+        stopRouteGuidanceHeartbeat()
         auditSummarizedCount = -1
         // RTSP 全量报文落盘（files/rtsp-YYYYMMDD.log）
         io.github.shaonialife.carptocar.util.RtspDump.init(context.filesDir)
@@ -2462,11 +3333,7 @@ object SessionController {
         idleListening = false
         // 新一次点击 = 新的重试预算（上一轮用完的三次不该算到这一轮头上）；
         // 令牌 +1 让还在退避睡眠里的旧线程作废，避免与手动这一轮并行交接
-        synchronized(connectRetryLock) {
-            connectRetryAttempt = 0
-            connectRetryGeneration++
-            connectRetryScheduled = false
-        }
+        reconnectGate.reset("新一轮手动启动连接")
         // 新一轮 = 新的链路状态：上一轮丢过的 wlan0 不影响这一轮的判定
         wifiLinkLost = false
         wifiWatchdog?.start()
@@ -2613,11 +3480,7 @@ object SessionController {
         BtSessionGate.noteManualStop()
         // 用户终态同样作废排队中的自动重试——它醒来第一件事就是检查 sessionWanted，
         // 但先让令牌变一次，日志就能明确写出「用户已断开，本次重试作废」
-        synchronized(connectRetryLock) {
-            connectRetryGeneration++
-            connectRetryScheduled = false
-            connectRetryAttempt = 0
-        }
+        reconnectGate.reset("用户手动断开")
         SessionTrace.sessionEnd("用户手动断开")
         pendingEndpointUpdate = null
         retireSession()
@@ -2679,6 +3542,7 @@ object SessionController {
     private fun retireSessionResources() {
         val retired = currentClient
         currentClient = null
+        proactiveAudioScheduled.set(false)
         resourceStreams?.close()
         resourceStreams = null
         retired?.cancelled = true
@@ -2689,20 +3553,28 @@ object SessionController {
         CarLifeHijack.detach()
         // 回调属于上一轮会话（捕获了旧的 appendLog 语境），退役时一并摘掉。
         CarLifeHijack.onActualStreamSize = null
+        // 注意：onNaviSourceDisconnected 不再在这里置 null。它在 init 里进程级注册，
+        // 且每轮配对起步都会 retire——一旦置空就再没人重装，引擎断开事件会永久丢失。
+        // 跨轮误触发改由 onCarLifeNavSourceDisconnected 内部的活跃态守卫拦截。
+        // 导航引导心跳/订阅状态同样按轮清理：留着会在断开后继续打 10s 空转节拍，
+        // 新一轮车机若重新订阅 0x5200 还会收到上一轮的旧诱导快照。
+        stopRouteGuidanceHeartbeat()
+        Iap2RouteGuidance.reset()
         videoSender?.stop()
         videoSender = null
-        // 暗幕/常亮随会话收掉（本方法在每轮配对起步也会执行，新一轮推流起来后会重新置位）
-        ScreenDimmer.setSessionActive(false)
         audioSender?.stop()
         audioSender = null
         // 导航独立流（实验）随会话一起收：留着会在下一轮被当成「已建好」而跳过重建
         navAudioSender?.stop()
         navAudioSender = null
         activeNavAudioProfile = null
+        navigationDucking?.close()
+        navigationDucking = null
         // 麦克风上行跟着音频流一起收：车机那边流一停就不会再推，留着端口空转没意义。
         // stop() 里会落 wav 并打一行 `MIC: 结论——…`，所以必须在会话日志收尾之前调。
         micUplink?.stop()
         micUplink = null
+        closeAmcarMicBridge()
         // 通话场景标记必须随会话清掉：留着的话下一轮会被当成「已经在通话档」，
         // 进入通话时 switchAudioScene 直接返回 true，一条通话流都不会建。
         audioInCallMode = false
@@ -2710,10 +3582,6 @@ object SessionController {
         rejectedCallProfileKey = null
         currentSharedSecret = null
         currentAudioHost = null
-        currentHiddenSource?.release()
-        currentHiddenSource = null
-        TouchRouter
-            .reset()
         // 本机应用态静默收尾（此刻会话正在拆，补发没人收，只会在日志里留一条发送失败）
         appStateReporter.stop(publishFinal = false)
         retired?.let {
@@ -2733,11 +3601,7 @@ object SessionController {
         // （2026-10-16 实测）。BT 退役只在用户终态做，见 disconnect()。
         // 解除会话静默：出站探测恢复（下次会话建立时会再次置位）
         BtSessionGate.sessionActive = false
-        // 「强制应用横屏」覆盖随会话结束统一复原（应用回到手机侧正常竖屏形态）。
-        // 异步：每应用两次 am compat shell 往返，6 个应用实测 ~1.6s；此前同步跑在
-        // 配对前，等于每次连接白等 1.6s（2026-10-18 实测）。执行器串行保证
-        // 「先复原上一会话、后写入本会话」的顺序。
-        appContext?.let { ctx -> AppOrientationCompat.resetAllAsync(ctx, ::appendLog) }
+        BtSessionGate.clearBluetoothHandedOff()
         // 协议一致性汇总：放在最后一行，拆链原因与问题清单一前一后，反馈日志时最上面、
         // 最下面各有一条结论，不用翻中间过程。
         flushProtocolAudit("会话退役")
@@ -2763,11 +3627,53 @@ object SessionController {
         }
     }
 
-    /** 源端播放状态仅登记播放周期，具体资源与音频流切换统一在会话工作线程执行。 */
+    /**
+     * 源端播放状态：登记播放周期，具体资源与音频流切换统一在会话工作线程执行。
+     *
+     * 与控制事件同一套互斥双路径：装配了协议门面就走 Registry 的 FIRST_MATCH
+     * （`CarPlayModule.onPlaybackIntent` 委托回 [applyPlaybackIntent]），
+     * 未装配直接调本地函数；两路共用同一份实现，不会重复调和资源。
+     */
     fun onSourceAudioPlayback(
         media: Boolean,
         navigation: Boolean,
         newMediaIntent: Boolean = false,
+    ) {
+        applyNavigationDucking(navigation)
+        if (ProtocolRegistry.hasConsumer(Capability.PLAYBACK_INTENT)) {
+            ProtocolRegistry.route(
+                ProtocolEvent.PlaybackIntent(
+                    media = media,
+                    navigation = navigation,
+                    newMediaIntent = newMediaIntent,
+                    from = ProtocolId.CARLIFE,
+                ),
+                Delivery.FIRST_MATCH,
+            )
+            return
+        }
+        applyPlaybackIntent(media, navigation, newMediaIntent)
+    }
+
+    /**
+     * 导航播报压低：TTS 边沿的**汇聚点**（9240/9241 两条路都经 onSourceAudioPlayback）。
+     * 放在路由之前，协议门面装配与否都生效。只在 101 导航流真在跑时发——否则
+     * 给一条不存在的流发 duck 只会把音乐压低却没有导航补偿。
+     */
+    private fun applyNavigationDucking(navigation: Boolean) {
+        val ducking = navigationDucking ?: return
+        if (navigation) {
+            ducking.begin()
+        } else {
+            ducking.end()
+        }
+    }
+
+    /** 播放意图的唯一实现：门面委托与未装配路径都落在这里。 */
+    private fun applyPlaybackIntent(
+        media: Boolean,
+        navigation: Boolean,
+        newMediaIntent: Boolean,
     ) {
         audioIntent.setPlayback(media, navigation, newMediaIntent)
         resourceStreams?.reconcile()
@@ -3925,34 +4831,72 @@ object SessionController {
         setup: AirPlayClient.SetupInfo,
         initial: VideoSender?,
         factory: (AirPlayClient.ScreenStreamInfo) -> VideoSender,
-    ) = CarPlayResourceStreams(
+    ): CarPlayResourceStreams = CarPlayResourceStreams(
         client = client,
         sessionKey = secret,
         displayUuid = setup.displayUuid,
         audioIntent = audioIntent,
         initialSender = initial,
         createSender = factory,
-        onScreenPaused = {
+        onScreenPaused = { streamKept ->
             synchronized(sessionLifecycleLock) {
                 if (currentClient === client) {
-                    CarLifeHijack.detach()
-                    ScreenDimmer.setSessionActive(false)
-                    phaseHint = "车机暂时持有主屏资源，等待显示请求或归还"
-                    appendLog("RESOURCE: 主屏暂由车机持有；保留控制会话，等待 requestUI 或资源归还")
+                    // 「这次给屏 → 被抢」之间我们到底送出去几帧、活了多久：车机抢屏若恒定落在
+                    // 首帧后 100~300ms，就是它一收到我们的帧就出问题，与用户操作无关。
+                    val frames = CarLifeHijack.framesDelivered - videoSessionFrameBase
+                    val aliveMs =
+                        if (screenResumedAtMs == 0L) {
+                            -1L
+                        } else {
+                            android.os.SystemClock.elapsedRealtime() - screenResumedAtMs
+                        }
+                    // 实验开关：保留视频流时**不能 detach**——采集端一连断开，编码器就没帧可送，
+                    // 「不拆流」也就名存实亡。
+                    if (!streamKept) CarLifeHijack.detach()
+                    phaseHint =
+                        if (streamKept) {
+                            "车机暂时持有主屏资源——视频流保留，归还后立即恢复"
+                        } else {
+                            "车机暂时持有主屏资源，等待显示请求或归还"
+                        }
+                    appendLog(
+                        if (streamKept) {
+                            "RESOURCE: 主屏暂由车机持有；视频流保留（实验开关，未 TEARDOWN）" +
+                                " · 本次已送 $frames 帧" +
+                                if (aliveMs >= 0) " / 已存活 ${aliveMs}ms" else ""
+                        } else {
+                            "RESOURCE: 主屏暂由车机持有；保留控制会话，等待 requestUI 或资源归还" +
+                                " · 本次送流 $frames 帧" +
+                                if (aliveMs >= 0) " / 存活 ${aliveMs}ms" else ""
+                        },
+                    )
                 }
             }
         },
-        onScreenResumed = { sender ->
+        onScreenResumed = { sender, soft ->
             synchronized(sessionLifecycleLock) {
                 if (currentClient !== client || client.cancelled || !client.phoneOwnsScreen) {
                     false
                 } else {
                     videoSender = sender
                     videoSessionFrameBase = CarLifeHijack.framesDelivered
-                    CarLifeHijack.attach(sender, ::appendLog)
-                    ScreenDimmer.setSessionActive(true)
+                    screenResumedAtMs = android.os.SystemClock.elapsedRealtime()
+                    if (soft) {
+                        // 沿用现有流：不重新 SETUP，但车机会把 HID 输入模式复位（触摸静默失效），
+                        // 所以必须重发 hidSetInputMode；画面靠补关键帧让解码器立刻出图。
+                        hidDeclaredUuids.forEach { uuid ->
+                            runCatching { client.sendHidSetInputMode(uuid, 0) }
+                        }
+                        sender.requestKeyFrame()
+                        appendLog(
+                            "RESOURCE: 主屏归还——沿用现有视频流（实验开关），补关键帧 + 重武装 HID" +
+                                "（${hidDeclaredUuids.size} 个设备）",
+                        )
+                    } else {
+                        CarLifeHijack.attach(sender, ::appendLog)
+                        appendLog("RESOURCE: 主屏归还，已重新 SETUP/RECORD 并恢复视频（音频所有权独立）")
+                    }
                     phaseHint = "主屏资源已归还，CarPlay 视频恢复"
-                    appendLog("RESOURCE: 主屏归还，已重新 SETUP/RECORD 并恢复视频（音频所有权独立）")
                     startCarlifeWaitNotice()
                     startFirstFrameGate()
                     startScreenHandoverGate(client)
@@ -3963,6 +4907,12 @@ object SessionController {
         onAudioOwnership = { owned -> applyAudioOwnership(context, client, secret, owned) },
         onFailure = { reason -> endClientSession(client, reason) },
         log = ::appendLog,
+        canPlayNavigationAudio = {
+            // 音频兼容实验 A 跳过导航流后，即使车机 /info 声明了 default 档也不要为导航
+            // 临时借用主音频——否则只是把原车音源掐成静音却无播报声。
+            !AudioCompatExperiment.current.skipNav &&
+                (navAudioSender?.isRunning == true || client.supportsAudioType(NAV_AUDIO_TYPE))
+        },
     )
 
     /**
@@ -4055,6 +5005,8 @@ object SessionController {
             appendLog("AUDIO: 明文会话（未配对）无共享密钥——跳过音频通道")
             return false
         }
+        // AMcar 车机麦桥的输入流密钥也从这份共享密钥派生，会话级保存。
+        airplaySharedSecret = sharedSecret
         if (host == null) {
             appendLog("AUDIO: 无接收端可用地址，跳过音频通道")
             return false
@@ -4072,15 +5024,41 @@ object SessionController {
                 AudioProfileMemory.clearAll(context.applicationContext)
                 appendLog("AUDIO: 本车机（$identity）有「全部档位拆链」的旧记忆，已自动清除并重试")
             }
-            val candidates = client.audioCandidates(preferCompat = audioPreferCompat)
-            var ordered = AudioProfileMemory.order(candidates, entry)
-            // 采样率偏好：把用户指定率的档提到最前（与 CarLife 引擎宣告的 MEDIA_SAMPLE_RATE
-            // 两端对齐，避免 44.1↔48 重采样）。只重排不删除，另一率的档仍留作兜底。
+            // 采样率：跟随车机（引擎最近一次宣告的实际输出率）/ 显式 48k / 44.1k。
+            // 排序在生成候选时就一次做完（只重排不删除），这里只留一行日志，
+            // 方便和 SETUP 实际协商出来的频率对照。
             val ratePref = io.github.shaonialife.carptocar.audio.AudioRatePreference.load(appContext)
-            if (ratePref.targetSampleRate != null) {
-                val before = ordered.map { it.sampleRate }.distinct()
-                ordered = ratePref.reorderCandidates(ordered)
-                appendLog("AUDIO: 采样率偏好=${ratePref.label}——优先 ${ratePref.targetSampleRate}Hz 档（重排前候选率=$before）")
+            val announcedRate = io.github.shaonialife.carptocar.audio.AudioRatePreference.announcedMediaRate(appContext)
+            val preferRate = ratePref.preferredRate(announcedRate)
+            appendLog(
+                if (ratePref == io.github.shaonialife.carptocar.audio.AudioRatePreference.AUTO) {
+                    "AUDIO: 采样率=跟随车机（引擎最近宣告 ${announcedRate?.let { "${it}Hz" } ?: "未知"}）" +
+                        "——优先 ${preferRate}Hz 档"
+                } else {
+                    "AUDIO: 采样率偏好=${ratePref.label}——优先 ${preferRate}Hz 档"
+                },
+            )
+            val candidates = client.audioCandidates(preferCompat = audioPreferCompat, preferRate = preferRate)
+            var ordered = AudioProfileMemory.order(candidates, entry)
+            // 直通（1.2.72 起音频只有这一条路径）没有混音器可利用两路，也尽量不编码：
+            // PCM 档优先，让引擎的 PCM 原样封包发走；车机只声明 AAC 时才被迫编码。
+            val pcmFirst = ordered.sortedBy { if (it.codec == io.github.shaonialife.carptocar.audio.AudioCodec.PCM) 0 else 1 }
+            if (pcmFirst.none { it.codec == io.github.shaonialife.carptocar.audio.AudioCodec.PCM }) {
+                appendLog(
+                    "AUDIO: 车机没有声明 PCM 档，媒体流只能走 AAC-LC 编码" +
+                        "（这不影响导航提示音；候选=${ordered.map { it.label }}）",
+                )
+            } else if (pcmFirst.first() !== ordered.first()) {
+                appendLog("AUDIO: 直通模式——PCM 档优先，AAC 仅作兜底")
+            }
+            ordered = pcmFirst
+            val beforeMediaGuard = ordered
+            ordered = AudioProfileMemory.prioritizeMedia48k(ordered, entry.rejected)
+            if (ordered.firstOrNull()?.key != beforeMediaGuard.firstOrNull()?.key && ordered.isNotEmpty()) {
+                appendLog(
+                    "AUDIO: 选档加固——未被否掉的 t100/media PCM48k 已提到 compatibility 之前" +
+                        "（避免接收端把媒体流按 realtime 100ms 缓冲）",
+                )
             }
             if (ordered.isEmpty()) {
                 appendLog("AUDIO: 没有可用音频档位（候选=${candidates.map { it.label }}）——仅推视频")
@@ -4153,6 +5131,7 @@ object SessionController {
                 micUplink = uplink
             }
             activeAudioProfile = profile
+            activeAudioConnectionId = audio.streamConnectionId
             activeAudioReceiverKey = identity
             activeAudioStartedAt = android.os.SystemClock.uptimeMillis()
             val sender =
@@ -4169,15 +5148,20 @@ object SessionController {
                     // 同步包目标端口：车机在 SETUP 应答里下发。缺了它就没有 RTP↔NTP 锚点，
                     // 接收端只能「按到达时刻猜」，严格的实现干脆不排播（2026-10-20 实测）。
                     controlPort = audio.controlPort,
+                    channelCount = profile.channels,
+                    // 队列治理（默认关）：只有媒体流做欠载加深 + 静音关流。
+                    isMedia = true,
+                    queueGovernorEnabled = AudioQueueOption.enabled,
                 )
             audioSender = sender
             if (!sender.startPassthrough()) {
                 audioSender = null
                 activeAudioProfile = null
+                activeAudioConnectionId = 0L
                 activeAudioStartedAt = 0L
                 false
             } else {
-                // 导航播报独立流（实验，设置项 NavAudioRoute）：必须在第一次 RECORD **之前**
+                // 导航播报独立流（101 AltAudio/default）：必须在第一次 RECORD **之前**
                 // SETUP，一次会话级 RECORD 才能覆盖两条流。宝马车机收到第二次 RECORD 会关掉
                 // 自己的 AirPlay 服务（1.2.45 现场结论），这条红线不能碰。
                 startNavAudioChannel(client, sharedSecret, host, context)
@@ -4188,30 +5172,30 @@ object SessionController {
             appendLog("AUDIO: 通道启动异常 - ${error.message}")
             audioSender = null
             activeAudioProfile = null
+            activeAudioConnectionId = 0L
             activeAudioStartedAt = 0L
             false
         }
     }
 
     /**
-     * 给导航播报单独建一条音频流（**实验功能**，设置项 [NavAudioRoute]）。
+     * 给导航播报单独建一条音频流：**101 AltAudio / `default`**。
      *
-     * 只在三件事同时成立时建流：设置里选了 speechRecognition、车机 `/info` 声明了
-     * 该档、SETUP 回 200 且发送端起得来。任何一步不成立都只打一行日志并**保持混音**——
-     * 导航声音永远有路可走，不会因为实验失败变成没声音。
+     * 为什么是这条（1.2.72）：
+     *  - 混音器被整体删掉了（定拍泵、duck、水位裁剪、补静音一起删），导航不能再混进媒体流；
+     *  - 真 CarPlay 的导航提示音本来就落在这条 alt audio 通道上，车机按提示音处理，
+     *    要不要压低媒体由它自己决定——两路都给它，比在手机侧混音更符合协议；
+     *  - `audioType=default` 是这条通道上常见的那一档（不是 media）。
      *
-     * **`alert` 档已在 1.2.58 移除**：它不满足上面这条「失败无害」的前提。2026-11-16 的
-     * AUDI 4260 日志里，选了 alert 的会话每一次都在第二条流 SETUP 被回 400 之后
-     * **整条断掉**（车机把它当会话级致命错误），而那台车机上除 media / alert 之外
-     * 没有任何一档的位图含 PCM——所以 alert 是「唯一可能、但一碰就掉线」的选项，
-     * 不值得留在界面上让人点。
+     * 失败无害：车机没声明该档、SETUP 被拒、发送端起不来，都只打一行日志并让
+     * `navAudioSender` 保持 null。此时导航播报**没有声音**（明确的取舍：混音已经不存在），
+     * 但媒体音频照常——绝不把导航塞回媒体流，那等于把删掉的混音偷偷加回来。
      *
      * 两个刻意为之的约束：
-     *  1. `micPort = 0`：输入端口只属于 media 档。挂到语音/提示音档上，宝马车机会关掉
-     *     这条流甚至重启整机（2026-11-09 G38 `102/media input=0x0` 的现场结论）。
+     *  1. `micPort = 0`：输入端口只属于 media 档。挂到提示音档上，宝马车机会关掉这条流
+     *     甚至重启整机（2026-11-09 G38 `102/media input=0x0` 的现场结论）。
      *  2. 不在这里发 RECORD：RECORD 激活的是整个会话（空 plist），不是某一条流。本流在
-     *     第一次 RECORD 之前 SETUP，由 [onRecordedAll] 与主音频一起激活，因此不需要
-     *     「补发 RECORD」这个动作——那正是会弄死宝马车机的动作。
+     *     第一次 RECORD 之前 SETUP，由 [onRecordedAll] 与主音频一起激活。
      */
     @Synchronized
     private fun startNavAudioChannel(
@@ -4220,16 +5204,24 @@ object SessionController {
         host: String,
         context: Context,
     ) {
-        val route = NavAudioRoute.load(context.applicationContext)
-        val audioType = route.audioType ?: return
+        val audioType = NAV_AUDIO_TYPE
+        // 音频兼容实验 A：只建媒体流，不建 t101/default 导航独立流。
+        // 对所有车型生效；OFF 时照常建流，逐字节不变。
+        if (AudioCompatExperiment.current.skipNav) {
+            appendLog("AUDIO: 导航流（101/$audioType）—— 音频兼容实验 A 生效：跳过导航独立流（媒体流照常）")
+            return
+        }
         val secret =
             sharedSecret ?: run {
-                appendLog("AUDIO: 导航播报通道=${route.label} —— 没有会话密钥，保持混音")
+                appendLog("AUDIO: 导航流（101/$audioType）—— 没有会话密钥，导航播报将无声")
                 return
             }
         val profile =
             client.audioProfileForType(audioType) ?: run {
-                appendLog("AUDIO: 导航播报通道=${route.label} —— 车机未声明该档，保持混音（与音乐同一条流）")
+                appendLog(
+                    "AUDIO: 导航流（101/$audioType）—— 车机 /info 未声明该档，导航播报将无声" +
+                        "（媒体音频不受影响）",
+                )
                 return
             }
         val info =
@@ -4245,11 +5237,11 @@ object SessionController {
                     setupTimeoutMillis = 3_000,
                 )
             } catch (error: Exception) {
-                appendLog("AUDIO: 导航播报通道协商异常 - ${error.message} —— 保持混音")
+                appendLog("AUDIO: 导航流协商异常 - ${error.message} —— 导航播报将无声")
                 null
             }
         if (info == null) {
-            appendLog("AUDIO: 导航播报通道=${route.label} —— SETUP 失败，回退混音")
+            appendLog("AUDIO: 导航流（101/$audioType）SETUP 失败 —— 导航播报将无声")
             return
         }
         val nav =
@@ -4264,18 +5256,29 @@ object SessionController {
                 streamType = profile.streamType,
                 adtsFrames = AudioTuning.RAW_SPF.adts,
                 controlPort = info.controlPort,
+                channelCount = profile.channels,
+                // 导航流：不启用静音关流（播报有大段空白）与欠载加深。
+                isMedia = false,
+                queueGovernorEnabled = AudioQueueOption.enabled,
             )
         if (!nav.startPassthrough()) {
-            appendLog("AUDIO: 导航播报通道=${route.label} —— 发送端启动失败，回退混音")
+            appendLog("AUDIO: 导航流（101/$audioType）发送端启动失败 —— 导航播报将无声")
             return
         }
         navAudioSender = nav
         activeNavAudioProfile = profile
+        // 导航流建好后才启用压低：车机只有看到 101 上有独立流 + duckAudio 才把它当导航音轨。
+        // 捕获 client 快照，会话切换后旧状态机的命令不会打到新连接。
+        navigationDucking?.close()
+        navigationDucking =
+            NavigationDucking(
+                send = { duck -> currentClient === client && client.postNavigationDucking(duck) },
+                log = ::appendLog,
+            )
         appendLog(
-            "AUDIO: ✓ 导航播报已独立成流（${route.label}）—— ${profile.label} " +
+            "AUDIO: ✓ 导航播报已独立成流 t${profile.streamType}/$audioType —— ${profile.label} " +
                 "dataPort=${info.dataPort} controlPort=${info.controlPort}；" +
-                "9241 的 TTS 不再进主混音器，等会话 RECORD 一起激活。" +
-                "若车机导航没声音/音乐不再自动压低，把「导航播报通道」切回混音即可",
+                "9241 的 TTS 直投这条（车机按提示音处理，压低音乐由它决定），等会话 RECORD 一起激活",
         )
     }
 
@@ -4316,16 +5319,29 @@ object SessionController {
         audioRestartWorker.execute { restartAudioNow(reason) }
     }
 
-    private fun restartAudioNow(reason: String) {
+    /**
+     * 真正干活的重启（[requestAudioRestart] 与音频自愈共用）。
+     *
+     * @param resumePlayback 顺带恢复媒体播放。用户手动触发时为 true（三连击的语义就是
+     *   「我要声音回来」）；**自动自愈必须为 false**——用户可能自己按了暂停，
+     *   自动恢复播放属于「把用户没要的东西塞回去」。
+     * @return 是否「已经处理」（重建成功，或已挂起等车机归还主音频）；
+     *   false = 这条音频流没建起来，调用方（自愈看门狗）据此决定退避重试。
+     */
+    private fun restartAudioNow(
+        reason: String,
+        resumePlayback: Boolean = true,
+    ): Boolean {
         val client = currentClient
         if (client == null || client.cancelled || !client.controlSessionAlive) {
             appendLog("AUDIO: 重启音频（$reason）被忽略——当前没有在线的 CarPlay 会话")
             uiHintSink?.invoke("没有在线会话，无法重启音频")
-            return
+            return false
         }
-        audioSender?.restartPipeline(reason)
+        val sender = audioSender
+        val pipelineReset = audioSender?.restartPipeline(reason) ?: false
         navAudioSender?.restartPipeline(reason)
-        if (MediaSessionsState.nowPlaying?.playing != true) {
+        if (resumePlayback && MediaSessionsState.nowPlaying?.playing != true) {
             // 三连击的语义就是「我要声音回来」，所以这里无条件恢复一次播放；
             // 用户若本来就想暂停，自己再按一次暂停即可（比「重建完依然静音」可接受）。
             CarLifeHijack.resumeMediaFromCar("重启音频后恢复播放（$reason）")
@@ -4334,11 +5350,10 @@ object SessionController {
             pendingAudioRebuild = reason
             appendLog("AUDIO: 车机当前持有/借用主音频——先不抢，等它归还后再重建音频流（$reason）")
             uiHintSink?.invoke("音频已重置，等车机归还主音频后自动重建")
-            return
+            return true
         }
         pendingAudioRebuild = null
-        val sender = audioSender
-        if (sender != null && sender.isRunning) {
+        if (pipelineReset && sender != null && sender.isRunning) {
             val rebuilt = rebuildAudioChannel(reason)
             appendLog(
                 if (rebuilt) {
@@ -4348,10 +5363,11 @@ object SessionController {
                 },
             )
             uiHintSink?.invoke(if (rebuilt) "音频已重启" else "音频已重置（流重建失败，旧流仍在推）")
-            return
+            return rebuilt
         }
-        // 流根本没在推（引擎退出后没恢复、上一轮拆流没建回来）：这不是「重建」而是「补建」，
-        // 走与「资源取得」完全相同的路径，顺带把 RECORD 补上。
+        // 流根本没在推（引擎退出后没恢复、上一轮拆流没建回来、发包失败被 stop）：
+        // 这不是「重建」而是「补建」，走与「资源取得」完全相同的路径，顺带把 RECORD 补上。
+        appendLog("AUDIO: 发送端没在运行（$reason）→ 按补建处理：整条音频流重建")
         val context = appContext?.applicationContext
         val secret = currentSharedSecret
         val started =
@@ -4365,6 +5381,7 @@ object SessionController {
             },
         )
         uiHintSink?.invoke(if (started) "音频已重启" else "音频重启失败，详见日志")
+        return started
     }
 
     /**
@@ -4377,6 +5394,171 @@ object SessionController {
     private fun onRecordedAll() {
         audioSender?.onRecorded()
         navAudioSender?.onRecorded()
+        maybeScheduleProactiveAudio(currentClient)
+    }
+
+    /**
+     * P1（开关 `proactive_audio_on_link`，默认关）：会话建好后主动取一次主音频。
+     *
+     * 宝马 MGU-50-J 的脾气是「没有音频会话就不交屏」：视频和 ACK 都正常，车机停在
+     * 自己的主页，只有用户放首歌才切进 CarPlay。开关打开后，1.5 秒后（首帧已出、
+     * 控制会话已就绪）若无音频流且主音频不在手机手里，就置一次播放意图并走既有
+     * `modesChanged → SETUP → RECORD`。**未实车验证的通用化能力**——不按车机指纹
+     * 判定，由用户在设置里按车型自行开启。
+     */
+    private fun maybeScheduleProactiveAudio(client: AirPlayClient?) {
+        if (client == null || !DisplayPrefs.proactiveAudioOnLink(appContext ?: return)) return
+        if (!proactiveAudioScheduled.compareAndSet(false, true)) return
+        Thread({
+            try {
+                Thread.sleep(PROACTIVE_AUDIO_DELAY_MS)
+            } catch (_: InterruptedException) {
+                return@Thread
+            }
+            if (currentClient !== client || client.cancelled || connectCancelled) return@Thread
+            if (audioSender?.isRunning == true) return@Thread
+            if (client.phoneOwnsAudio) return@Thread
+            appendLog("AUDIO: 主动申请主音频（实验开关开）——无播放意图也取一次，专治「视频在送但车机不交屏」")
+            audioIntent.setPlayback(media = true, navigation = false, newMediaIntent = true)
+            resourceStreams?.reconcile()
+        }, "proactive-audio").apply { isDaemon = true }.start()
+    }
+
+    // ---- 音频自愈（2026-11-21）----
+
+    /** 自愈看门狗是否已启动（幂等，跟随进程而不是会话）。 */
+    private var audioSelfHealStarted = false
+
+    /** 连续「引擎在推 PCM、音频流已停」多久才动手（防抖，别让一次拆链收尾就触发重建）。 */
+    private const val AUDIO_HEAL_DEAD_MS = 3_000L
+
+    /** 每一轮最多重建几次；再失败就只提示用户（继续硬试只会 SETUP 风暴）。 */
+    private const val AUDIO_HEAL_MAX_ATTEMPTS = 5
+
+    /** 自愈看门狗节拍。 */
+    private const val AUDIO_HEAL_TICK_MS = 5_000L
+
+    /** 本轮自愈已尝试次数 / 下一次允许尝试的时刻（uptimeMillis）。 */
+    private var audioHealAttempts = 0
+    private var audioHealNextAt = 0L
+    private var audioHealGaveUp = false
+
+    /** 上一拍看到的丢弃计数（判断「还在持续丢」而不是「丢过就完了」）。 */
+    private var audioHealLastDropSeen = 0
+
+    /** 连续丢弃的开始时刻；0 = 当前没有在丢。 */
+    private var audioDeadSinceAt = 0L
+
+    /**
+     * 音频自愈看门狗：**音频流被 stop 掉之后，只要引擎还在推 PCM，就自动重建。**
+     *
+     * ## 为什么必须有（2026-11-21 实车日志）
+     *
+     * 17:27:14 与 17:37:14 各一次 `Message too long`（内核 `EMSGSIZE`），`AudioSender`
+     * 当场 `stop()` 整条音频通路。此后 10 分钟里引擎照常每 10 秒推 PCM、每 10 秒被丢弃，
+     * 日志喊了 60 遍「音频流已停」——**没有任何人接手**：
+     * 视频流的反复重协商（`type=110` TEARDOWN/SETUP）不带音频；
+     * 界面「重启一次」按钮在 `restartPipeline` 里被 `!running` 直接挡掉；
+     * 真正能重建的 RTSP SETUP 那一刻又被车机 reset 的控制通道拒成 400。
+     * 结果就是「画面正常、歌名在滚、就是没声音，必须重连」。用户要的是一个能自己好起来的东西。
+     *
+     * ## 判据为什么是这三个一起
+     *
+     * 1. `audioSender != null && !isRunning`——**建成过又停了**。`sender == null` 是
+     *    「本轮没要声音」（用户没勾音频），那是意图不是故障，绝不能自动重建；
+     * 2. `CarLifeHijack.audioDeadDrops` 还在涨——引擎真的在推 PCM（不是用户按了暂停、
+     *    也不是还没开始播）；连续涨满 [AUDIO_HEAL_DEAD_MS] 才算数，避免和收尾路径抢；
+     * 3. `client.phoneOwnsAudio`——车机借走主音频时抢建会把它的借用栈重置，
+     *    它归还时反而找不到自己的借用（既有路径会在归还后补做）。
+     *
+     * ## 退避
+     *
+     * 1 分钟 → 2 → 3 → 4 → 5 分钟，5 次失败后只打一行「请重启 App 或让车机重连」。
+     * 音频流一旦真的跑起来（`isRunning`）账本立刻清零——包括车机重连后新会话自带的流。
+     *
+     * 自愈走的恢复动作与用户手动「重启一次」完全一致（[restartAudioNow] 的补建分支），
+     * 唯一区别是**不恢复媒体播放**：用户可能自己按了暂停，自动把播放塞回去属于越权。
+     */
+    private fun startAudioSelfHealWatchdog() {
+        if (audioSelfHealStarted) return
+        audioSelfHealStarted = true
+        Thread({
+            while (true) {
+                try {
+                    Thread.sleep(AUDIO_HEAL_TICK_MS)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                runCatching { audioSelfHealTick() }
+                    .onFailure { appendLog("AUDIO: 音频自愈看门狗异常 - ${it.message}") }
+            }
+        }, "audio-self-heal").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun audioSelfHealTick() {
+        val sender = audioSender
+        // 音频在推 = 一切正常：账本清零（含「上一轮放弃」的标记，下次故障重新给机会）
+        if (sender != null && sender.isRunning) {
+            if (audioHealAttempts > 0 || audioHealGaveUp) {
+                appendLog("AUDIO: 音频流已恢复运行——自愈计账清零（此前尝试 $audioHealAttempts 次）")
+            }
+            audioHealAttempts = 0
+            audioHealGaveUp = false
+            audioHealNextAt = 0L
+            audioDeadSinceAt = 0L
+            audioHealLastDropSeen = 0
+            CarLifeHijack.resetAudioDeadDrops()
+            return
+        }
+        // 本轮还没建过音频流（没要声音 / 尚未协商出档位）：不折腾
+        if (sender == null) return
+        val client = currentClient
+        if (client == null || client.cancelled || !client.controlSessionAlive) return
+        // 通话中音频由 callWatcher 换档管理，别在这里抢
+        if (audioInCallMode) return
+
+        val now = android.os.SystemClock.uptimeMillis()
+        val drops = CarLifeHijack.audioDeadDrops
+        if (drops == audioHealLastDropSeen) {
+            // 这一拍没有任何新丢弃：引擎停了（用户暂停）或已经不在推 → 连续窗口断开
+            audioDeadSinceAt = 0L
+            return
+        }
+        audioHealLastDropSeen = drops
+        if (audioDeadSinceAt == 0L) audioDeadSinceAt = now
+        if (now - audioDeadSinceAt < AUDIO_HEAL_DEAD_MS) return
+        if (!client.phoneOwnsAudio) return
+        if (now < audioHealNextAt) return
+        if (audioHealAttempts >= AUDIO_HEAL_MAX_ATTEMPTS) {
+            if (!audioHealGaveUp) {
+                audioHealGaveUp = true
+                appendLog(
+                    "AUDIO: 音频自愈已放弃（连续 ${AUDIO_HEAL_MAX_ATTEMPTS} 次重建失败）——" +
+                        "请重启 App 或让车机重连后再试",
+                )
+            }
+            return
+        }
+
+        audioHealAttempts++
+        // 退避：第 1 次立刻试，之后 2/3/4/5 分钟（单位都是分钟）
+        audioHealNextAt = now + audioHealAttempts.coerceAtMost(5) * 60_000L
+        appendLog(
+            "AUDIO: 音频自愈（第 $audioHealAttempts/$AUDIO_HEAL_MAX_ATTEMPTS 次）——" +
+                "引擎仍在推 PCM，但音频流已停，自动重建整条流",
+        )
+        val healed = restartAudioNow("音频自愈（引擎在推 PCM 但音频流已停）", resumePlayback = false)
+        if (healed) {
+            audioDeadSinceAt = 0L
+            audioHealLastDropSeen = 0
+            CarLifeHijack.resetAudioDeadDrops()
+            appendLog("AUDIO: ✓ 音频自愈成功——声音应已恢复")
+        } else {
+            appendLog("AUDIO: 音频自愈本次没成功——${audioHealNextAt - now}ms 后再试")
+        }
     }
 
     /**
@@ -4406,7 +5588,28 @@ object SessionController {
         val context = appContext?.applicationContext ?: return false
         val old = audioSender ?: return false
         if (!old.isRunning) return false
-        appendLog("AUDIO: $reason → 重建音频流（接收端音频输出在通话期间被释放，需新建流才会重开）")
+        // 通话中在线的是通话档（activeCallProfile），这里按 activeAudioProfile 重建
+        // 会把通话流拆掉换成媒体流——声音直接串台。挂断后的切回由 switchAudioScene 负责。
+        if (audioInCallMode) {
+            appendLog("AUDIO: $reason → 当前在通话档上，不重建媒体流（挂断后会自动切回）")
+            return false
+        }
+        val oldConnId = activeAudioConnectionId
+        appendLog(
+            "AUDIO: $reason → 重建音频流（先 TEARDOWN 旧流 connId=$oldConnId、再 SETUP 新流：" +
+                "同一 (type,audioType) 上不允许两条并存）",
+        )
+        // 1) 先停发包：TEARDOWN 之后旧流不该再有包打到已释放的端口
+        old.stop()
+        audioSender = null
+        activeAudioStartedAt = 0L
+        // 2) 拆旧流。宝马车机对同一 (type,audioType) 的第二条流一律 400，
+        //    不拆就永远建不起来（1.2.81 现场连按 4 次「立即重启一次」全是 400）。
+        if (!client.teardownStreamById(profile.streamType, oldConnId)) {
+            appendLog("AUDIO: 旧流 TEARDOWN 未被接受（connId=$oldConnId）——仍尝试 SETUP：部分固件只回 ACK")
+        }
+        activeAudioConnectionId = 0L
+        // 3) 再建新流
         val info =
             try {
                 // 重建时把上行端口继续声明进去：不然车机以为手机不要麦了，通话里反而没上行
@@ -4416,14 +5619,12 @@ object SessionController {
                 null
             }
         if (info == null) {
-            appendLog("AUDIO: 重建协商失败——保持原音频流继续推（不降级成无声）")
+            appendLog("AUDIO: 重建 SETUP 失败——旧流已拆，本条音频无法恢复（重连会话可恢复）")
             return false
         }
+        activeAudioConnectionId = info.streamConnectionId
         // 新流的密钥盐变了，上行监听跟换
         micUplink?.updateKey(secret, info.streamConnectionId)
-        // 新流已就绪：停旧发送端。旧流不再有包，接收端会在超时后自行回收。
-        old.stop()
-        audioSender = null
         // 看门狗线程跟随 audioSender 字段：换流后自动续上，所以这里**不该**置
         // callWatcher = null —— 那只丢引用、旧线程仍在跑，紧接着 startCallWatcher()
         // 再起一个就成双线程（两边同时切音频流）。startCallWatcher 自己有 isAlive 检查。
@@ -4439,11 +5640,16 @@ object SessionController {
                 streamType = profile.streamType,
                 adtsFrames = AudioTuning.RAW_SPF.adts,
                 controlPort = info.controlPort,
+                channelCount = profile.channels,
+                // 重建的仍是媒体位置主音频流，队列治理参数与首次构造保持一致。
+                isMedia = true,
+                queueGovernorEnabled = AudioQueueOption.enabled,
             )
         audioSender = sender
         if (!sender.startPassthrough()) {
             audioSender = null
             activeAudioStartedAt = 0L
+            activeAudioConnectionId = 0L
             appendLog("AUDIO: 音频流重建后启动失败——本次仅推视频（重连可恢复）")
             return false
         }
@@ -4534,6 +5740,8 @@ object SessionController {
             return false
         }
         micUplink?.updateKey(secret, info.streamConnectionId)
+        // 跟随当前在线的那条流：切回媒体档后，「立即重启一次」要拆的就是它
+        activeAudioConnectionId = info.streamConnectionId
         // 新流已就绪：停旧流。旧流不再有包，接收端会在超时后自行回收。
         old.stop()
         audioSender = null
@@ -4549,6 +5757,10 @@ object SessionController {
                 streamType = target.streamType,
                 adtsFrames = AudioTuning.RAW_SPF.adts,
                 controlPort = info.controlPort,
+                channelCount = target.channels,
+                // 切换档位后仍是媒体位置主音频流，队列治理参数与首次构造保持一致。
+                isMedia = true,
+                queueGovernorEnabled = AudioQueueOption.enabled,
             )
         audioSender = sender
         if (!sender.startPassthrough()) {
@@ -4766,6 +5978,7 @@ object SessionController {
             )
             uiHintSink?.invoke("车机在补发 RECORD 后断开——下次连接改为只发一次 RECORD")
             activeAudioProfile = null
+            activeAudioConnectionId = 0L
             activeAudioStartedAt = 0L
             return
         }
@@ -4780,6 +5993,7 @@ object SessionController {
                     (activeCallProfile?.let { "（通话档 ${it.label}）" } ?: ""),
             )
             activeAudioProfile = null
+            activeAudioConnectionId = 0L
             activeAudioStartedAt = 0L
             return
         }
@@ -4794,12 +6008,14 @@ object SessionController {
                     "档位记忆保持不变）",
             )
             activeAudioProfile = null
+            activeAudioConnectionId = 0L
             activeAudioStartedAt = 0L
             return
         }
         val lived = if (startedAt > 0) android.os.SystemClock.uptimeMillis() - startedAt else -1L
         // 本轮记忆很快失效：下次连接重新按最新记忆选档
         activeAudioProfile = null
+        activeAudioConnectionId = 0L
         activeAudioStartedAt = 0L
         if (startedAt == 0L || identity.isBlank()) return
         val ctx = appContext?.applicationContext
@@ -5183,6 +6399,24 @@ object SessionController {
     }
 
     /**
+     * 记住「这一轮真的出过画面」的端点，供车机下次不发 0x4301 时复用（[NetworkMemory]）。
+     *
+     * 只在**首帧到达后**调用：配对成功但没出画面的一轮（SETUP 500、重建协商失败等）
+     * 不应该写进记忆——那种端点多半正是坏的，记下来只会让下次复用照样失败。
+     */
+    private fun rememberNetworkEndpoint() {
+        val ctx = appContext ?: return
+        val endpoint = lastSessionTarget?.endpoint ?: return
+        if (!NetworkMemory.isCacheable(endpoint)) return
+        NetworkMemory.record(ctx, endpoint)
+        appendLog(
+            "NET: 已记住本轮网络信息（SSID=${endpoint.ssid}、" +
+                "${endpoint.ipAddresses.firstOrNull() ?: "(无地址)"}:${endpoint.airPlayPort}）" +
+                "——下次车机不发 0x4301 时可直接复用",
+        )
+    }
+
+    /**
      * 首帧门：SETUP 成功之后等首帧，超时**只报告不拆链**。
      *
      * 等的是「车机真的收到首帧」（`CarLifeHijack.framesDelivered` 相对本次会话起点有增长），
@@ -5202,9 +6436,27 @@ object SessionController {
      * 旧日志在「SETUP 成功」之后就断片了，到底是黑屏、还是 CarLife 没在投，
      * 事后完全无从判断（2026-11-01 日志 090105 就缺这一段）。
      */
-    private fun startFirstFrameGate() {
-        Bg.run("first-frame-gate") {
+    /**
+     * 本轮会话**第一次**确认车机收到视频帧：置位 [videoReadyThisSession]，
+     * 开关打开时在这里清零重连计数（[VideoReadyGateOption]）。
+     *
+     * 幂等，且只由首帧门调用——它观察的是 `framesDelivered` 相对本会话基准的增长，
+     * 即「帧真的写进了车机数据口」，不是 `VideoSender.isRunning` 那种「起了就算」的判据。
+     */
+    private fun markVideoReady() {
+        if (videoReadyThisSession) return
+        videoReadyThisSession = true
+        if (VideoReadyGateOption.enabled) {
+            reconnectGate.clearAttempt()
+            appendLog("RETRY: ✓ 本轮已确认车机收到画面——重连计数清零（下次断链重新从最短退避起算）")
+        }
+    }
+
+    private fun startFirstFrameGate() {        Bg.run("first-frame-gate") {
             videoSessionEnded = false
+            // 门开即「本轮视频尚未就绪」。放在这里而不是各个 attach 点：初次挂屏与主屏归还
+            // 都会重新起这道门，一处重置即可覆盖两条路径。
+            videoReadyThisSession = false
             // 基准取 attach **之前**的累计送达数（videoSessionFrameBase）：缓存回放成功时
             // framesDelivered 在 attach 里已经涨过，若在这里重新取基准，会把「已经回放了画面」
             // 误判成「20s 没帧」，然后用提示帧把真实画面盖掉。
@@ -5213,7 +6465,9 @@ object SessionController {
             val deadline = android.os.SystemClock.uptimeMillis() + budget
             while (android.os.SystemClock.uptimeMillis() < deadline) {
                 if (CarLifeHijack.framesDelivered > base) {
+                    markVideoReady()
                     connectBudget.markStreaming()
+                    rememberNetworkEndpoint()
                     return@run
                 }
                 // 只在「会话被整体收掉」（retireSession 会把 videoSender 置空）或用户取消时退出；
@@ -5232,7 +6486,9 @@ object SessionController {
                 sleepQuietly(250)
             }
             if (CarLifeHijack.framesDelivered > base) {
+                markVideoReady()
                 connectBudget.markStreaming()
+                rememberNetworkEndpoint()
                 return@run
             }
             // 超时仍没有任何帧送进车机通道。按「源侧最近是否真出过帧」区分两种失败
@@ -5373,7 +6629,7 @@ object SessionController {
 
     /** BT 会话交接点：拿到 0x5703/0x4301 后两条路径流程一致——绑 WiFi → AirPlay 配对 → SETUP → 推流。 */
     private fun onCarPlayEndpoint(
-        endpoint: Iap2SenderSession.CarPlayEndpoint,
+        endpointIn: Iap2SenderSession.CarPlayEndpoint,
         source: String,
         /**
          * true = 这个端点是「手机已经挂在当前 WiFi 上、我们从这条网络里实际发现的服务」
@@ -5385,6 +6641,7 @@ object SessionController {
          */
         onCurrentWifi: Boolean = false,
     ) {
+        var endpoint = endpointIn
         val context = appContext ?: return
         if (currentClient?.controlSessionAlive == true && resourceStreams?.screenPaused == true) {
             appendLog(">>> [$source] 主屏暂让给车机，控制会话仍活跃——忽略冗余端点")
@@ -5397,6 +6654,29 @@ object SessionController {
         if (videoSender?.isRunning == true) {
             appendLog(">>> [$source] 会话推流中——忽略冗余端点（接收端周期重连的重复 0x4301）")
             return
+        }
+        // 车机没下发 0x4301（空端点）时，先尝试复用「它上次真出过画面时给的网络信息」。
+        //
+        // 依据：同一台车机的热点 SSID/密码/信道/端口是固定的——2026-11-21 别克 BUICK_6369
+        // 四次 0x4301 的无线组参数逐字节相同，而 08:17 那轮整轮零下发，只能干等 90 秒后拆链。
+        // 缺的那一环是持久化：内存快照 [lastGoodEndpoint] 进程一重启就归零，所以落一份盘
+        // （[NetworkMemory]）。只有真正出过首帧的端点才会被记录，见 [startFirstFrameGate]。
+        //
+        // 复用失败（入网失败 / 密码已变）会 [NetworkMemory.forget] 掉该条并回退到原来的
+        // 「等车机下发 0x4301」流程，绝不会反复拿坏凭据撞墙。
+        val originalEndpoint = endpoint
+        var reusedFrom: NetworkMemory.Entry? = null
+        if (endpoint.ssid.isEmpty() && !onCurrentWifi) {
+            val cached = NetworkMemory.pick(context)
+            if (cached != null) {
+                reusedFrom = cached
+                endpoint = cached.endpoint
+                appendLog(
+                    ">>> [$source] 车机未下发 0x4301——复用上次成功建链的网络信息：" +
+                        "SSID=${cached.endpoint.ssid}（${NetworkMemory.describeAge(cached.savedAtMillis)}成功过，" +
+                        "端点 ${cached.endpoint.ipAddresses.firstOrNull() ?: "(无地址)"}:${cached.endpoint.airPlayPort}）",
+                )
+            }
         }
         val attempt =
             synchronized(sessionLifecycleLock) {
@@ -5526,6 +6806,22 @@ object SessionController {
         val continueWithNetwork: (Boolean) -> Unit = proceed@{ bound ->
             if (!ownsAttempt(attempt)) return@proceed
             if (!bound) {
+                // 复用来的凭据入网失败：大概率车机换了热点密码（固件更新 / 恢复出厂）。
+                // 清掉这条记忆并回退到「等车机下发 0x4301」的原流程——不能反复拿坏凭据撞墙。
+                if (reusedFrom != null) {
+                    NetworkMemory.forget(context, reusedFrom.endpoint.ssid)
+                    appendLog(
+                        ">>> [$source] 复用上次网络信息失败（SSID=${reusedFrom.endpoint.ssid}，可能已改密码）" +
+                            "——已清除该条缓存，改为等车机下发 0x4301",
+                    )
+                    phaseHint = "等待车机下发连接信息（0x4301）…"
+                    synchronized(sessionLifecycleLock) {
+                        if (!ownsAttempt(attempt)) return@proceed
+                        releaseAttempt(attempt)
+                    }
+                    watchForPendingStartSession(originalEndpoint, source)
+                    return@proceed
+                }
                 phaseHint = "手机不在车机热点——请到 WLAN 设置加入 ${endpoint.ssid}"
                 appendLog(">>> [$source] 手机当前不在该热点——请到 设置>WLAN 加入 \"${endpoint.ssid}\" 后断开重连")
                 // 这一轮到此为止（没有配对线程会接手），必须自己收尾，否则只有「本轮开始」。
@@ -5669,6 +6965,17 @@ object SessionController {
                                 )
                             },
                         ).also { created ->
+                            // 欠载反馈（队列治理，默认关）：惰性转发给当前媒体流发送端。
+                            // 它可能在回调注入时还没建好、或已重建多次，所以不能持有旧实例；
+                            // 同时用连接代次校验，避免上一轮会话的迟到的 feedback 加深新流队列。
+                            // 开关关闭时不挂回调：trackFeedbackClock 直接跳过，连时钟表都不写。
+                            if (AudioQueueOption.enabled) {
+                                created.onAudioUnderflow = {
+                                    // 只认当前 client：重连重建后旧 client 的迟到 feedback
+                                    // 不能加深新流的队列。audioSender 惰性读取，天然拿到最新实例。
+                                    if (currentClient === created) audioSender?.noteUnderflow()
+                                }
+                            }
                             // 车机媒体键（iAP2 0x6802 通路）：方向盘/面板的上一曲、下一曲。
                             // 放在这里而不是调用点，保证重连重建 client 时也挂得上。
                             created.onMediaKey = { keyCode ->
@@ -5698,9 +7005,14 @@ object SessionController {
                             // 0x5001 NowPlayingUpdate 的数据源：优先系统媒体会话，兜底 CarLife
                             // 0x10035。读不到（null）时虚拟链路自动退化为空态。
                             created.nowPlayingSource = { buildNowPlaying() }
+                            val navigation = NavigationNowPlaying(::buildNowPlaying, ::ensureNavigationArtwork)
+                            created.nowPlayingOverride = { navigation.displayOverride(nowPlayingGuideForCard()) }
                             // 封面字节：iAP2 文件传输（session 12）按 0x5001 里声明的 id 来取图。
-                            // 只认当前这一张 —— 旧 id 的迟到请求直接给 null，避免传错图。
-                            created.artworkSource = { id -> artworkBytes?.takeIf { id == artworkId } }
+                            // 分别按编号查当前箭头和音乐封面，拿不到的旧编号直接丢弃。
+                            created.artworkSource = { id ->
+                                navigationArtwork?.takeIf { it.id == id }?.bytes
+                                    ?: artworkBytes?.takeIf { id == artworkId }
+                            }
                             // 0x4155 CallStateUpdate 的数据源：车机订阅通话状态时按真实值应答，
                             // 否则它认定这台手机永远不打电话，通话时不切音频通路。
                             created.callStateSource = { callStateOf() }
@@ -5768,9 +7080,10 @@ object SessionController {
                     val redoAuth = freshAuthPolicy.consumeRedo(pairingReceiverKey)
                     if (redoAuth) {
                         PairingMemory.clear(context)
+                        PairingMemory.clearPaired(context, pairingReceiverKey)
                         appendLog(
                             "AUTH: 同一车机连续 ${FreshAuthPolicy.DEFAULT_FAILURE_THRESHOLD} 轮未建立会话" +
-                                "——本轮强制重做认证（清掉配对记忆，不再跳过 pair-setup）",
+                                "——本轮强制重做认证（清掉配对记忆与已配对标记，不再跳过 pair-setup）",
                         )
                     }
                     val pairingGate =
@@ -5784,12 +7097,13 @@ object SessionController {
                             )
                         }
                     val noPairing = txtNoPairing || pairingGate == PairingGate.SKIP_SETUP
+                    val preferVerifyFirst = !noPairing && !redoAuth && PairingMemory.isPaired(context, pairingReceiverKey)
                     appendLog(
                         "PROTO 配对策略=$pairingPolicy" +
-                            (if (noPairing) {
-                                "（本轮跳过 pair-setup）"
-                            } else {
-                                "（本轮先配对）"
+                            (when {
+                                noPairing -> "（本轮跳过 pair-setup）"
+                                preferVerifyFirst -> "（已配对，优先直通 pair-verify）"
+                                else -> "（本轮先配对）"
                             }) +
                             "；依据：端点 features=" +
                             (client.currentEndpoint.advertisedFeatures?.let { "0x${it.toString(16)}" } ?: "未知"),
@@ -5807,7 +7121,10 @@ object SessionController {
                             client.reconnect()
                             null
                         } else {
-                            client.runPairing()
+                            client.runPairing(
+                                preferVerifyFirst = preferVerifyFirst,
+                                onFastVerifyRejected = { PairingMemory.clearPaired(context, pairingReceiverKey) },
+                            )
                         }
                     requireAttempt(attempt)
                     // 审计：画像说「该配对」，接收端却根本没有 /pair-setup（404/不可用）。
@@ -5928,7 +7245,10 @@ object SessionController {
                             )
                         }
                     }
-                    if (pairedKeys != null) PairingMemory.clear(context)
+                    if (pairedKeys != null) {
+                        PairingMemory.clear(context)
+                        PairingMemory.markPaired(context, pairingReceiverKey)
+                    }
                     if (pairedKeys != null || plainSession) {
                         phaseHint = if (pairedKeys != null) "配对完成，建立 CarPlay 会话…" else "建立明文会话…"
                         if (pairedKeys != null) {
@@ -5937,6 +7257,8 @@ object SessionController {
                                     pairedKeys.phoneWriteKey.joinToString("") { "%02x".format(it) }.take(16) + "… " +
                                     "readKey=" + pairedKeys.phoneReadKey.joinToString("") { "%02x".format(it) }.take(16) + "…",
                             )
+                            client.runAuthSetup()
+                            requireAttempt(attempt)
                         }
                         // 已配对 → 共享密钥；明文会话 → null（流加密降级为 AES-CTR 零密钥）
                         var sessionKey = pairedKeys?.sharedSecret
@@ -5953,6 +7275,9 @@ object SessionController {
                                 // 补配对真的成了：说明「上次确定性拒绝」的记录已经过时，
                                 // 立刻清掉，下一轮不必再走明文。
                                 PairingMemory.clear(context)
+                                PairingMemory.markPaired(context, pairingReceiverKey)
+                                client.runAuthSetup()
+                                requireAttempt(attempt)
                                 sessionKey = upgraded.sharedSecret
                                 setup = client.runSetup()
                                 requireAttempt(attempt)
@@ -5982,6 +7307,28 @@ object SessionController {
                             // mDNS 刷新过端点时，真正连上的是 client 里的地址（2026-10-18：
                             // 0x4301 的定长 IP 字段带 NUL，mDNS 给的是干净地址，取旧值
                             // 会让视频端口/keepAlive 用脏地址 → 一律解析失败）。
+                            val activeSetup = setup
+                            client.onFirstRecordAccepted {
+                                // RECORD 200 OK 后按 Table 23-26 通知接收端交接蓝牙控制通道到 Wi-Fi，
+                                // 同时以被动优先窗口等待主动发起 Wi-Fi iAP2 的车机（超时再补发 DETECT，不与车机抢跑）。
+                                if (activeSetup.bluetoothIds.isNotEmpty() && !client.cancelled) {
+                                    Bg.run("wifi-iap-handoff") {
+                                        if (!ownsAttempt(attempt) || currentClient !== client || client.cancelled) {
+                                            return@run
+                                        }
+                                        if (client.postDisableBluetooth(activeSetup.bluetoothIds)) {
+                                            synchronized(sessionLifecycleLock) {
+                                                if (ownsAttempt(attempt) && currentClient === client && !client.cancelled) {
+                                                    BtSessionGate.markBluetoothHandedOff()
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (ownsAttempt(attempt) && currentClient === client && !client.cancelled) {
+                                    client.scheduleMib3VirtualLink()
+                                }
+                            }
                             synchronized(sessionLifecycleLock) {
                                 requireAttempt(attempt)
                                 currentSharedSecret = sessionKey
@@ -6071,14 +7418,66 @@ object SessionController {
                                             // CarLife+ 没有焦点引擎，只能把旋钮翻译成触摸
                                             // （为什么不是硬键，见 KnobRouter 的 KDoc）。
                                             val knob = KnobReports.parse(report, knobLayout)
-                                            if (knob.steps != 0 || knob.pressed == true) {
+                                            // 返回键单独按下时 steps=0/pressed=false——旧条件会把它整条
+                                            // 吞掉，日志里看不到「返回=true」，排查时误以为用户没按。补上。
+                                            if (knob.steps != 0 || knob.pressed == true ||
+                                                knob.backPressed == true
+                                            ) {
                                                 appendLog(
                                                     "EVENT: 旋钮 uuid=$uuid steps=${knob.steps}" +
                                                         " 按下=${knob.pressed} 返回=${knob.backPressed}",
                                                 )
                                             }
-                                            if (knob.steps != 0) KnobRouter.onSteps(knob.steps)
-                                            if (knob.pressed == true) KnobRouter.onPress()
+                                            // knobby: 实验开关打开时改走 CarLife 原生硬键
+                                            // （0x68008 的 6/7/20），关闭时逐字节回到触摸翻译。
+                                            val useHardKey =
+                                                KnobHardKeyOption.enabled && CarLifeHijack.isActive
+                                            if (useHardKey) {
+                                                if (knob.steps != 0) {
+                                                    // 2026-11-28 实车：这台车 Wheel 的 steps>0（顺时针）在
+                                                    // CarLife+ 里是「上一项」，与直觉相反。用开关决定方向：
+                                                    // invert=true（默认，修正后）顺时针=下一项 0x06；
+                                                    // invert=false 保留原始映射。只作用于硬键分支，
+                                                    // 触摸翻译（KnobRouter）方向已验证可用，不受影响。
+                                                    val clockwiseNext = KnobHardKeyOption.invertWheelDirection
+                                                    val key =
+                                                        if (knob.steps > 0) {
+                                                            if (clockwiseNext) {
+                                                                CarLifeProtocol.HardKey.KNOB_CLOCKWISE
+                                                            } else {
+                                                                CarLifeProtocol.HardKey.KNOB_ANTI_CLOCKWISE
+                                                            }
+                                                        } else {
+                                                            if (clockwiseNext) {
+                                                                CarLifeProtocol.HardKey.KNOB_ANTI_CLOCKWISE
+                                                            } else {
+                                                                CarLifeProtocol.HardKey.KNOB_CLOCKWISE
+                                                            }
+                                                        }
+                                                    val repeat = kotlin.math.abs(knob.steps).coerceAtMost(16)
+                                                    repeat(repeat) { dispatchKnobHardKey(key) }
+                                                    appendLog(
+                                                        "EVENT: 旋钮 steps=${knob.steps} → 硬键 0x%02X ×$repeat"
+                                                            .format(key),
+                                                    )
+                                                }
+                                                // 按钮位是电平，只在 false→true 边沿发一次，避免按住连发。
+                                                val pressedNow = knob.pressed == true
+                                                if (pressedNow && !lastKnobPressed) {
+                                                    dispatchKnobHardKey(CarLifeProtocol.HardKey.KNOB_OK)
+                                                }
+                                                lastKnobPressed = pressedNow
+                                                // Consumer 页 0x0224（AC Back）返回键：解析得出但此前只打日志，
+                                                // 现在按边沿发 CarLife KEYCODE_BACK(0x0E)。
+                                                val backNow = knob.backPressed == true
+                                                if (backNow && !lastKnobBackPressed) {
+                                                    dispatchKnobHardKey(CarLifeProtocol.HardKey.KNOB_BACK)
+                                                }
+                                                lastKnobBackPressed = backNow
+                                            } else {
+                                                if (knob.steps != 0) KnobRouter.onSteps(knob.steps)
+                                                if (knob.pressed == true) KnobRouter.onPress()
+                                            }
                                         } else if (consumerUsage != null) {
                                             val keyCode = ConsumerKeys.keyCodeFor(consumerUsage)
                                             lastConsumerUsage = consumerUsage
@@ -6158,10 +7557,7 @@ object SessionController {
                                                 // 用户一般是先点一下列表再转旋钮，锚点跟着手走
                                                 // 比固定屏幕中心好用得多（见 KnobRouter）。
                                                 if (it.down) KnobRouter.noteTouch(it.xPixels, it.yPixels)
-                                                TouchRouter.onContact(
-                                                    context.applicationContext,
-                                                    it,
-                                                )
+                                                TouchRouter.onContact(it)
                                             }
                                         } else if (report != null) {
                                                 appendLog(
@@ -6211,6 +7607,35 @@ object SessionController {
                                         )
                                     }
 
+                                    "setNightMode" -> {
+                                        // 车机（配件侧）下发的昼夜状态。xcertplay/DiPlay 实测报文：
+                                        //   POST /command, plist { type=setNightMode,
+                                        //     params={ nightMode=<bool> } }
+                                        // 不回第二轮应答（事件通道的 /command 已经由
+                                        // AirPlayClient.respondEventRequest 回 200）。
+                                        val params = command["params"] as? Map<*, *>
+                                        val raw = params?.get("nightMode") ?: command["nightMode"]
+                                        val night = CarNightMode.parse(raw)
+                                        if (night == null) {
+                                            appendLog(
+                                                "EVENT: setNightMode 参数无法识别" +
+                                                    "（raw=$raw params=$params）",
+                                            )
+                                        } else {
+                                            CarNightMode.apply(night, "AirPlay /command")
+                                            // 送进手机 CarLife+ 引擎（0x18078 主题切换）：
+                                            // 走专用命令线程池，绝不在 iAP2 事件线程做本地 socket 写。
+                                            carLifeCommandSender.execute {
+                                                val sent = CarLifeHijack.sendThemeChange(night)
+                                                appendLog(
+                                                    "EVENT: 车机日夜模式 → ${if (night) "夜间" else "日间"}" +
+                                                        " → CarLife+ 引擎 0x18078 " +
+                                                        if (sent) "已送达" else "未送达（引擎未连接）",
+                                                )
+                                            }
+                                        }
+                                    }
+
                                     // 车机请求资源仲裁。回的是**当前实际归属**，不是「手机接管」：
                                     // 车机接管/归还/借用是三种不同语义，一律回「屏永远是我的」
                                     // 等于答非所问（旧实现如此）。真车会发：奥迪 4260 在
@@ -6220,7 +7645,26 @@ object SessionController {
 
                                         "requestUI" -> {
                                             pendingScreenRequestFromCarUi.set(true)
-                                            appendLog("RESOURCE: 收到车机 requestUI，解除借用限制并申请取回主屏")
+                                            // 完整 params：车机「请把界面交回手机」时带的 url/其它字段
+                                            // 是它唯一一次主动示好的报文，换车排查全靠这行。
+                                            appendLog(
+                                                "RESOURCE: 收到车机 requestUI，解除借用限制并申请取回主屏 · params=" +
+                                                    AirPlayResourceState.paramsText(command["params"]) +
+                                                    " · 当前 ${client.resourceDescription}",
+                                            )
+                                            // 宝马 MGU-50-J：车机点 CarPlay 图标时发 requestUI，但此时主屏
+                                            // 本来就在手机手里、视频也在推——applyScreen 会直接 return，
+                                            // 车机等的是「一次新的画面激活」，我们却什么都没给它。
+                                            // 强制关键帧 + 复述归属即可（幂等）；刻意不重发 RECORD，
+                                            // 这台车对重复 RECORD 过敏（补发后 1.79~2.03s 拆链）。
+                                            if (client.phoneOwnsScreen && videoSender?.isRunning == true) {
+                                                val forced = videoSender?.requestKeyFrame() == true
+                                                client.republishModes()
+                                                appendLog(
+                                                    "RESOURCE: requestUI 时主屏已在本机——已强制关键帧并复述资源归属" +
+                                                        "（forced=$forced，不重发 RECORD）",
+                                                )
+                                            }
                                             resourceStreams?.requestScreen(fromRequestUi = true)
                                         }
 
@@ -6342,49 +7786,21 @@ object SessionController {
                                 // - Connection reset` 同一毫秒）。故先建 VideoSender 并
                                 // openDataPort()，再协商音频，最后 RECORD + 启动编码器。
                                 var initialScreenAttached = false
-                                var pendingVideoW = 0
-                                var pendingVideoH = 0
-                                var pendingVideoDensity = 0
                                 if (host != null) {
-                                    // 「显示」偏好：流画布/虚拟屏按车机分辨率百分比生成。
-                                    // 只在会话建立时生效——编码器与虚拟屏尺寸此时定型；
-                                    // 密度同步缩放，逻辑布局（dp）与 100% 完全一致。
-                                    val scalePct =
-                                        appContext
-                                            ?.let {
-                                                DisplayPrefs
-                                                    .scalePercent(it)
-                                            } ?: 100
-                                    val scale = scalePct / 100f
-                                    // 缩放后向下对齐偶数（H.264 要求）：虚拟屏/合成器/编码器
-                                    // 三方必须同一尺寸，故在源头对齐（VideoSender 内另有兜底）
-                                    val streamW =
-                                        ((setup.displayWidth * scale).toInt().coerceAtLeast(320) / 2) * 2
-                                    val streamH =
-                                        ((setup.displayHeight * scale).toInt().coerceAtLeast(180) / 2) * 2
+                                    // 申请尺寸 = 车机 /info 通告画布，偶数对齐（H.264 要求）。
+                                    // 直通模式下真正的码流由 CarLife 引擎决定，这里只是申请值；
+                                    // 非劫持兜底路径才用它当构造尺寸。2026-11-26 移除缩放滑条：
+                                    // 缩放值不影响画布声明、不影响码流，只是历史遗留。
+                                    val streamW = ((setup.displayWidth.coerceAtLeast(320)) / 2) * 2
+                                    val streamH = ((setup.displayHeight.coerceAtLeast(180)) / 2) * 2
                                     // 目标帧率：车机 `/info displays[0].maxFPS` 说了算，
                                     // 车机没声明按 60（判定见 video/StreamFps.kt）。
                                     val sessionTargetFps = StreamFps.resolve(setup.maxFps)
-                                    activeScalePercent = scalePct
                                     activeTargetFps = sessionTargetFps
-                                    // 合成器出帧节奏跟着走：attach 时按 60 建（那时还没
-                                    // SETUP），车机上限要到这一刻才知道。不同步的话
-                                    // 多出来的帧会白白送去编码再丢掉。
-                                    VirtualLauncher.setStreamFps(sessionTargetFps)
-                                    // 记录「车机通告分辨率」原值：英雄卡与「显示」卡片要如实
-                                    // 展示它，而不是只显示缩放百分比（用户根本看不出画布多大）。
+                                    // 记录「车机通告分辨率」原值：英雄卡与「显示」卡片如实展示。
                                     activeCarWidth = setup.displayWidth
                                     activeCarHeight = setup.displayHeight
                                     activeCarResolutionFromCar = setup.displayFromCar
-                                    // 车机触摸在通告视图坐标系（如 1160×540），流已按比例
-                                    // 缩放（如 1450×674）——注入前需映射，否则点击漂移
-                                    TouchRouter
-                                        .setCoordinateScale(
-                                            setup.displayWidth,
-                                            setup.displayHeight,
-                                            streamW,
-                                            streamH,
-                                        )
                                     // CarLife 劫持链路用自己的坐标映射（车机视图 → 手机视频），
                                     // 这里只需把车机通告的视图尺寸交给它
                                     CarLifeHijack.setViewSize(setup.displayWidth, setup.displayHeight)
@@ -6399,17 +7815,6 @@ object SessionController {
                                             setup.displayHeight,
                                         )
                                     }
-                                    pendingVideoW = streamW
-                                    pendingVideoH = streamH
-                                    // dock 屏密度随画布短边等比（设计基准 1160×540@420dpi，
-                                    // 见 design/launcher-proto.html：dock 48dp=126px）：高分辨率
-                                    // 车机（测试台 2320×1080=2×）下 dock 文字/图标与奥迪同比例
-                                    // 放大——此前固定 420dpi，dock 相对画布减半显小（2026-10-17）。
-                                    // 上限 4×（4K 级画布）。
-                                    pendingVideoDensity =
-                                        (420f * minOf(streamW, streamH) / 540f)
-                                            .toInt()
-                                            .coerceIn(120, 1680)
                                     // 直通模式下码流分辨率由 CarLife 决定（默认 1280×720，引擎
                                     // 白名单还会把非标尺寸降档）：这里的构造值只是**兜底**，
                                     // VideoConfig 真正声明的是车机画布（见 canvasSize），
@@ -6437,7 +7842,7 @@ object SessionController {
                                             } else {
                                                 "（车机未通告·手机横屏兜底）"
                                             }) +
-                                            " → 流 ${streamOutW}×${streamOutH}（$scalePct%）" +
+                                            " → 流 ${streamOutW}×${streamOutH}" +
                                             "@${sessionTargetFps}fps（${StreamFps.describe(setup.maxFps)}）",
                                     )
                                     if (streamOutW != streamW || streamOutH != streamH) {
@@ -6528,6 +7933,26 @@ object SessionController {
                                         ).also { created = it }
                                     }
                                     val initialSender = screen?.let(makeSender)
+                                    // 会话起步时按落盘设置武装「车机占屏策略」：没有 Activity
+                                    // （开机自启、被冻结后自动恢复）也必须生效，所以读在这里而不是界面里。
+                                    CarPlayResourceStreams.keepScreenStreamOnTake =
+                                        DisplayPrefs.keepScreenStreamOnTake(context)
+                                    appendLog(
+                                        "MODE: 车机占屏策略=" +
+                                            if (CarPlayResourceStreams.keepScreenStreamOnTake) {
+                                                "保留视频流（实验开关开：不 TEARDOWN，归还后补关键帧）"
+                                            } else {
+                                                "常规（TEARDOWN 后重建）"
+                                            },
+                                    )
+                                    if (AudioCompatExperiment.enabled) {
+                                        appendLog(
+                                            "AUDIO: 音频兼容实验档=${AudioCompatExperiment.current.label}" +
+                                                " · 接收端=${client.receiverIdentity()}" +
+                                                "（A 跳过导航流=${AudioCompatExperiment.current.skipNav}" +
+                                                " / B 借用主音频=${AudioCompatExperiment.current.borrowAudio}）",
+                                        )
+                                    }
                                     synchronized(sessionLifecycleLock) {
                                         requireAttempt(attempt)
                                         videoSender = initialSender
@@ -6558,13 +7983,24 @@ object SessionController {
                                 // 整轮作废。对它们改用「音频优先」——先 SETUP 音频，再一次
                                 // RECORD 同时激活视频+音频。顺序按接收端学，默认不动
                                 // （见 StreamOrderMemory）。
+                                //
+                                // 2026-11-26 再加一个用户开关 [AudioFirstOption]：奔驰 MBUX
+                                // （MB_D-M-6）在补发 RECORD 的同一毫秒就 control EOF，归因链
+                                // 来不及记录，自动学习永远学不出来——这类车机只能由用户显式
+                                // 指定音频优先。开关压过型号快路径与本机记忆。
                                 val receiverIdentity = client.receiverIdentity()
                                 val orderLearned = StreamOrderMemory.readLearned(appContext, receiverIdentity)
+                                val forcedAudioFirst = AudioFirstOption.enabled
                                 val streamOrder =
-                                    StreamOrderMemory.resolve(orderLearned, receiverIdentity)
+                                    StreamOrderMemory.resolve(orderLearned, receiverIdentity, forcedAudioFirst)
                                 appendLog(
                                     "STREAM: 顺序 = " +
-                                        StreamOrderMemory.describe(streamOrder, orderLearned, receiverIdentity),
+                                        StreamOrderMemory.describe(
+                                            streamOrder,
+                                            orderLearned,
+                                            receiverIdentity,
+                                            forcedAudioFirst,
+                                        ),
                                 )
                                 // 会话级 RECORD 只该有一次：对「重复 RECORD 过敏」的接收端，第二次
                                 // RECORD 会让它关掉自己的 AirPlay 服务（宝马 iD6：一放声音车机重启；
@@ -6572,7 +8008,8 @@ object SessionController {
                                 // 快路径，或已经学过「音频优先」。收紧后 AirPlayClient.record() 对后续
                                 // 调用直接返回成功（见 RecordBudget），奥迪 MIB3 不受影响。
                                 val avoidRepeatRecord =
-                                    StreamOrderMemory.matchesKnown(receiverIdentity) ||
+                                    forcedAudioFirst ||
+                                        StreamOrderMemory.matchesKnown(receiverIdentity) ||
                                         orderLearned == StreamOrderMemory.Learned.AUDIO_FIRST
                                 client.restrictSingleRecord = avoidRepeatRecord
                                 if (avoidRepeatRecord) {
@@ -6597,8 +8034,20 @@ object SessionController {
                                     // 音频优先时连第一次 RECORD 都非 200：不是「补发 RECORD 过敏」，
                                     // 记回 RECORD 优先，别把这台接收端永久锁在错误顺序上
                                     // （已知型号快路径也会被这条压过去）。
-                                    StreamOrderMemory.noteRecordFirstForced(appContext, receiverIdentity)
-                                    appendLog("STREAM: 音频优先下首次 RECORD 也非 200——记住该接收端用 RECORD 优先，下一轮回退")
+                                    // 用户开关强制的那一轮不写记忆：开关本身就是显式选择，
+                                    // 写进去会让关掉开关后的下一轮也被这条记忆带走。
+                                    if (forcedAudioFirst) {
+                                        appendLog(
+                                            "STREAM: 音频优先（开关强制）下首次 RECORD 也非 200" +
+                                                "——不改本机记忆；若持续失败请关掉「音频优先」开关",
+                                        )
+                                    } else {
+                                        StreamOrderMemory.noteRecordFirstForced(appContext, receiverIdentity)
+                                        appendLog(
+                                            "STREAM: 音频优先下首次 RECORD 也非 200" +
+                                                "——记住该接收端用 RECORD 优先，下一轮回退",
+                                        )
+                                    }
                                 }
                                 // 补发 assertModes + RECORD：**整段已移除**（2026-11-09）。
                                 //
@@ -6671,7 +8120,6 @@ object SessionController {
                                         // 于是「已回放画面」不会被误判成「没有 CarLife 画面」。
                                         videoSessionFrameBase = CarLifeHijack.framesDelivered
                                         CarLifeHijack.attach(target) { line -> appendLog(line) }
-                                        ScreenDimmer.setSessionActive(true)
                                         initialScreenAttached = true
                                     } else {
                                         appendLog("MODE: 数据端口未就绪，直通启动失败")
@@ -6815,6 +8263,7 @@ object SessionController {
                                 retireSessionResources()
                                 SessionTrace.sessionEnd(failure)
                                 BtSessionGate.sessionActive = false
+                                BtSessionGate.clearBluetoothHandedOff()
                                 // 收尾竞态：晚到 0x4301 若恰好在「配对已失败、互斥尚未释放」的
                                 // 窗口内到达，会被暂存但没人消费。此处补投一次——车机等 15s
                                 // 无人连入就拆链，错过这一投就是整轮失败（2026-10-18 分析）。
@@ -6831,9 +8280,17 @@ object SessionController {
                                     // 零动作就是这么来的）
                                     scheduleConnectRetry("本轮未建立会话")
                                 }
-                            } else {
+                            } else if (VideoReadyGateOption.shouldClearAttempt(videoReadyThisSession)) {
                                 // 起来了：重试计数归零，下次断链重新从 3s 起算
-                                synchronized(connectRetryLock) { connectRetryAttempt = 0 }
+                                reconnectGate.clearAttempt()
+                            } else {
+                                // 开关打开 + 会话建立但本轮还没有画面送达：先保留失败计数。
+                                // 真出画面时由 startFirstFrameGate 清零；一直黑屏则计数自然累加，
+                                // 退避按 3s→10s→30s 爬升后停下，不再无限重连拖住车机。
+                                appendLog(
+                                    "RETRY: 会话已建立但本轮尚无画面送达——重连计数暂不清零" +
+                                        "（车机真收到首帧后才归零；若这是黑屏假成功，下一轮退避会正常加长）",
+                                )
                             }
                         }
                     }
@@ -6982,6 +8439,18 @@ object SessionController {
     @Volatile
     private var lastConsumerUsage: Int? = null
 
+    /**
+     * 旋钮「确认」与「返回」两个按钮位的上一帧电平（2026-11-28）。
+     *
+     * HID 按钮位是电平：按住期间每帧都报 true，必须只在 **false→true 边沿**发一次硬键，
+     * 否则一次按压会打出十几条 0x14/0x0E。与 Wheel 的相对位移（每格一次）分开处理。
+     */
+    @Volatile
+    private var lastKnobPressed = false
+
+    @Volatile
+    private var lastKnobBackPressed = false
+
     @Volatile
     private var iapEventMessageCount = 0
 
@@ -7051,6 +8520,22 @@ object SessionController {
      */
     @Volatile
     private var videoSessionFrameBase = 0L
+
+    /**
+     * **本轮会话**是否真的把视频送进了车机通道（[VideoReadyGateOption] 打开时才被使用）。
+     *
+     * 与 `currentClient.wasSessionEstablished`（RECORD 成功）的区别：后者只要 RTSP 回 200
+     * 就为 true，而车机可能一个字节都不消费（奥迪 4580 / 宝马 MGU-81 的黑屏假成功）。
+     * 这里只由首帧门在观察到 `framesDelivered` 相对 [videoSessionFrameBase] 增长时置位。
+     *
+     * 关闭开关时这个字段不参与任何判定，纯粹是摆设。
+     */
+    @Volatile
+    private var videoReadyThisSession = false
+
+    /** 本次主屏流重新挂载成功的时刻（`uptimeMillis`；0 = 还没挂过）。只用于日志里的存活时长。 */
+    @Volatile
+    private var screenResumedAtMs = 0L
 
     /** 最近一次向车机推送「没有 CarLife 画面」提示的时刻（`uptimeMillis`；0 = 没推过）。 */
     @Volatile

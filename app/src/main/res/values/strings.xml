@@ -4,8 +4,13 @@
          商标性使用（且容易被误认为官方产品）。兼容关系写在副标题/README 里，
          那属于描述性引用。详见仓库根目录 DISCLAIMER.md 与 README「非官方声明」。 -->
     <string name="app_name">CarPToCarL</string>
-    <string name="app_subtitle">非官方实验性 CarPlay 兼容发送端</string>
     <string name="open_samsung_carlink">打开三星车联设置</string>
     <string name="open_samsung_carlink_failed">请从系统设置打开三星车联，再进入百度 CarLife+ 无线连接。</string>
-    <string name="accessibility_description">镜像模式：把车机触摸手势注入手机屏幕，不读取屏幕内容</string>
+    <string name="navigation_now_playing_label">仪表转向指引</string>
+    <string name="navigation_now_playing_note">通过“正在播放”显示导航的转向文字和箭头；数据源跟随下面的开关（CarLife 或手机高德）。</string>
+    <string name="amap_navi_source_label">使用手机高德地图获取导航数据</string>
+    <string name="amap_navi_source_note">打开后仪表和“正在播放”的转向都只读手机高德地图，CarLife 的转向指引不再使用；需先在高德中开始导航。</string>
+    <string name="amap_navi_source_diagnose">查看高德数据源自检 ›</string>
+    <string name="arrow_dark_tile_label">转向箭头加深色底</string>
+    <string name="arrow_dark_tile_note">官方箭头是纯白透明底，在浅色“正在播放”卡片上会看不见。打开后发「深底白箭头」（JPEG）；关着则原样发送官方 PNG。</string>
 </resources>

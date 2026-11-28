@@ -182,6 +182,23 @@ class Iap2LinkEngine(
      */
     private var adoptedPeerControlSessionId: Int? = null
 
+    /**
+     * 采纳的对端**会话表原文**（类型/版本都留着，不只取控制会话）。
+     *
+     * 封面文件传输必须发在**对端真的声明过**的会话上，不能写死 12 号：
+     *
+     * - 奥迪 MIB3（`Audi_MMI_8349` / `AUDI 4260` / `MIB3H AS G4x`）真机日志里，
+     *   车机 SYN 携带的是 `sessions=1/k0/v1, 2/k2/v1` —— **只有 1 号和 2 号，没有 12 号**；
+     *   我们把 `SETUP` 发到 12 号，车机既不 START 也不 FAILURE（2026-11-15 实测
+     *   19 次 SETUP / 0 次 START / 0 次 SUCCESS）；链路层照常 ACK 那些帧，
+     *   所以日志上看不出「发错了会话」，只看得出「车机不理」。
+     * - 真 iPhone 在奥迪上把封面 JPEG 发在 **2 号会话**（`iphone-ref-1015` §3.4：
+     *   `80 01` / `80 c0` / `80 05` / `81 01` + 166 条 2038B 分片 / `81 05`）。
+     * - 测试台 WinPlay/DiPlay 声明 `10/k0, 11/k2, 12/k1`，挑出来的仍是 12，
+     *   行为与既有实现完全一致。
+     */
+    private var adoptedPeerSessions: List<SessionDescriptor> = emptyList()
+
     /** 采纳的对端 sync 载荷（协商回显/诊断用）。 */
     private var adoptedSynchronization: SynchronizationPayload? = null
 
@@ -198,6 +215,14 @@ class Iap2LinkEngine(
 
     /** 诊断：首次采纳对端会话表时回调（打印对端提议的会话表，便于真车排查）。 */
     var onPeerSynchronizationAdopted: ((SynchronizationPayload) -> Unit)? = null
+
+    /**
+     * 本端在 SYN 里声明的会话表；null = 默认三档（10 控制 / 11 EA / 12 文件传输）。
+     *
+     * 只为单测能扮演「奥迪形态的车机」（`{1:control, 2:data}`，不声明文件传输会话）。
+     * 生产路径不要改它：真车能连上靠的正是这张默认表。
+     */
+    var declaredSessions: List<SessionDescriptor>? = null
 
     /** 诊断：丢弃未知会话 ID 的数据帧时回调（(sessionId, bytes)）。 */
     var onUnknownSessionData: ((Int, Int) -> Unit)? = null
@@ -421,6 +446,7 @@ class Iap2LinkEngine(
         peerSynchronization = null
         adoptedSynchronization = null
         adoptedPeerControlSessionId = null
+        adoptedPeerSessions = emptyList()
         peerRetransmissionTimeoutMillis = null
         peerHandshakeRejections = 0
         declaredMaxOutgoing = maxOutgoing
@@ -674,7 +700,14 @@ class Iap2LinkEngine(
             // 发起方 SYN，属于「它已应答」的信号（见下方 ACK 分支），再回一条就会形成
             // 双方互回 SYN|ACK 的无限乒乓（单测暴露：两个引擎互相喂帧时协商永不收敛）。
             val isPureSyn = (control and CONTROL_ACKNOWLEDGEMENT) == 0
-            if (sync != null && isPureSyn && (state == State.NEGOTIATING || echoFirst)) {
+            // 2026-11-21 BMW EntryEVO(F49) 定谳：车机在 MFi 挑战阶段（此时本引擎已 NORMAL）
+            // 会重启自己的链路引擎、每秒重发纯 SYN（ctl=0x80 seq 固定）要求重协商。
+            // 旧逻辑只在 NEGOTIATING / 隧道(echoFirst) 态回 SYN|ACK，NORMAL 态静默丢弃 →
+            // 车机收不到回显就停止 ACK 一切数据帧（ack 永远停在证书那一帧），我们发出的
+            // 0x5702/0x4300 全堵在 5 帧窗口里（日志：积压 5 帧 / 链路停摆）→ 会话失败。
+            // iAP2 规范本就要求「收到纯 SYN 必须回 SYN|ACK」；乒乓防护由 isPureSyn 保证：
+            // 对端回 SYN|ACK 时该位为 0，会落到下面的 else-if，不会形成互回乒乓。
+            if (sync != null && isPureSyn && (state == State.NEGOTIATING || echoFirst || state == State.NORMAL)) {
                 val firstAdoption = adoptedSynchronization == null
                 peerSynchronization = sync
                 adoptPeerTimings(sync)
@@ -686,6 +719,7 @@ class Iap2LinkEngine(
                 sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
                     adoptedPeerControlSessionId = it.id
                 }
+                adoptedPeerSessions = sync.sessions
                 lastReceivedInOrder = sequence
                 // **每次** SYN 都只回一帧 SYN|ACK（不回裸 ACK）：
                 //  ① 语义完整：SYN|ACK 自带确认位与 ack 字段，裸 ACK 是冗余的
@@ -718,10 +752,12 @@ class Iap2LinkEngine(
                 sync.sessions.firstOrNull { it.kind == CONTROL_KIND }?.let {
                     adoptedPeerControlSessionId = it.id
                 }
+                adoptedPeerSessions = sync.sessions
                 // Watermark must also advance (the pure SYN branch does the same): when left at 0,
                 // the initiator treats the responder's first data frame as an "expired frame", only re-sending ack=0 —
                 // the responder's send window gets poisoned by this bogus ack (backlog never flushes, unit test located)
                 lastReceivedInOrder = sequence
+                onPeerSynchronizationAdopted?.invoke(sync)
                 completeNegotiationIfPending(nowMillis)
             }
         }
@@ -745,14 +781,23 @@ class Iap2LinkEngine(
                 completeNegotiationIfPending(nowMillis)
                 handleData(sequence, payload!!)
             } else if (sessionId == SESSION_EA) {
-                // EA（ExternalAccessory）会话数据：本项目**已移除 EA 车机控制**，这里不再
-                // 上抛给任何消费者。但链路层仍要 ACK——不确认会让对端不停重传同一个包，
-                // 连带把控制会话也拖慢（EA 的序号账法与控制会话独立，只补 ACK 不前移自身序号）。
-                sendAcknowledgement()
-            } else if (sessionId == SESSION_FILE_TRANSFER && onFileTransferData != null) {
-                // 封面文件传输：车机在 session 12 上的 START / SUCCESS / FAILURE。
-                // 链路层 ACK 已在上面的 handleAcknowledgement 里统一处理过，这里只管业务。
-                onFileTransferData?.invoke(payload!!)
+                // EA（ExternalAccessory）会话数据：已移除 EA 业务消费，但 iAP2 序号是整条链路
+                // 共享的，必须推进 lastReceivedInOrder 再按链路策略确认，避免后续帧 ack 停滞。
+                if (acceptInboundSequence(sequence)) {
+                    sendAcknowledgement()
+                }
+            } else if ((sessionId == SESSION_FILE_TRANSFER || sessionId == artworkSessionId) &&
+                onFileTransferData != null
+            ) {
+                // 封面文件传输：车机在文件传输会话上的 START / SUCCESS / FAILURE。
+                // **不只看 12 号**：奥迪只声明 {1:control, 2:data}，封面走 2 号；
+                // iAP2 序号跨会话共享，必须推进 lastReceivedInOrder（否则后续帧携带陈旧 ack），
+                // 并在回调前登记 ACK：若回调在 START 上立即发块，数据帧会自动捎带最新 ack。
+                completeNegotiationIfPending(nowMillis)
+                if (acceptInboundSequence(sequence)) {
+                    sendAcknowledgement()
+                    onFileTransferData?.invoke(payload!!)
+                }
             } else {
                 reportUnknownSessionData(sessionId, payload!!.size)
             }
@@ -946,19 +991,24 @@ class Iap2LinkEngine(
         drainSendWindow(nowMillis)
     }
 
-    private fun handleData(
-        sequence: Int,
-        payload: ByteArray,
-    ) {
+    private fun acceptInboundSequence(sequence: Int): Boolean {
         val distance = sequenceDistance(sequence, lastReceivedInOrder)
         val peerWindow = peerSynchronization?.maxOutgoing ?: maxOutgoing
         if (distance == 0 || distance > peerWindow + ACK_SLACK) {
             sendAcknowledgement() // 重复或过期：重新确认当前序号
-            return
+            return false
         }
-        // RFCOMM 为可靠有序流，不会丢包；序号跳变只可能是对端把 ACK/SYN 也计入了序号
+        // RFCOMM/TCP 为可靠有序流，不会丢包；序号跳变只可能是对端把 ACK/SYN 也计入了序号
         // （各家实现账法不一致）。因此接受任意前进量并推进水位，避免死锁式丢帧。
         lastReceivedInOrder = sequence
+        return true
+    }
+
+    private fun handleData(
+        sequence: Int,
+        payload: ByteArray,
+    ) {
+        if (!acceptInboundSequence(sequence)) return
         if (pendingEvents.size >= 256) {
             die("event queue overflow")
             return
@@ -983,8 +1033,17 @@ class Iap2LinkEngine(
      * （seq 77~83、89~95）连上的；改成按 5 发之后，那 7 帧会切成 5+2、中间要等车机
      * ACK。若哪天「奥迪忽然连不上」，先回到这里看是不是这一步引起的。
      */
+    /**
+     * 对端在 SYN 中声明零重传且零累积确认（`maxRetransmissions == 0 && maxAcknowledgements == 0`，
+     * 即无线 CarPlay Wi-Fi iAP2 的可靠底层传输档）。此类对端在 NORMAL 态不运行累积 ACK 定时器，
+     * 也不会发送独立 9B 空 ACK；向其发送独立 9B 空 ACK 会触发 BMW MGU-93 立即重置/断开 Wi-Fi iAP2
+     * 链路（2026-11-24~27 16/16 轮实车定谳），改为仅在后续数据帧头捎带最新 ack。
+     */
+    internal fun isZeroAckReliablePeer(peer: SynchronizationPayload?): Boolean =
+        peer != null && peer.maxRetransmissions == 0 && peer.maxAcknowledgements == 0
+
     private fun effectiveSendWindow(peer: SynchronizationPayload?): Int =
-        if (peer != null && ((reliableTransport && !echoFirst) || peer.maxRetransmissions > 0)) {
+        if (peer != null && peer.maxRetransmissions > 0) {
             minOf(declaredMaxOutgoing, peer.maxOutgoing.coerceAtLeast(1))
         } else {
             declaredMaxOutgoing
@@ -1048,7 +1107,7 @@ class Iap2LinkEngine(
             if (peer == null || peer.maxRetransmissions > 0) {
                 unacknowledged += packet
                 retransmitDeadline = packet.deadlineMillis
-            } else if (!reliableTransport || echoFirst) {
+            } else {
                 lastSentAcknowledged = sentSequence
             }
         }
@@ -1056,6 +1115,41 @@ class Iap2LinkEngine(
 
     /** 出向控制消息的会话 ID：采纳了对端表就用其 control ID（Audi=1），否则本表 10。 */
     private fun controlSessionId(): Int = adoptedPeerControlSessionId ?: SESSION_CONTROL
+
+    /**
+     * 封面文件传输该发在哪个会话上（见 [adoptedPeerSessions]）。
+     *
+     * 优先级：对端声明的**文件传输**会话（kind=1）→ 对端任意非控制会话 → 本表 12。
+     * 奥迪只声明 `{1:control, 2:data}`，落到第二条 = 2 号，与真 iPhone 一致；
+     * 测试台声明 12/k1，落到第一条 = 12 号，行为不变。
+     */
+    val artworkSessionId: Int
+        get() {
+            val sessions = adoptedPeerSessions
+            if (sessions.isEmpty()) return SESSION_FILE_TRANSFER
+            val control = controlSessionId()
+            sessions
+                .firstOrNull { it.kind == FILE_TRANSFER_KIND && it.id != control }
+                ?.let { return it.id }
+            sessions
+                .firstOrNull { it.kind != CONTROL_KIND && it.id != control }
+                ?.let { return it.id }
+            return SESSION_FILE_TRANSFER
+        }
+
+    /**
+     * 对端是否**明确**声明了文件传输会话。
+     *
+     * 假 = 这台车是「接收方发起」形态（奥迪）：不要抢发 SETUP，只把编号写进 0x5001，
+     * 等车机在数据会话上回 `START` 再发块 —— 真 iPhone 在奥迪上就是这么走的
+     * （`iphone-ref-1015` §3.4 里奥迪侧没有任何 SETUP 帧，只有车机先发的
+     * `80 01` / `81 01`）。
+     */
+    val peerDeclaresFileTransfer: Boolean
+        get() {
+            val control = controlSessionId()
+            return adoptedPeerSessions.any { it.kind == FILE_TRANSFER_KIND && it.id != control }
+        }
 
     private fun retransmitDue(nowMillis: Long) {
         val next = unacknowledged.minByOrNull { it.deadlineMillis } ?: return
@@ -1105,16 +1199,20 @@ class Iap2LinkEngine(
                 maxRetransmissions = maxRetransmissions,
                 maxAcknowledgements = 3,
                 sessions =
-                    listOf(
-                        SessionDescriptor(SESSION_CONTROL, 0, 2),
-                        SessionDescriptor(SESSION_EA, 2, 1),
-                        SessionDescriptor(SESSION_FILE_TRANSFER, 1, 2),
-                    ),
+                    declaredSessions
+                        ?: listOf(
+                            SessionDescriptor(SESSION_CONTROL, CONTROL_KIND, 2),
+                            SessionDescriptor(SESSION_EA, EA_KIND, 1),
+                            SessionDescriptor(SESSION_FILE_TRANSFER, FILE_TRANSFER_KIND, 2),
+                        ),
             ).encode()
         writePacket(payload, sentSequence, CONTROL_SYNCHRONIZE, 0)
     }
 
     private fun sendAcknowledgement() {
+        if (state == State.NORMAL && isZeroAckReliablePeer(peerSynchronization)) {
+            return
+        }
         if (reliableTransport) {
             pendingAcknowledgement = true
             return
@@ -1123,9 +1221,12 @@ class Iap2LinkEngine(
     }
 
     private fun flushPendingAcknowledgement() {
-        if (pendingAcknowledgement) {
-            writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
+        if (!pendingAcknowledgement) return
+        if (state == State.NORMAL && isZeroAckReliablePeer(peerSynchronization)) {
+            pendingAcknowledgement = false
+            return
         }
+        writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
     }
 
     private fun writePacket(
@@ -1233,6 +1334,18 @@ class Iap2LinkEngine(
         /** 会话描述符里的类型字段：0 = 控制会话（xcertplay/extractor/catplay 一致）。 */
         private const val CONTROL_KIND = 0
 
+        /** 会话类型 1 = 文件传输（测试台声明 `12/k1`；奥迪不声明这一档）。 */
+        private const val FILE_TRANSFER_KIND = 1
+
+        /** 会话类型 2 = 数据/EA 档（奥迪声明 `2/k2`，真 iPhone 在上面传封面）。 */
+        private const val EA_KIND = 2
+
+        /**
+         * iAP2 DETECT/同步标记。协议核 `libcardeck_protocol.so` 逆向交叉验证一致：
+         * `nativeIap2IsDetectMarker`(@0x9ac38) 构造常量 `0x10ee_0002_55ff`，即小端
+         * `FF 55 02 00 EE 10`，且按 5B 前缀 / 6B 全串两种形态判定——与这里的 6 字节
+         * MARKER 及 [Iap2LinkPacket.splitFrames] 的形态识别吻合（2026-11-22 逆向）。
+         */
         val MARKER = byteArrayOf(0xFF.toByte(), 0x55, 0x02, 0x00, 0xEE.toByte(), 0x10)
         const val HEADER_BYTES = 9
         private const val SYNCHRONIZATION_VERSION = 1

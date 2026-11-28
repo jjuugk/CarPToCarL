@@ -2,6 +2,7 @@ package io.github.shaonialife.carptocar.airplay
 
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
+import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
 import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2LinkEngine
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
@@ -45,13 +46,18 @@ private fun splitLinkFrames(chunk: ByteArray): List<ByteArray> {
 }
 
 class VirtualIap2LinkTest {
-    private class Harness {
+    private class Harness(
+        controlChannelEnabled: Boolean = true,
+        deviceUuid: String? = null,
+    ) {
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
         val eventSent = ArrayList<ByteArray>()
         val car = Iap2LinkEngine()
         /** 可变歌名源：测试「订阅先于歌名」「内容变化」两条路径。 */
         var nowPlaying: CarPlayNowPlaying? = null
+        var nowPlayingOverride: CarPlayNowPlaying? = null
+        var artwork: Map<Int, ByteArray> = emptyMap()
         val link =
             VirtualIap2Link(
                 log = { },
@@ -70,6 +76,10 @@ class VirtualIap2LinkTest {
                 alive = { false },
                 nowMillis = { clock },
                 nowPlayingProvider = { nowPlaying },
+                artworkProvider = { artwork[it] },
+                nowPlayingOverride = { nowPlayingOverride },
+                controlChannelEnabled = { controlChannelEnabled },
+                deviceUuidProvider = deviceUuid?.let { fixed -> { fixed } },
             )
         var clock = 0L
         var now = 1L
@@ -179,8 +189,8 @@ class VirtualIap2LinkTest {
     }
 
     @Test
-    fun preArmMarkerGetsNoReply() {
-        val h = Harness()
+    fun plaintextSessionPreArmMarkerGetsNoReply() {
+        val h = Harness(controlChannelEnabled = false)
         h.link.begin()
         h.link.onCarBytes(Iap2LinkEngine.MARKER)
         assertTrue(h.controlSent.isEmpty())
@@ -422,6 +432,96 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun navigationOverrideRequiresSubscriptionAndRestoresTheSameSong() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        h.nowPlaying = song("音乐标题")
+        h.nowPlayingOverride = song("转向指引")
+
+        h.link.pushNowPlaying()
+        h.tick()
+        h.settle()
+        assertTrue(String(h.lastRawFrameOf(0x5001)!!, Charsets.UTF_8).contains("音乐标题"))
+
+        h.carSends(0x5000)
+        h.settle()
+        assertTrue(String(h.lastRawFrameOf(0x5001)!!, Charsets.UTF_8).contains("转向指引"))
+        h.nowPlayingOverride = null
+        h.clock += VirtualIap2Link.NOW_PLAYING_POLL_MILLIS
+        h.tick()
+        h.settle()
+        assertTrue(String(h.lastRawFrameOf(0x5001)!!, Charsets.UTF_8).contains("音乐标题"))
+
+        h.carSends(0x5002)
+        h.nowPlayingOverride = song("迟到指引")
+        h.link.pushNowPlaying()
+        h.tick()
+        h.settle()
+        assertTrue(String(h.lastRawFrameOf(0x5001)!!, Charsets.UTF_8).contains("音乐标题"))
+    }
+
+    /**
+     * 导航覆盖层即使挂着歌词（现实里不会这样构造，但门控得自己兜住），也不得被
+     * 两阶段歌词改写 title——它的 title 是转向文案，被歌词顶掉就等于卡片丢了指引。
+     */
+    @Test
+    fun navigationOverlayIsNeverStagedIntoLyrics() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        h.nowPlayingOverride =
+            song("300米右转").copy(
+                navigationOverlay = true,
+                lyricTrack = CarPlayNowPlaying.LyricTrack("晴天", "歌手", "故事的小黄花"),
+            )
+        h.carSends(0x5000)
+        h.settle()
+        assertTrue(String(h.lastRawFrameOf(0x5001)!!, Charsets.UTF_8).contains("300米右转"))
+
+        // 越过歌名停留窗口：普通歌曲此时早该切歌词，导航覆盖层必须原地不动。
+        h.clock += VirtualIap2Link.LYRIC_TITLE_HOLD_MILLIS + 1_000
+        h.link.pushNowPlaying()
+        h.tick()
+        h.settle()
+        val text = String(h.lastRawFrameOf(0x5001)!!, Charsets.UTF_8)
+        assertTrue("转向文案必须原样保留：$text", text.contains("300米右转"))
+        assertFalse("歌词行不得顶掉转向文案：$text", text.contains("故事的小黄花"))
+    }
+
+    @Test
+    fun navigationArtworkTimeoutDoesNotDisableMusicArtwork() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            val guide = song("转向指引").copy(artworkId = 21, navigationArtwork = true)
+            h.nowPlayingOverride = guide
+            h.artwork = mapOf(21 to byteArrayOf(1), 22 to byteArrayOf(2))
+
+            h.carSends(0x5000)
+            h.settle()
+            assertEquals(Iap2NowPlaying.encode(guide).toList(), h.lastRawFrameOf(0x5001)?.toList())
+
+            h.clock += VirtualIap2Link.ARTWORK_START_TIMEOUT_MILLIS
+            h.tick()
+            h.link.pushNowPlaying()
+            h.tick()
+            h.settle()
+            assertFalse(Iap2ArtworkSupport.unsupported)
+            assertEquals(Iap2NowPlaying.encode(guide.copy(artworkId = null)).toList(), h.lastRawFrameOf(0x5001)?.toList())
+
+            val music = song("音乐标题").copy(artworkId = 22)
+            h.nowPlaying = music
+            h.nowPlayingOverride = null
+            h.link.pushNowPlaying()
+            h.tick()
+            h.settle()
+            assertEquals(Iap2NowPlaying.encode(music).toList(), h.lastRawFrameOf(0x5001)?.toList())
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
     fun tunnelMfiUsesRememberedLengthPerCar() {
         // 与其它测试不同身份，避免进程内记忆串扰
         val identity = "MemCar MemModel MemMfr tunnel"
@@ -543,5 +643,562 @@ class VirtualIap2LinkTest {
         val body = byteArrayOf(0x00, 0x05, 0x00, 0x00, 0x08)
         val report = VirtualIap2Link.hidReportFromParams(Iap2Csm.parseParams(body))
         assertEquals(listOf<Byte>(0x08), report?.toList())
+    }
+
+    @Test
+    fun startPowerUpdatesRepliesSingleCombinedPowerUpdateFrameAndStopsOnAe02() {
+        AccessoryDeclaration.reset()
+        try {
+            val h = Harness()
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            h.carSends(0x1D01, Iap2Csm.string(0, "TestCar") + Iap2Csm.string(1, "Mfr"))
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            h.settle()
+
+            val before = h.controlFrames().size
+            h.carSends(0xAE00, Iap2Csm.param(4, ByteArray(0)) + Iap2Csm.param(5, ByteArray(0)) + Iap2Csm.param(6, ByteArray(0)))
+            h.settle()
+            val replies = h.controlFrames().drop(before)
+            assertEquals(listOf(0xAE01), replies.map { it.second })
+            val params = Iap2Csm.parseParams(replies.single().first.copyOfRange(6, replies.single().first.size))
+            assertEquals(listOf(4, 5, 6), params.map { it.id })
+
+            val beforeStop = h.controlFrames().size
+            h.carSends(0xAE02)
+            h.settle()
+            assertTrue(h.controlFrames().drop(beforeStop).isEmpty())
+        } finally {
+            AccessoryDeclaration.reset()
+        }
+    }
+
+    @Test
+    fun earlyPowerUpdatesDeferredUntilAuthFinishedAndCancelledByAe02AndLinkRestart() {
+        AccessoryDeclaration.reset()
+        try {
+            // 1) 认证前 0xAE00 延后到 0xAA03 完成后发 1 次 0xAE01
+            val deferred = Harness()
+            deferred.link.armMib3()
+            deferred.car.start(0)
+            deferred.exchangeUntilNormal()
+            deferred.carSends(0x1D01, Iap2Csm.string(0, "TestCar") + Iap2Csm.string(1, "Mfr"))
+            deferred.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            val beforeEarly = deferred.controlFrames().size
+            deferred.carSends(0xAE00)
+            deferred.settle()
+            assertTrue("认证完成前不应先发 0xAE01", deferred.controlFrames().drop(beforeEarly).none { it.second == 0xAE01 })
+            val beforeAuth = deferred.controlFrames().size
+            deferred.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            deferred.settle()
+            assertEquals(1, deferred.controlFrames().drop(beforeAuth).count { it.second == 0xAE01 })
+
+            // 2) 认证前 0xAE00 紧跟 0xAE02 取消：0xAA03 后绝不再补发 0xAE01
+            val cancelled = Harness()
+            cancelled.link.armMib3()
+            cancelled.car.start(0)
+            cancelled.exchangeUntilNormal()
+            cancelled.carSends(0x1D01, Iap2Csm.string(0, "TestCar") + Iap2Csm.string(1, "Mfr"))
+            cancelled.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            cancelled.carSends(0xAE00)
+            cancelled.carSends(0xAE02)
+            cancelled.settle()
+            val beforeCancelledAuth = cancelled.controlFrames().size
+            cancelled.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            cancelled.settle()
+            assertEquals(0, cancelled.controlFrames().drop(beforeCancelledAuth).count { it.second == 0xAE01 })
+
+            // 3) 认证前 0xAE00 后对端重发 DETECT 重启链路：旧挂起标志必须清零，新链路认证完不发旧 0xAE01
+            val restarted = Harness()
+            restarted.link.armMib3()
+            restarted.car.start(0)
+            restarted.exchangeUntilNormal()
+            restarted.carSends(0x1D01, Iap2Csm.string(0, "TestCar") + Iap2Csm.string(1, "Mfr"))
+            restarted.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            restarted.carSends(0xAE00)
+            restarted.settle()
+            val freshCar = Iap2LinkEngine()
+            restarted.link.onCarBytes(Iap2LinkEngine.MARKER)
+            restarted.controlSent.clear()
+            freshCar.start(0)
+            repeat(8) {
+                val out = freshCar.takeOutput()
+                if (out.isNotEmpty()) restarted.link.onCarBytes(out)
+                while (restarted.controlSent.isNotEmpty()) {
+                    val batch = restarted.controlSent.toList()
+                    restarted.controlSent.clear()
+                    batch.forEach { freshCar.feed(it, restarted.now) }
+                }
+                restarted.now += 600
+                restarted.clock += 600
+                freshCar.advanceTime(restarted.now)
+                if (freshCar.state == Iap2LinkEngine.State.NORMAL) return@repeat
+            }
+            assertEquals(Iap2LinkEngine.State.NORMAL, freshCar.state)
+            fun freshSend(id: Int, body: ByteArray = ByteArray(0)) {
+                assertTrue(freshCar.sendControl(Iap2Csm.encode(id, body), restarted.now))
+                repeat(6) {
+                    val out = freshCar.takeOutput()
+                    if (out.isNotEmpty()) restarted.link.onCarBytes(out)
+                    while (restarted.controlSent.isNotEmpty()) {
+                        val batch = restarted.controlSent.toList()
+                        restarted.controlSent.clear()
+                        batch.forEach { freshCar.feed(it, restarted.now) }
+                    }
+                    restarted.now += 600
+                    restarted.clock += 600
+                    freshCar.advanceTime(restarted.now)
+                }
+            }
+            freshSend(0x1D01, Iap2Csm.string(0, "TestCar") + Iap2Csm.string(1, "Mfr"))
+            freshSend(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            val beforeNewAuth = restarted.controlFrames().size
+            freshSend(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            assertEquals(0, restarted.controlFrames().drop(beforeNewAuth).count { it.second == 0xAE01 })
+        } finally {
+            AccessoryDeclaration.reset()
+        }
+    }
+
+    @Test
+    fun mib3BurstOmitsVehicleStatusUpdateEvenWhenDeclaredInIdentification() {
+        AccessoryDeclaration.reset()
+        try {
+            val h = Harness()
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            val receiveList = byteArrayOf(0xA1.toByte(), 0x00, 0x4E, 0x0C, 0x4E, 0x0A, 0x4E, 0x0B, 0x4E, 0x09)
+            h.carSends(
+                0x1D01,
+                Iap2Csm.string(0, "TestCar") + Iap2Csm.string(1, "Mfr") + Iap2Csm.param(7, receiveList),
+            )
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            val burstFrom = h.controlFrames().size
+            h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            h.settle()
+            val burst = h.controlFrames().drop(burstFrom)
+            // 五帧突发（0xAA05 + 4×0x4E0x）刚好落入 peerWindow=5，不再夹带 0xA100
+            assertEquals(listOf(0xAA05, 0x4E0C, 0x4E0A, 0x4E0B, 0x4E09), burst.map { it.second })
+        } finally {
+            AccessoryDeclaration.reset()
+        }
+    }
+
+    @Test
+    fun startRouteGuidanceWithoutActiveRouteDoesNotSendEmpty5201AndPushesWhenRouteStarts() {
+        AccessoryDeclaration.reset()
+        io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance.reset()
+        try {
+            val h = Harness()
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+            val receiveList = byteArrayOf(0x52, 0x01, 0x52, 0x02, 0x4E, 0x0C, 0x4E, 0x0A, 0x4E, 0x0B, 0x4E, 0x09)
+            h.carSends(
+                0x1D01,
+                Iap2Csm.string(0, "TestCar") + Iap2Csm.string(1, "Mfr") + Iap2Csm.param(7, receiveList),
+            )
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+            h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+            h.settle()
+
+            // 尚无活跃导航时收到 0x5200：只登记订阅，绝不发 0 字节空 0x5201
+            val beforeSub = h.controlFrames().size
+            h.carSends(0x5200, Iap2Csm.u16(0, 1))
+            h.settle()
+            assertTrue(
+                "无活跃导航时不应发送空 0x5201：frames=${h.controlFrames().drop(beforeSub).map { it.second }}",
+                h.controlFrames().drop(beforeSub).none { it.second == 0x5201 },
+            )
+            assertTrue(
+                io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance.isSubscribed(
+                    io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance.Link.TUNNEL,
+                ),
+            )
+
+            // 导航开始后主动推送 0x5202 + 0x5201，且携带车机订阅的 componentId=1
+            val beforeNav = h.controlFrames().size
+            io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance.publish(
+                io.github.shaonialife.carptocar.carlife.CarLifeNaviNextTurn(
+                    action = io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide.ACTION_START,
+                    nextTurn = io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide.LEFT_TURN,
+                    rawNextTurn = 7,
+                    roadName = "测试路",
+                    remainDistance = 120,
+                ),
+            )
+            h.link.pushRouteGuidance()
+            h.tick()
+            h.settle()
+            val navFrames = h.controlFrames().drop(beforeNav)
+            assertEquals(listOf(0x5202, 0x5202, 0x5201), navFrames.map { it.second })
+            navFrames.forEach { (raw, _) ->
+                val comp = Iap2Csm.parseParams(raw.copyOfRange(6, raw.size)).first { it.id == 0 }
+                assertEquals(listOf<Byte>(0x00, 0x01), comp.value.toList())
+            }
+        } finally {
+            io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance.reset()
+            AccessoryDeclaration.reset()
+        }
+    }
+
+    @Test
+    fun controlChannelTrimsCommunicationsAndListRepliesToRequestedFields() {
+        val h = Harness()
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        h.carSends(0x1D01, Iap2Csm.string(0, "TestCar"))
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        h.settle()
+
+        val commsReq = listOf(0, 1, 7, 9, 17).fold(ByteArray(0)) { acc, id -> acc + Iap2Csm.param(id, ByteArray(0)) }
+        assertEquals(listOf(0x4158), h.carSends(0x4157, commsReq))
+        val commsRaw = h.lastRawFrameOf(0x4158)!!
+        val commsParams = Iap2Csm.parseParams(commsRaw.copyOfRange(6, commsRaw.size))
+        assertEquals(listOf(0, 1, 7, 9, 17), commsParams.map { it.id })
+        assertEquals(31, commsRaw.size)
+
+        val listReq =
+            Iap2Csm.param(0x0001, ByteArray(0)) +
+                Iap2Csm.u16(0x0003, 0) +
+                Iap2Csm.u8(0x0004, 0)
+        assertEquals(listOf(0x4171), h.carSends(0x4170, listReq))
+        val listRaw = h.lastRawFrameOf(0x4171)!!
+        val listParams = Iap2Csm.parseParams(listRaw.copyOfRange(6, listRaw.size))
+        assertEquals(listOf(0x0000), listParams.map { it.id })
+        assertEquals(11, listRaw.size)
+    }
+
+    @Test
+    fun unsolicitedOrEmptyMfiResponseDoesNotCompleteControlSession() {
+        val h = Harness()
+        h.link.armMib3()
+        h.car.start(0)
+        h.exchangeUntilNormal()
+        h.carSends(0x1D01, Iap2Csm.string(0, "SpoofCar"))
+
+        // 尚未发出 0xAA02 挑战前就收到 0xAA03：绝不能置为就绪
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertFalse(h.link.controlSessionReady)
+
+        // 收到 0xAA01 后手机发了 0xAA02，但车机回空载荷 0xAA03：仍不能置为就绪
+        h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        h.carSends(0xAA03, ByteArray(0))
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(0)))
+        assertFalse(h.link.controlSessionReady)
+
+        // 真正带非空参数 0 的签名到达后才完成认证
+        h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(96)))
+        assertTrue(h.link.controlSessionReady)
+    }
+
+    @Test
+    fun unsolicitedPushesWaitForMfiAndDeclaredSubscriptions() {
+        AccessoryDeclaration.reset()
+        io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance.reset()
+        try {
+            val h = Harness()
+            h.nowPlaying = song("抢跑歌名").copy(artworkId = 1)
+            h.artwork = mapOf(1 to byteArrayOf(1, 2, 3, 4))
+            h.link.armMib3()
+            h.car.start(0)
+            h.exchangeUntilNormal()
+
+            // 0x1D01 声明车机会发 0x5000 和 0x4154，此时尚未完成 MFi（0xAA03）
+            val sendList = byteArrayOf(0x50, 0x00, 0x41, 0x54)
+            val recvList = byteArrayOf(0x50, 0x01, 0x41, 0x55, 0x52, 0x01, 0x52, 0x02)
+            h.carSends(
+                0x1D01,
+                Iap2Csm.string(0, "BMW 14431") +
+                    Iap2Csm.param(6, sendList) +
+                    Iap2Csm.param(7, recvList),
+            )
+            h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(612)))
+
+            // MFi 进行中：任何主动补推都不得发出 0x5001 / 0x4155 / 0x5201 / 封面 SETUP
+            val beforeMidMfi = h.allControl.size
+            assertFalse("MFi 完成前不得主动推 0x5001", h.link.pushNowPlaying())
+            h.link.pushCallState()
+            h.link.pushRouteGuidance()
+            h.link.pushRouteGuidanceHeartbeat()
+            h.tick()
+            assertEquals("MFi 完成前主动补推不得向控制通道排入任何帧", beforeMidMfi, h.allControl.size)
+
+            // MFi 完成，但车机声明会发 0x5000/0x4154 且尚未订阅：仍不得抢推 0x5001/0x4155
+            h.carSends(0xAA03, Iap2Csm.param(0, ByteArray(64)))
+            h.settle()
+            val beforePreSub = h.controlFrames().size
+            assertFalse("车机声明会发 0x5000 且未订阅前不得抢推 0x5001", h.link.pushNowPlaying())
+            h.link.pushCallState()
+            h.tick()
+            assertTrue(
+                "未收到 0x5000/0x4154 前不得抢推",
+                h.controlFrames().drop(beforePreSub).isEmpty(),
+            )
+
+            // 车机发 0x5000 订阅后才推送 0x5001，后续 pushNowPlaying 正常放行
+            assertEquals(listOf(0x5001), h.carSends(0x5000))
+            h.nowPlaying = song("订阅后新歌")
+            assertTrue(h.link.pushNowPlaying())
+            h.tick()
+            h.settle()
+            assertTrue(String(h.lastRawFrameOf(0x5001)!!, Charsets.UTF_8).contains("订阅后新歌"))
+        } finally {
+            io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance.reset()
+            AccessoryDeclaration.reset()
+        }
+    }
+
+    @Test
+    fun supersedingPendingArtworkCancelsPreviousSetupBeforeSendingNext() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(1 to byteArrayOf(1, 2, 3), 2 to byteArrayOf(4, 5, 6))
+            h.nowPlaying = song("第一首").copy(artworkId = 1)
+            h.carSends(0x5000)
+            h.settle()
+
+            val beforeSecond = h.allControl.size
+            h.nowPlaying = song("第二首").copy(artworkId = 2)
+            assertTrue(h.link.pushNowPlaying())
+            h.tick()
+            h.settle()
+
+            val ftPayloads =
+                h.allControl.drop(beforeSecond).flatMap { chunk ->
+                    val out = ArrayList<ByteArray>()
+                    var off = 0
+                    while (off + 9 <= chunk.size) {
+                        if (chunk[off] != 0xFF.toByte() || chunk[off + 1] != 0x5A.toByte()) {
+                            off++
+                            continue
+                        }
+                        val len = ((chunk[off + 2].toInt() and 0xFF) shl 8) or (chunk[off + 3].toInt() and 0xFF)
+                        if (len < 9 || off + len > chunk.size) break
+                        val sid = chunk[off + 7].toInt() and 0xFF
+                        if (sid == Iap2LinkEngine.SESSION_FILE_TRANSFER && len > 9) {
+                            out.add(chunk.copyOfRange(off + 9, off + len - 1))
+                        }
+                        off += len
+                    }
+                    out
+                }
+            assertTrue(
+                "新封面取代未完成旧封面时必须先发 CANCEL(id=1) 再发 SETUP(id=2)：actual=${ftPayloads.map { it.take(2) }}",
+                ftPayloads.size >= 2 &&
+                    ftPayloads[0].size == 2 &&
+                    ftPayloads[0][0] == 1.toByte() &&
+                    ftPayloads[0][1] == io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer.CMD_CANCEL.toByte() &&
+                    ftPayloads[1][0] == 2.toByte() &&
+                    ftPayloads[1][1] == io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer.CMD_SETUP.toByte(),
+            )
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun appleOidCertifiedChallengeLengthSurvivesLinkInterruptAndHealsStaleHardReject() {
+        val identity = "OidCar OidModel tunnel"
+        MfiLengthMemory.forget(null, identity)
+        // 预置旧版遗留的误判硬拒绝记忆（模拟手机 SharedPreferences 已被前版污染）
+        MfiLengthMemory.recordHardRejected(null, identity, 32)
+        try {
+            // 含 Apple 扩展 OID 1.2.840.113635.100.6.36（明确认证 32B）
+            val oid32Cert =
+                byteArrayOf(
+                    0x30, 0x0B,
+                    0x06, 0x09,
+                    0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x63, 0x64, 0x06, 0x24,
+                )
+            val first = Harness()
+            first.link.armMib3()
+            first.car.start(0)
+            first.exchangeUntilNormal()
+            first.carSends(0x1D01, Iap2Csm.string(0, "OidCar") + Iap2Csm.string(1, "OidModel"))
+            first.carSends(0xAA01, Iap2Csm.param(0, oid32Cert))
+            assertEquals("Apple OID 明确认证的 32B 必须压过旧 hardRejected 排在首位", listOf(32), first.challengeLengths())
+
+            // 挑战期间外部断链关闭：不得把 OID 认证长度记进 hardRejected
+            first.link.close()
+            MfiLengthMemory.forget(null, identity)
+            val second = Harness()
+            second.link.armMib3()
+            second.car.start(0)
+            second.exchangeUntilNormal()
+            second.carSends(0x1D01, Iap2Csm.string(0, "OidCar") + Iap2Csm.string(1, "OidModel"))
+            second.carSends(0xAA01, Iap2Csm.param(0, oid32Cert))
+            second.link.close()
+            val afterInterrupt = MfiLengthMemory.load(null, identity)
+            assertFalse("Apple OID 认证长度在外部断链时不得记入 hardRejected", 32 in afterInterrupt.hardRejected)
+        } finally {
+            MfiLengthMemory.forget(null, identity)
+        }
+    }
+
+    // ---- 订阅掩码与歌词分阶段（2026-11-27）----
+
+    /** 取一条 0x5001 的（组0 字段集, 组1 字段集）。 */
+    private fun nowPlayingFieldIds(payload: ByteArray): Pair<Set<Int>, Set<Int>> {
+        val body = Iap2Csm.Parser().offer(payload).first { it.messageId == 0x5001 }.body
+        val top = Iap2Csm.parseParams(body).associateBy { it.id }
+        return Iap2Csm.parseParams(top.getValue(0).value).map { it.id }.toSet() to
+            Iap2Csm.parseParams(top.getValue(1).value).map { it.id }.toSet()
+    }
+
+    private fun nowPlayingText(
+        payload: ByteArray,
+        group: Int,
+        field: Int,
+    ): String {
+        val body = Iap2Csm.Parser().offer(payload).first { it.messageId == 0x5001 }.body
+        val top = Iap2Csm.parseParams(body).associateBy { it.id }
+        val value = Iap2Csm.parseParams(top.getValue(group).value).associateBy { it.id }.getValue(field).value
+        assertTrue("字符串字段必须以 NUL 结尾", value.isNotEmpty() && value.last() == 0.toByte())
+        return value.copyOf(value.size - 1).decodeToString()
+    }
+
+    /**
+     * 车机在 `0x5000` 里点名了哪些字段，我们就补哪些。
+     *
+     * 掩码只认订阅里点到的 ID：点名的补上，没点的一个不加——这样宝马 MGU、
+     * DiPlay、WinPlay 这些发空订阅体的接收端拿到的帧与改动前逐字节一致。
+     */
+    @Test
+    fun subscriptionMaskDecidesWhichExtraFieldsAreSent() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        h.nowPlaying =
+            song("带掩码的歌").copy(
+                itemId = 7L,
+                trackNumber = 2,
+                queueCount = 9,
+                appBundleId = "com.tencent.qqmusic",
+            )
+        // 点名：组0 曲目号 0x07；组1 队列长度 0x03。故意不点 0x00 与 0x10。
+        val mask =
+            Iap2Csm.param(0, Iap2Csm.u16(0x0007, 2)) +
+                Iap2Csm.param(1, Iap2Csm.u32(0x0003, 9))
+        assertEquals(listOf(0x5001), h.carSends(0x5000, mask))
+        val (media, playback) = nowPlayingFieldIds(h.lastRawFrameOf(0x5001)!!)
+        assertTrue("订阅了曲目号就要发 0x0007", 0x0007 in media)
+        assertFalse("没订阅曲目持久 ID，不得多发 0x0000", 0x0000 in media)
+        assertTrue("订阅了队列长度就要发 0x0003", 0x0003 in playback)
+        assertFalse("没订阅包名，不得多发 0x0010", 0x0010 in playback)
+    }
+
+    /** 空订阅体（旧接收端）：可选字段一个都不加，报文与旧版一致。 */
+    @Test
+    fun emptySubscriptionKeepsLegacyNowPlayingFields() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        h.nowPlaying =
+            song("老接收端").copy(
+                itemId = 7L,
+                trackNumber = 2,
+                queueCount = 9,
+                appBundleId = "com.tencent.qqmusic",
+            )
+        assertEquals(listOf(0x5001), h.carSends(0x5000))
+        val (media, playback) = nowPlayingFieldIds(h.lastRawFrameOf(0x5001)!!)
+        assertEquals(setOf(0x0001, 0x0004, 0x0006, 0x000C), media)
+        assertEquals(setOf(0x0000, 0x0001, 0x0005, 0x0006, 0x0007), playback)
+    }
+
+    /**
+     * 奥迪 MIB3（3874 / 3801）真实订阅面：只点名 7 个媒体字段 + 4 个播放字段，
+     * 车机用 **CsmFlag**（`len=4 + id`、无值）声明（2026-10-31 实车抓包：
+     * `00 20 00 00 00 04 00 01 ... 00 04 00 1a`）。
+     *
+     * 结论（对应「按订阅裁剪对奥迪有没有影响」）：
+     * - 媒体组：车机点名 0x0001/0x0004/0x0006/0x000C/0x0010(流派)/0x0012(作曲)/0x001A(封面)，
+     *   我们**只多带流派与作曲**（有值时），其余基础九项与改动前逐字节一致；
+     * - 播放组：车机点名 status/elapsed/shuffle/repeat，**没点 0x0010 包名** →
+     *   `appBundleId` 不进稳态帧；这是「决定要不要带 appBundleId」在奥迪上的实际取值。
+     * - 没订阅的 itemId(0x0000)/曲目号(0x0007)/队列长度(0x0003) 一个都不发。
+     */
+    @Test
+    fun audiMib3FlagSubscriptionKeepsAudiFrameShape() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        h.nowPlaying =
+            song("奥迪订阅").copy(
+                itemId = 7L,
+                trackNumber = 2,
+                queueCount = 9,
+                genre = "流行",
+                composer = "某作曲",
+                appBundleId = "com.tencent.qqmusic",
+            )
+        // 真机 flag 形状：顶层两个 group，group 的 value 是若干 len=4 的 CsmFlag。
+        fun flag(id: Int) = Iap2Csm.param(id, ByteArray(0))
+        val mediaFlags =
+            listOf(0x0001, 0x0004, 0x0006, 0x000C, 0x0010, 0x0012, 0x001A)
+                .fold(byteArrayOf()) { acc, id -> acc + flag(id) }
+        val playbackFlags =
+            listOf(0x0000, 0x0001, 0x0005, 0x0006)
+                .fold(byteArrayOf()) { acc, id -> acc + flag(id) }
+        val body = Iap2Csm.param(0, mediaFlags) + Iap2Csm.param(1, playbackFlags)
+
+        assertEquals(listOf(0x5001), h.carSends(0x5000, body))
+        val (media, playback) = nowPlayingFieldIds(h.lastRawFrameOf(0x5001)!!)
+        // 基础项保持原样 + 车机点名的流派/作曲；未订阅的 itemId/曲目号不出现。
+        assertEquals(setOf(0x0001, 0x0004, 0x0006, 0x000C, 0x0010, 0x0012), media)
+        // 奥迪没订阅 playback 0x0010 → appBundleId 不进帧；没订阅 0x0003 → 队列长度不发。
+        assertEquals(setOf(0x0000, 0x0001, 0x0005, 0x0006, 0x0007), playback)
+    }
+
+    /**
+     * 新曲先给「歌名/歌手」，[VirtualIap2Link.LYRIC_TITLE_HOLD_MILLIS] 之后歌词才上位
+     * （title=歌词行、artist=歌名），否则首句歌词会抢掉曲目信息。
+     */
+    @Test
+    fun newTrackShowsTitleBeforeLyricLineTakesOver() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        h.nowPlaying =
+            song("总有春风为你而来").copy(
+                lyricTrack = CarPlayNowPlaying.LyricTrack("总有春风为你而来", "悠禾", "要相信所有缘分上天"),
+            )
+        assertEquals(listOf(0x5001), h.carSends(0x5000))
+        // 订阅应答：窗口内只给歌名/歌手
+        assertEquals("总有春风为你而来", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+        assertEquals("悠禾", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x000C))
+
+        // 窗口没到：即使宿主主动补推，也不让歌词顶掉歌名
+        // （carSends 内部的 exchange 已把时钟推进 600ms，这里只再加 200）
+        h.clock += 200
+        assertTrue(h.link.pushNowPlaying())
+        h.tick() // 出站字节由节拍冲入控制通道
+        assertEquals("总有春风为你而来", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+
+        // 窗口到期：歌词行上位，第二行变成歌名
+        h.clock += VirtualIap2Link.LYRIC_TITLE_HOLD_MILLIS + 200
+        assertTrue(h.link.pushNowPlaying())
+        h.tick()
+        val last = h.lastRawFrameOf(0x5001)!!
+        assertEquals("要相信所有缘分上天", nowPlayingText(last, 0, 0x0001))
+        assertEquals("总有春风为你而来", nowPlayingText(last, 0, 0x000C))
+    }
+
+    /** 没有已校验歌词行时（普通歌曲），title/artist 原样透传，不启用分阶段。 */
+    @Test
+    fun plainSongKeepsTitleWithoutLyricStaging() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        h.nowPlaying = song("普通歌名")
+        assertEquals(listOf(0x5001), h.carSends(0x5000))
+        h.clock += VirtualIap2Link.LYRIC_TITLE_HOLD_MILLIS * 4
+        assertTrue(h.link.pushNowPlaying())
+        val last = h.lastRawFrameOf(0x5001)!!
+        assertEquals("普通歌名", nowPlayingText(last, 0, 0x0001))
+        assertEquals("歌手", nowPlayingText(last, 0, 0x000C))
     }
 }

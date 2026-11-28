@@ -10,6 +10,7 @@ import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2LinkEngine
 import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
+import io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance
 import io.github.shaonialife.carptocar.iap2.Iap2SubscriptionReplies
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
 import io.github.shaonialife.carptocar.iap2.NmeaLocation
@@ -77,6 +78,11 @@ class VirtualIap2Link(
      * 留空，不会卡住链路）。真正的传输在 session 12 上走 [Iap2ArtworkTransfer]。
      */
     private val artworkProvider: ((Int) -> ByteArray?)? = null,
+    private val nowPlayingOverride: (() -> CarPlayNowPlaying?)? = null,
+    /** 当前 AirPlay 会话是否已启用加密控制通道（明文 pre-HomeKit 会话为 false，不启用控制通道被动协商）。 */
+    private val controlChannelEnabled: () -> Boolean = { true },
+    /** 跨蓝牙/Wi-Fi 一致的设备 UUID 提供者（0x4E0C）；为 null 时退回随机 UUID（单测默认）。 */
+    private val deviceUuidProvider: (() -> String?)? = null,
 ) {
     private val lock = Any()
 
@@ -101,6 +107,10 @@ class VirtualIap2Link(
 
     // ---- MIB3 路径状态 ----
     private var mib3Armed = false
+    private var pendingDeferredArmAtMs: Long? = null
+    private var peerNegotiationSeen = false
+    private var mib3DetectAttempts = 0
+    private var pacerThread: Thread? = null
     private var mib3SynAckQueued = false
     private var mib3CsmStarted = false
     private var mib3Identified = false
@@ -112,6 +122,9 @@ class VirtualIap2Link(
     // ---- 0x5000 订阅后的周期补推（歌名晚于订阅到达时唯一能自愈的路径）----
     /** 车机是否订阅过 0x5000；没订阅不主动推 0x5001，避免改变既有会话形态。 */
     private var nowPlayingSubscribed = false
+    private var nowPlayingOverrideSubscribed = false
+    private var callStateSubscribed = false
+    private var deferredPowerUpdates = false
 
     /** 上次实际发出的 0x5001 内容键；订阅应答 / 事件补推 / 周期补推三条路径共用。 */
     private var lastPushedNowPlayingKey: String? = null
@@ -119,9 +132,30 @@ class VirtualIap2Link(
     /** 上次周期查询时刻（[nowMillis] 时钟）；0 = 还没查过。 */
     private var lastNowPlayingPollMs = 0L
 
+    /**
+     * 车机 `0x5000` 订阅里点名的字段：组号 → 字段 ID 集合。
+     *
+     * 空 = 没解析到掩码（旧接收端发空订阅体）。此时 `0x5001` 只发原本那九项，
+     * 报文字节与旧版完全一致——已跑通车型一个字节都不变。
+     */
+    private var requestedNowPlayingFields: Map<Int, Set<Int>> = emptyMap()
+
+    /** 歌词分阶段的当前曲目：歌名/歌手先亮相，满 [LYRIC_TITLE_HOLD_MILLIS] 再让歌词上位。 */
+    private data class LyricStage(
+        val title: String,
+        val artist: String?,
+        val packageName: String?,
+        val firstSeenAtMs: Long,
+        val line: String? = null,
+    )
+
+    private var lyricStage: LyricStage? = null
+
     // ---- 封面文件传输（session 12）状态 ----
     /** 正在传的封面 id；0 = 没有在传。 */
     private var artworkPendingId = 0
+    private var artworkPendingIsNavigation = false
+    private var navigationArtworkUnavailable = false
 
     /** 正在传的封面字节 —— 等车机回 START 之后才按块发出去。 */
     private var artworkPendingBytes: ByteArray? = null
@@ -137,6 +171,9 @@ class VirtualIap2Link(
      * [io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport]）。
      */
     private var artworkSetupAtMs = 0L
+
+    /** 「接收方发起」形态下已记过一行「还在等车机要图」，别每拍刷屏。 */
+    private var artworkWaitLogged = false
 
     /**
      * 事件通道链路模式（2026-10-20 Honda HFT 实测新增）。
@@ -175,6 +212,9 @@ class VirtualIap2Link(
 
     /** 上一次记录过的链路状态（只在对日志里出现一次状态迁移）。 */
     private var lastLinkState = Iap2LinkEngine.State.IDLE
+    /** 逐帧摘要日志计数（每方向每链路周期；SYN/EAK/RST/裸ACK 始终记录）。 */
+    private var rxFrameLogs = 0
+    private var txFrameLogs = 0
 
     // ---- 车机 HID 媒体键（0x6802）状态 ----
     /** 上一次报文里按下的 Usage 集合（用于判定「新按下」，松开后自动清空）。 */
@@ -201,6 +241,16 @@ class VirtualIap2Link(
     private var mfiEcdsa = false
 
     /**
+     * 从 0xAA01 证书识别出的首选挑战长度（协议核 OID 规则或参数总长兜底，见 [io.github.shaonialife.carptocar.iap2.MfiCertificateLength]）。
+     * null = 未识别 → 沿用原「ECDSA 基线 + 车机记忆 + 逐档试探」；非 null 也只插队首，失败照原顺序退。
+     */
+    private var mfiRecognizedLength: Int? = null
+
+    /** 证书 X.509 Apple 扩展 OID 明确认证的挑战长度（不含参数总长粗判兜底）；链路意外重置时不得将其记为硬拒绝。 */
+    private var mfiOidRecognizedLength: Int? = null
+    private var mfiChallengePending = false
+
+    /**
      * iAP2 控制会话是否真正就绪：链路进入 NORMAL **且** MFi 挑战已应答完。
      *
      * 4580（AUDI 3810 / DELPHI MIB3）的 HMI 判定链（固件 `CDeviceDetection`
@@ -214,6 +264,7 @@ class VirtualIap2Link(
     init {
         engine.onSynchronizationEchoSent = { pendingEchoFlush = true }
         engine.onPeerDetect = { handlePeerDetectLocked() }
+        registerLinkDiagnostics()
         // 封面文件传输（session 12）：车机在 START 时说「可以发」，收到数据后回 SUCCESS。
         // 没接这个回调时该会话的数据会被当成「未知会话」丢掉，日志里只留一行丢弃计数。
         engine.onFileTransferData = { bytes ->
@@ -227,25 +278,43 @@ class VirtualIap2Link(
                     "载荷长度=${handshake.declaredPayloadLength}（累计 ${engine.peerHandshakeRejections} 次）",
             )
         }
-        Thread(
-            {
-                while (alive() && !linkClosed) {
-                    try {
-                        Thread.sleep(200)
-                    } catch (_: InterruptedException) {
-                        return@Thread
-                    }
-                    synchronized(lock) {
-                        engine.advanceTime(nowMillis())
-                        drainLocked()
-                    }
-                }
-            },
-            "iap-link-pacer",
-        ).apply {
-            isDaemon = true
-            start()
+        synchronized(lock) {
+            ensurePacerLocked()
         }
+    }
+
+    private fun ensurePacerLocked() {
+        if (linkClosed || pacerThread != null || !alive()) return
+        val thread =
+            Thread(
+                {
+                    try {
+                        while (alive() && !linkClosed) {
+                            try {
+                                Thread.sleep(200)
+                            } catch (_: InterruptedException) {
+                                return@Thread
+                            }
+                            synchronized(lock) {
+                                if (linkClosed) return@Thread
+                                engine.advanceTime(nowMillis())
+                                drainLocked()
+                            }
+                        }
+                    } finally {
+                        synchronized(lock) {
+                            if (pacerThread === Thread.currentThread()) {
+                                pacerThread = null
+                            }
+                        }
+                    }
+                },
+                "iap-link-pacer",
+            ).apply {
+                isDaemon = true
+            }
+        pacerThread = thread
+        thread.start()
     }
 
     private fun epochPredicate(): (() -> Boolean)? {
@@ -258,16 +327,21 @@ class VirtualIap2Link(
     fun close() {
         val wasOpen = !linkClosed
         linkClosed = true
-        if (wasOpen && !alive()) {
+        val pacer =
             synchronized(lock) {
-                resetMfiLocked(interrupted = true)
+                pendingDeferredArmAtMs = null
+                if (wasOpen && !alive()) {
+                    resetMfiLocked(interrupted = true)
+                }
+                pacerThread.also { pacerThread = null }
             }
-        }
+        pacer?.interrupt()
     }
 
     /** 事件形态启动：服务端待命（收到 marker 回 marker，等车机 SYN）。 */
     fun begin() {
         synchronized(lock) {
+            ensurePacerLocked()
             if (started) return
             started = true
             engine.enterNegotiating()
@@ -275,23 +349,77 @@ class VirtualIap2Link(
     }
 
     /**
-     * MIB3 布防（屏幕流 SETUP 成功后调用，且仅一次）：主动向**控制通道**发一次 DETECT。
-     * 必须等 SETUP 完成后再发——早发会在 SETUP 交换期间被冲掉（Frida 结论）；此后
-     * 车机的 marker 都是探测重发，真机（MIB3）回一次 SYN 就不再重发。
-     *
-     * 注意这里**只发裸 marker**：MIB3 的时序是「它回 SYN → 我们回 SYN|ACK」，
-     * 提前把会话表拍过去反而会打乱它的状态机（见 [Iap2LinkEngine.startResponder]
-     * 的实测记录）。车机若像 Honda HFT 那样反复重发 marker，才由
+     * MIB3 布防：主动向**控制通道**发一次 DETECT，兼容等待手机首发 DETECT 的接收端。
+     * 注意这里**只发裸 marker**：时序是「对端回 SYN → 本端回 SYN|ACK」，
+     * 提前把会话表拍过去反而会打乱状态机；对端若反复重发 marker，才由
      * [startControlRoundLocked] 升级成「marker + 本表会话表」并重试。
      */
     fun armMib3() {
         synchronized(lock) {
-            val isCurrentEpoch = epochPredicate() ?: return
+            pendingDeferredArmAtMs = null
+            ensurePacerLocked()
+            armMib3Locked()
+        }
+    }
+
+    /**
+     * 被动优先布防：在 `RECORD` 后先留出 [delayMs] 窗口等待主动发 DETECT/SYN 的接收端自行建链；
+     * 仅当窗口到期仍未收到任何对端协商字节且链路尚未进入 NORMAL 时，才主动经控制通道补发一次 DETECT
+     * （兼容依赖手机首发 DETECT 的接收端），避免 0ms 抢发与对端主动协商撞车。
+     */
+    fun scheduleMib3Arm(delayMs: Long = PASSIVE_PEER_GRACE_MS) {
+        synchronized(lock) {
+            if (linkClosed || !controlChannelEnabled() || tunnelWriter() != null) return
+            ensurePacerLocked()
             begin()
-            if (mib3Armed) return
-            mib3Armed = true
-            sendControlIap(Iap2LinkEngine.MARKER, isCurrentEpoch)
-            log("IAPLINK: MIB3 detect 已发（控制通道 iAPSendMessage）——等待车机 SYN")
+            if (peerNegotiationSeen || mib3DetectAttempts > 0 || mib3Armed || engine.state == Iap2LinkEngine.State.NORMAL) {
+                pendingDeferredArmAtMs = null
+                return
+            }
+            val clampedDelay = delayMs.coerceAtLeast(0L)
+            val target = nowMillis() + clampedDelay
+            val existing = pendingDeferredArmAtMs
+            if (existing == null || target < existing) {
+                pendingDeferredArmAtMs = target
+            }
+            if (clampedDelay == 0L) {
+                maybeFireDeferredArmLocked()
+            }
+        }
+    }
+
+    private fun maybeFireDeferredArmLocked() {
+        val deadline = pendingDeferredArmAtMs ?: return
+        if (nowMillis() < deadline) return
+        pendingDeferredArmAtMs = null
+        if (linkClosed || !controlChannelEnabled() || tunnelWriter() != null) return
+        if (peerNegotiationSeen || engine.state == Iap2LinkEngine.State.NORMAL) return
+        if (mib3DetectAttempts >= MIB3_DETECT_MAX_ATTEMPTS) return
+        armMib3Locked(allowRetry = true)
+    }
+
+    private fun armMib3Locked(allowRetry: Boolean = false) {
+        val isCurrentEpoch = epochPredicate() ?: return
+        begin()
+        // 已识别到对端发起的 DETECT/SYN 或链路已进入 NORMAL：无需再主动发 DETECT 干扰协商。
+        if (peerNegotiationSeen || engine.state == Iap2LinkEngine.State.NORMAL) {
+            if (!mib3Armed && tunnelWriter() == null && controlChannelEnabled()) {
+                mib3Armed = true
+            }
+            pendingDeferredArmAtMs = null
+            return
+        }
+        if (!allowRetry && mib3Armed) return
+        if (mib3DetectAttempts >= MIB3_DETECT_MAX_ATTEMPTS) return
+        mib3Armed = true
+        mib3DetectAttempts++
+        sendControlIap(Iap2LinkEngine.MARKER, isCurrentEpoch)
+        log(
+            "IAPLINK: MIB3 detect 已发（第 $mib3DetectAttempts/$MIB3_DETECT_MAX_ATTEMPTS 次，" +
+                "控制通道 iAPSendMessage）——等待车机 SYN",
+        )
+        if (allowRetry && mib3DetectAttempts < MIB3_DETECT_MAX_ATTEMPTS) {
+            pendingDeferredArmAtMs = nowMillis() + MIB3_DETECT_RETRY_DELAYS_MS[mib3DetectAttempts - 1]
         }
     }
 
@@ -302,19 +430,32 @@ class VirtualIap2Link(
      * CarLife 0x10035 到达的——若订阅先于歌名，就会停在空态。所以歌名就绪后必须
      * 由外部主动补推一次。链路尚未建立（MIB3 未识别）时静默忽略。
      */
-    /** @param quiet 播放位置逐秒补推：照常发包，但不刷日志（否则每秒一行）。 */
-    fun pushNowPlaying(quiet: Boolean = false) {
+    /**
+     * @param quiet 播放位置逐秒补推：照常发包，但不刷日志（否则每秒一行）。
+     * @param lyricOnly 只在「有已校验歌词行」时才发：宿主发现歌名没变、仅歌词推进时走这条，
+     *   源里没有歌词则静默返回，不产生多余帧。
+     * @return 是否真的发出了一帧（链路未识别 / 无内容 / 被去重时为 false）。 */
+    fun pushNowPlaying(
+        quiet: Boolean = false,
+        lyricOnly: Boolean = false,
+    ): Boolean {
         synchronized(lock) {
-            if (!mib3Identified && !tunnelIdentified) return
-            val nowPlaying = nowPlayingProvider?.invoke() ?: return
-            lastPushedNowPlayingKey = nowPlayingKey(nowPlaying)
-            sendNowPlayingLocked(nowPlaying)
+            if (!mfiFinished || (!mib3Identified && !tunnelIdentified)) return false
+            if (!nowPlayingSubscribed &&
+                AccessoryDeclaration.declaresSend(Iap2MessageIds.START_NOW_PLAYING_UPDATES) == true
+            ) {
+                return false
+            }
+            val nowPlaying = displayNowPlaying() ?: return false
+            if (lyricOnly && nowPlaying.lyricTrack?.line.isNullOrBlank()) return false
+            if (!sendNowPlayingLocked(nowPlaying)) return false
             if (!quiet) {
                 log(
                     "IAPLINK: 主动补推 0x5001（歌名=${nowPlaying.title ?: "?"}" +
                         " 歌手=${nowPlaying.artist ?: "?"}）",
                 )
             }
+            return true
         }
     }
 
@@ -352,19 +493,52 @@ class VirtualIap2Link(
      * 上次发出的一致也不重发。挂在既有 200ms 节拍上，不新增线程、不额外唤醒。
      */
     private fun maybePollNowPlayingLocked() {
-        if (!nowPlayingSubscribed || (!mib3Identified && !tunnelIdentified)) return
+        if (!mfiFinished || !nowPlayingSubscribed || (!mib3Identified && !tunnelIdentified)) return
         val now = nowMillis()
         if (lastNowPlayingPollMs != 0L && now - lastNowPlayingPollMs < NOW_PLAYING_POLL_MILLIS) return
         lastNowPlayingPollMs = now
-        val np = nowPlayingProvider?.invoke() ?: return
-        val key = nowPlayingKey(np)
-        if (key == lastPushedNowPlayingKey) return
-        lastPushedNowPlayingKey = key
-        sendNowPlayingLocked(np)
+        val np = displayNowPlaying() ?: return
+        if (!sendNowPlayingLocked(np, onlyIfChanged = true)) return
         log(
             "IAPLINK: 0x5000 订阅后周期补推 0x5001（歌名=${np.title ?: "?"}" +
                 " 歌手=${np.artist ?: "?"} 状态=${np.status}）",
         )
+    }
+
+    /**
+     * 外部（CarLife 0x10030 到达时）主动推导航引导。
+     *
+     * 不在这里判断订阅：判断放在 [Iap2RouteGuidance.nextFramesFor]，它对每条链路
+     * 各自记账，避免业务层用「当前客户端是否存在」误判成车机已订阅。
+     */
+    fun pushRouteGuidance() {
+        synchronized(lock) { maybePushRouteGuidanceLocked() }
+    }
+
+    /**
+     * 导航心跳：只重发最近一帧 0x5201，刷新 DiPlay 的 30s 陈旧计时器。
+     * 与 [pushRouteGuidance] 分开，避免把同一版 0x5202 maneuver 反复刷给车机。
+     */
+    fun pushRouteGuidanceHeartbeat() {
+        synchronized(lock) {
+            if (!mfiFinished || (!mib3Identified && !tunnelIdentified)) return
+            if (AccessoryDeclaration.acceptsRouteGuidance() == false) return
+            for (frame in Iap2RouteGuidance.nextHeartbeatsFor(Iap2RouteGuidance.Link.TUNNEL)) {
+                sendCsmLocked(frame.first, frame.second)
+                log("IAPLINK: 心跳 0x5201（${frame.second.size}B，刷新 DiPlay 30s 导航超时）")
+            }
+        }
+    }
+
+    /** 把尚未发过的 0x5201/0x5202 帧推给已订阅链路；挂在 200ms 节拍上，不新增线程。 */
+    private fun maybePushRouteGuidanceLocked() {
+        if (!mfiFinished || (!mib3Identified && !tunnelIdentified)) return
+        if (AccessoryDeclaration.acceptsRouteGuidance() == false) return
+        val frames = Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.TUNNEL)
+        for ((messageId, body) in frames) {
+            sendCsmLocked(messageId, body)
+            log("IAPLINK: 主动推 0x${messageId.toString(16)}（${body.size}B，CarLife 导航引导）")
+        }
     }
 
     /**
@@ -377,7 +551,12 @@ class VirtualIap2Link(
      */
     fun pushCallState() {
         synchronized(lock) {
-            if (!mib3Identified) return
+            if (!mfiFinished || !mib3Identified) return
+            if (!callStateSubscribed &&
+                AccessoryDeclaration.declaresSend(Iap2MessageIds.START_CALL_STATE_UPDATES) == true
+            ) {
+                return
+            }
             val state = currentCallState()
             sendCallStateLocked(state)
             log("IAPLINK: 主动补推 0x4155（通话状态=$state）")
@@ -410,10 +589,15 @@ class VirtualIap2Link(
 
     /** 由链路引擎解析出的完整 DETECT 触发，不受单次传输包切分边界影响。 */
     private fun handlePeerDetectLocked() {
-        // 布防前（屏幕 SETUP 未完成）：不回应——真机在 SETUP 前不 detect，
-        // 事件通道上的回显对 MIB3 无意义（它只认控制通道）；旧明文接收端
-        // 不走此链路语义
-        if (!mib3Armed && tunnelWriter() == null) return
+        if (!mib3Armed && tunnelWriter() == null) {
+            // 明文 pre-HomeKit 会话无加密控制通道 iAP2 语义，不回应预布防前的 marker；
+            // 加密无线 CarPlay 会话在事件通道打开后即被动就绪，车机发 DETECT 时直接进入控制通道协商。
+            if (!controlChannelEnabled()) return
+            mib3Armed = true
+            log("IAPLINK: 收到车机主动 DETECT，被动进入控制通道协商")
+        }
+        peerNegotiationSeen = true
+        pendingDeferredArmAtMs = null
         if (engine.state == Iap2LinkEngine.State.NORMAL) {
             if (linkClosed) return
             epoch++
@@ -437,12 +621,24 @@ class VirtualIap2Link(
             artworkDeliveredId = 0
             artworkSetupAtMs = 0L
             nowPlayingSubscribed = false
+            nowPlayingOverrideSubscribed = false
+            callStateSubscribed = false
+            artworkPendingIsNavigation = false
+            navigationArtworkUnavailable = false
+            artworkWaitLogged = false
             lastPushedNowPlayingKey = null
             lastNowPlayingPollMs = 0L
+            requestedNowPlayingFields = emptyMap()
+            lyricStage = null
+            // 导航订阅是链路级状态：对端重发 DETECT 后必须重收 0x5200 才再推
+            deferredPowerUpdates = false
+            Iap2RouteGuidance.onUnsubscribe(Iap2RouteGuidance.Link.TUNNEL)
             lastHidUsages = emptySet()
             hidDescriptor = null
             peerDetectCount = 0
             lastDetectResponseAtMs = null
+            rxFrameLogs = 0
+            txFrameLogs = 0
             log("IAPLINK: 对端重发 DETECT 重启链路——旧识别与认证状态已作废")
         }
         val now = nowMillis()
@@ -481,9 +677,21 @@ class VirtualIap2Link(
     ) {
         synchronized(lock) {
             if (linkClosed || isCurrentEpoch?.invoke() == false) return
-            // 隧道存在时切换「回显先行」协商语义（DiPlay 对端引擎硬性期望）
+            ensurePacerLocked()
+            if (!started && bytes.isNotEmpty() && tunnelWriter() == null && controlChannelEnabled()) {
+                begin()
+            }
+            // type-130 隧道存在时切换「回显先行」协商语义（对端引擎硬性期望）
             engine.echoFirst = tunnelWriter() != null
             engine.feed(bytes, nowMillis())
+            if (engine.peerSynchronization != null || engine.state == Iap2LinkEngine.State.NORMAL) {
+                peerNegotiationSeen = true
+                pendingDeferredArmAtMs = null
+                if (!mib3Armed && tunnelWriter() == null && controlChannelEnabled()) {
+                    mib3Armed = true
+                    log("IAPLINK: 收到车机主动 SYN，被动进入控制通道协商")
+                }
+            }
             drainLocked()
         }
     }
@@ -551,6 +759,7 @@ class VirtualIap2Link(
             if (controlSynRounds >= MAX_CONTROL_SYN_ROUNDS) controlSynGaveUp = true
         }
         noteLinkStateLocked()
+        maybeFireDeferredArmLocked()
         // 先冲刷（回显必须先行送达对端），再启动 CSM；超时换档可能新排队帧，最后再冲一次
         flushOutputLocked()
         maybeStartControlCsmLocked()
@@ -558,6 +767,8 @@ class VirtualIap2Link(
         checkArtworkTimeoutLocked()
         // 订阅后的歌名补推要赶在同一次 flush 出去，否则要白等下一拍
         maybePollNowPlayingLocked()
+        // 导航引导是事件驱动的，挂在节拍上只为兜底：订阅先于诱导时的 0x5202 补发
+        maybePushRouteGuidanceLocked()
         flushOutputLocked()
     }
 
@@ -577,6 +788,7 @@ class VirtualIap2Link(
         val failed = mfiCurrentLength
         MfiLengthMemory.recordSilent(mfiContext, identity, failed)
         log("IAPLINK: 隧道 MFi ${failed}B 静默 ${mfiWindowMillis}ms——记入记忆，换下一档重试")
+        mfiChallengePending = false
         mfiCurrentLength = 0
         startNextMfiChallengeLocked()
     }
@@ -597,11 +809,30 @@ class VirtualIap2Link(
         if (id == 0 || artworkSetupAtMs == 0L) return
         val waited = nowMillis() - artworkSetupAtMs
         if (waited < ARTWORK_START_TIMEOUT_MILLIS) return
+        if (!engine.peerDeclaresFileTransfer) {
+            // 接收方发起形态（奥迪）：车机什么时候来要图不由我们决定——真 iPhone 抓包里
+            // 32.6s 宣告、49.2s 才传完（`iphone-ref-1015` §3.4），中间隔着十几秒。
+            // 所以这里**不清待发槽、不判「这车不取封面」**，只记一次「还在等」：
+            // 判死会让整轮都不再声明编号，比慢一拍更糟。
+            if (!artworkWaitLogged) {
+                artworkWaitLogged = true
+                log(
+                    "IAPLINK: 封面 id=$id 已等 ${waited}ms，车机还没在会话 ${engine.artworkSessionId} " +
+                        "上要图——继续等（不判不支持）",
+                )
+            }
+            return
+        }
         artworkPendingId = 0
         artworkPendingBytes = null
         artworkSetupAtMs = 0L
         // 标成「已处理」，避免同一张图在收尾时又被重排一次 SETUP
         artworkDeliveredId = id
+        if (artworkPendingIsNavigation) {
+            navigationArtworkUnavailable = true
+            log("IAPLINK: 导航封面未收到 START，本链路改用文字指引")
+            return
+        }
         if (Iap2ArtworkSupport.markUnsupported("封面 SETUP id=$id 等了 ${waited}ms 没有 START")) {
             log(
                 "IAPLINK: 车机不取封面（id=$id 的 SETUP 等了 ${waited}ms 没有 START）" +
@@ -618,10 +849,20 @@ class VirtualIap2Link(
         val identity = mfiIdentity ?: return
         if (mfiOrder.isEmpty()) {
             mfiMemory = MfiLengthMemory.load(mfiContext, identity)
-            mfiOrder = MfiLengthMemory.orderAttempts(if (mfiEcdsa) TUNNEL_MFI_ECDSA_BASELINE else TUNNEL_MFI_BASELINE, mfiMemory)
+            val baseline = MfiLengthMemory.orderAttempts(if (mfiEcdsa) TUNNEL_MFI_ECDSA_BASELINE else TUNNEL_MFI_BASELINE, mfiMemory)
+            // Apple 扩展 OID 明确认证的长度优先放队首（可自愈外部断链误写入的旧 hardRejected 记忆）；
+            // 参数总长兜底仅走 prefer（不覆盖已有记忆裁剪）。失败后原顺序照常回退。
+            val oidLength = mfiOidRecognizedLength
+            mfiOrder =
+                if (oidLength != null) {
+                    listOf(oidLength) + baseline.filter { it != oidLength }
+                } else {
+                    io.github.shaonialife.carptocar.iap2.MfiCertificateLength.prefer(baseline, mfiRecognizedLength)
+                }
             log(
                 "IAPLINK: 隧道 MFi 证书公钥=${if (mfiEcdsa) "ECDSA-P256" else "RSA/其他"}，" +
-                    "车机记忆：${MfiLengthMemory.describe(mfiMemory)} → 本轮顺序 ${mfiOrder.joinToString("/")}B",
+                    "车机记忆：${MfiLengthMemory.describe(mfiMemory)} → 本轮顺序 ${mfiOrder.joinToString("/")}B" +
+                    if (mfiRecognizedLength != null) "（含证书识别首选）" else "",
             )
         }
         mfiPosition += 1
@@ -644,24 +885,30 @@ class VirtualIap2Link(
         mfiChallengeSentAtMs = nowMillis()
         val challenge = ByteArray(mfiCurrentLength).also { SecureRandom().nextBytes(it) }
         sendCsmLocked(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
+        mfiChallengePending = true
         mib3AuthStage = 3
-        log("IAPLINK: 隧道 tx=0xaa02 challenge=${mfiCurrentLength}B（第 ${mfiPosition + 1} 次，窗口 ${mfiWindowMillis}ms）")
     }
 
     /** 挑战等待应答期间链路被对端重置/关闭：该长度记为硬拒绝（推翻可能误记的旧结论），并清空本轮 MFi 状态。 */
     private fun resetMfiLocked(interrupted: Boolean) {
         val identity = mfiIdentity
         if (interrupted && identity != null && !mfiFinished && mfiCurrentLength > 0) {
-            MfiLengthMemory.recordHardRejected(mfiContext, identity, mfiCurrentLength)
-            log("IAPLINK: 隧道 MFi ${mfiCurrentLength}B 挑战期间链路中断——记入硬拒绝记忆")
+            if (mfiCurrentLength == mfiOidRecognizedLength) {
+                log("IAPLINK: 隧道 MFi ${mfiCurrentLength}B 挑战期间链路中断——该长度由证书 Apple OID 明确认证，不记硬拒绝")
+            } else {
+                MfiLengthMemory.recordHardRejected(mfiContext, identity, mfiCurrentLength)
+                log("IAPLINK: 隧道 MFi ${mfiCurrentLength}B 挑战期间链路中断——记入硬拒绝记忆")
+            }
         }
         mfiIdentity = null
         mfiMemory = MfiLengthMemory.Entry()
         mfiOrder = emptyList()
         mfiPosition = -1
         mfiCurrentLength = 0
+        mfiChallengePending = false
         mfiFinished = false
-        mfiEcdsa = false
+        mfiRecognizedLength = null
+        mfiOidRecognizedLength = null
         mib3AuthStage = 0
     }
 
@@ -818,6 +1065,7 @@ class VirtualIap2Link(
                 if (!mib3 || mfiFinished) return
                 mfiIdentity?.let { MfiLengthMemory.recordRejected(mfiContext, it, mfiCurrentLength) }
                 log("IAPLINK: 隧道 MFi ${mfiCurrentLength}B 被拒（0xaa04）——记入记忆，换下一档")
+                mfiChallengePending = false
                 mfiCurrentLength = 0
                 startNextMfiChallengeLocked()
             }
@@ -832,29 +1080,58 @@ class VirtualIap2Link(
                     }
                     // 长度按车机记忆（冷启动基线见 startNextMfiChallengeLocked）
                     mfiEcdsa = containsEcdsaPublicKeyOid(certificate)
+                    // 协议核逆向回灌：证书扩展区 Apple OID → 首选长度（失败后原顺序照试）
+                    mfiOidRecognizedLength = io.github.shaonialife.carptocar.iap2.MfiCertificateLength.recognize(certificate)
+                    mfiRecognizedLength = mfiOidRecognizedLength
+                    if (mfiRecognizedLength != null) {
+                        log("IAPLINK: 隧道 MFi 证书识别 → 首选 ${mfiRecognizedLength}B（协议核 OID 规则；失败自动回退试探）")
+                    } else if (io.github.shaonialife.carptocar.iap2.MfiCertBytesOption.enabled) {
+                        val fallback =
+                            io.github.shaonialife.carptocar.iap2.MfiCertificateLength.fallbackByParamBytes(certificate.size)
+                        mfiRecognizedLength = fallback
+                        log(
+                            "IAPLINK: 隧道 MFi 证书无可识别 OID → 按参数总长 " +
+                                "${certificate.size + io.github.shaonialife.carptocar.iap2.MfiCertificateLength.PARAM_HEADER_BYTES}B " +
+                                "兜底首选 ${fallback}B（猜错自动回退）",
+                        )
+                    }
                     startNextMfiChallengeLocked()
                 } else {
                     // DiPlay CARLINKIT 身份只接受精确 32B（长度不符直接断链）
                     val challenge =
                         ByteArray(32).also { SecureRandom().nextBytes(it) }
                     sendCsmLocked(ids.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
+                    mfiChallengePending = true
                     mib3AuthStage = 3
                 }
             }
 
             ids.MFI_RESPONSE -> {
+                val signature =
+                    Iap2Csm.parseParams(frame.body).firstOrNull { it.id == 0 && it.value.isNotEmpty() }?.value
+                if (!mfiChallengePending || signature == null) {
+                    log(
+                        "IAPLINK: 忽略无效 0xaa03（pending=$mfiChallengePending sigBytes=${signature?.size ?: 0} body=${frame.body.size}B）",
+                    )
+                    return
+                }
+                mfiChallengePending = false
                 if (mib3) {
                     mfiIdentity?.let { MfiLengthMemory.recordSuccess(mfiContext, it, mfiCurrentLength) }
-                    log("IAPLINK: 隧道 rx=0xaa03 签名 ${frame.body.size}B（${mfiCurrentLength}B 挑战成功，已记忆）")
+                    log("IAPLINK: 隧道 rx=0xaa03 签名 ${signature.size}B（${mfiCurrentLength}B 挑战成功，已记忆）")
                     mfiCurrentLength = 0
-                    mfiFinished = true
                 }
+                mfiFinished = true
                 sendCsmLocked(ids.MFI_AUTHENTICATION_SUCCEEDED)
                 if (mib3) {
                     mib3AuthStage = 4
                     sendMib3BurstLocked()
                 } else {
                     log("IAPLINK: 隧道 MFi 完成——等待对端订阅（随后其标记隧道就绪）")
+                    if (deferredPowerUpdates) {
+                        deferredPowerUpdates = false
+                        sendPowerUpdatesLocked()
+                    }
                 }
             }
 
@@ -862,31 +1139,53 @@ class VirtualIap2Link(
                 if (mib3 && mfiFinished) sendCsmLocked(0xAD01, Iap2Csm.param(0, byteArrayOf(1)))
             }
 
+            Iap2MessageIds.START_POWER_UPDATES -> {
+                if (!mfiFinished) {
+                    deferredPowerUpdates = true
+                    log("IAPLINK: 0xae00 电源订阅早于认证到达——延后至认证完成后应答")
+                    return
+                }
+                sendPowerUpdatesLocked()
+            }
+
+            Iap2SubscriptionReplies.STOP_POWER_UPDATES -> {
+                deferredPowerUpdates = false
+                log("IAPLINK: 0xae02 车机停止电源状态订阅")
+            }
+
             START_COMMUNICATIONS_UPDATES -> {
-                if (!mib3) return
-                sendRawCsmLocked(Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE_IDLE)
-                log("IAPLINK: MIB3 0x4157 → 0x4158（空态）")
+                val body = Iap2SubscriptionReplies.communicationsUpdateBody(frame.body)
+                sendCsmLocked(Iap2SubscriptionReplies.COMMUNICATIONS_UPDATE, body)
+                log("IAPLINK: 0x4157 → 0x4158（空态 ${body.size}B）")
             }
 
             // 车机点名要 CarPlay 导航引导数据（MIB3 4398/CL3B 投仪表/HUD 的入口）。
-            // 没有 maneuver 数据源，所以只回 0x5201 空态保住控制通道，不编造报文体；
-            // 车机可收清单里明确没有 0x52xx 时不回，避免越权。
+            // 车机可收清单里明确没有 0x52xx 时不登记也不回；有数据时回真载荷，
+            // 没数据时只登记订阅、不发 0 字节空 0x5201（缺必填 ComponentIdentifier 会在部分车机触发断链/重启）。
             Iap2MessageIds.START_ROUTE_GUIDANCE_UPDATES -> {
                 if (AccessoryDeclaration.acceptsRouteGuidance() == false) {
                     log("IAPLINK: 0x5200 订阅但可收清单未声明导航引导 → 不回 0x5201（按声明裁剪）")
                     return
                 }
-                val body = Iap2SubscriptionReplies.idleBodyFor(Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE)
-                if (body != null) sendCsmLocked(Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE, body)
-                log("IAPLINK: 0x5200 → 0x5201（空态；无 maneuver 数据源，暂不主动推导航报文）")
+                val body = Iap2RouteGuidance.onSubscribe(Iap2RouteGuidance.Link.TUNNEL, frame.body)
+                if (body.isEmpty()) {
+                    log("IAPLINK: 0x5200 导航订阅已登记（尚无导航诱导，待导航开始再发 0x5202/0x5201）")
+                } else {
+                    sendCsmLocked(Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE, body)
+                    log("IAPLINK: 0x5200 → 0x5201（${body.size}B，导航引导已就绪）")
+                    // 订阅应答只能带 0x5201；0x5202 详情由下面同一拍的推帧逻辑补上
+                    maybePushRouteGuidanceLocked()
+                }
             }
 
             Iap2SubscriptionReplies.STOP_ROUTE_GUIDANCE_UPDATES -> {
+                Iap2RouteGuidance.onUnsubscribe(Iap2RouteGuidance.Link.TUNNEL, frame.body)
                 log("IAPLINK: 0x5203 车机停止导航引导订阅")
             }
 
             START_CALL_STATE_UPDATES -> {
                 if (!mib3) return
+                callStateSubscribed = true
                 // 车机会一直把订阅时的答案当「当前状态」，之后靠主动补推更新。
                 val state = currentCallState()
                 sendCallStateLocked(state)
@@ -896,28 +1195,63 @@ class VirtualIap2Link(
                 )
             }
 
+            Iap2MessageIds.STOP_CALL_STATE_UPDATES -> {
+                callStateSubscribed = false
+            }
+
             START_LIST_UPDATES -> {
-                if (!mib3) return
-                sendCsmLocked(
-                    LIST_UPDATE,
-                    Iap2Csm.param(0x0000, byteArrayOf(0)) +
-                        Iap2Csm.param(0x0002, byteArrayOf(0, 0)) +
-                        Iap2Csm.param(0x0005, byteArrayOf(0)) +
-                        Iap2Csm.param(0x0007, byteArrayOf(0, 0)),
-                )
-                log("IAPLINK: MIB3 0x4170 → 0x4171（空列表）")
+                val body = Iap2SubscriptionReplies.listUpdateBody(frame.body)
+                sendCsmLocked(LIST_UPDATE, body)
+                log("IAPLINK: 0x4170 → 0x4171（空列表 ${body.size}B）")
             }
 
             Iap2MessageIds.START_NOW_PLAYING_UPDATES -> {
-                if (!mib3) return
+                // 这条订阅可能带**字段掩码**（宝马 / MBUX 实测 180B）：车机点名它要哪些字段。
+                // 我们只按它点名的补发可选字段（曲目 ID、队列长度、包名等）；
+                // 空订阅体（旧接收端）一个可选字段都不加，报文与旧版逐字节一致。
+                requestedNowPlayingFields = parseNowPlayingSubscription(frame.body)
+                if (requestedNowPlayingFields.isNotEmpty()) {
+                    log(
+                        "IAPLINK: 0x5000 订阅字段 " +
+                            requestedNowPlayingFields.entries.joinToString(" ") { (gid, ids) ->
+                                "组$gid=" + ids.sorted().joinToString(",") { "0x%02x".format(it) }
+                            } +
+                            "（body=${frame.body.size}B）",
+                    )
+                }
+                // 隧道链路（非 MIB3）也要把覆盖层挂上。此前这里直接 return，导致
+                // `nowPlayingOverrideSubscribed` 只在 MIB3 会话里为真——隧道车的车机
+                // 明明订阅了「正在播放更新」，导航文字却永远上不了媒体卡片
+                // （2026-11-24 实机：0x5000 到达，仪表 0x5201 正常，卡片整程只有歌曲）。
+                // 注意只开户、不主动发空态：隧道车此前的形态是「订阅后等媒体事件」，
+                // 多发一帧空态属于改变既有行为。
+                if (!mib3) {
+                    if (onTunnel) {
+                        nowPlayingSubscribed = true
+                        nowPlayingOverrideSubscribed = true
+                        lastPushedNowPlayingKey = null
+                        lastNowPlayingPollMs = nowMillis()
+                        lyricStage = null
+                        // 订阅那一刻若已有导航/歌曲，直接给一帧，不必等下一次变化。
+                        displayNowPlaying()?.let {
+                            sendNowPlayingLocked(it)
+                            log(
+                                "IAPLINK: 隧道 0x5000 → 0x5001（歌名=${it.title ?: "?"}" +
+                                    " 歌手=${it.artist ?: "?"} 状态=${it.status}）",
+                            )
+                        }
+                    }
+                    return
+                }
                 // 每次（重）订阅都是全新上下文：清掉上次的内容键，允许同歌再推一次；
                 // 同时挂起周期补推——空态不是终点，歌名晚到时由节拍自愈。
                 nowPlayingSubscribed = true
+                nowPlayingOverrideSubscribed = true
                 lastPushedNowPlayingKey = null
                 lastNowPlayingPollMs = nowMillis()
-                val nowPlaying = nowPlayingProvider?.invoke()
+                lyricStage = null
+                val nowPlaying = displayNowPlaying()
                 if (nowPlaying != null) {
-                    lastPushedNowPlayingKey = nowPlayingKey(nowPlaying)
                     sendNowPlayingLocked(nowPlaying)
                     log(
                         "IAPLINK: MIB3 0x5000 → 0x5001（歌名=${nowPlaying.title ?: "?"}" +
@@ -927,6 +1261,12 @@ class VirtualIap2Link(
                     sendRawCsmLocked(MIB3_NOW_PLAYING_UPDATE_IDLE)
                     log("IAPLINK: MIB3 0x5000 → 0x5001（空态，无正在播放；已挂起周期补推）")
                 }
+            }
+
+            Iap2MessageIds.STOP_NOW_PLAYING_UPDATES -> {
+                // 保持上游音乐路径的订阅行为，只停止额外的导航覆盖。
+                nowPlayingOverrideSubscribed = false
+                lyricStage = null
             }
 
             ids.START_HID -> {
@@ -1090,9 +1430,13 @@ class VirtualIap2Link(
      */
     private fun sendMib3BurstLocked() {
         val sessionId =
-            mib3WirelessSessionId ?: UUID.randomUUID().toString().uppercase().also {
-                mib3WirelessSessionId = it
-            }
+            mib3WirelessSessionId
+                ?: deviceUuidProvider?.invoke()?.takeIf { it.isNotBlank() }?.also {
+                    mib3WirelessSessionId = it
+                }
+                ?: UUID.randomUUID().toString().uppercase().also {
+                    mib3WirelessSessionId = it
+                }
         // iAP2 字符串参数必须 NUL 结尾（与蓝牙路径一致）；语言按车机 0x1D01 声明协商，不写死
         val language = AccessoryDeclaration.deviceLanguage("zh")
         sendCsmLocked(WIRELESS_SESSION_ID, Iap2Csm.string(0, sessionId))
@@ -1100,17 +1444,102 @@ class VirtualIap2Link(
         sendCsmLocked(DEVICE_TIME, mib3DeviceTimeParams())
         sendCsmLocked(DEVICE_INFORMATION_UPDATE, Iap2Csm.string(0, "iPhone"))
         log(
-            "IAPLINK: MIB3 突发已发（会话标识 $sessionId，语言=$language）——等待车机订阅；" +
-                "已停发 0xA100/0xFFFA/0xFFF0（抓包常量，疑为车机 CarPlay 组件崩溃源）；" +
+            "IAPLINK: MIB3 突发已发（会话标识 $sessionId，语言=$language）" +
+                "——等待车机订阅；已停发 0xA100/0xFFFA/0xFFF0；" +
                 AccessoryDeclaration.describe(),
         )
+        if (deferredPowerUpdates) {
+            deferredPowerUpdates = false
+            sendPowerUpdatesLocked()
+        }
+    }
+
+    private fun sendPowerUpdatesLocked() {
+        val battery = Iap2SubscriptionReplies.readBatterySnapshot(mfiContext)
+        val body = Iap2SubscriptionReplies.powerUpdateBody(battery)
+        sendCsmLocked(Iap2SubscriptionReplies.POWER_UPDATE, body)
+        log("IAPLINK: 0xae00 → 0xae01（${body.size}B 电源状态 level=${battery.chargeLevel}% charging=${battery.chargingState}）")
     }
 
     /**
      * 构造 0x5001 NowPlayingUpdate 完整帧（带真实歌名/歌手/专辑/播放状态）。
      * 字段布局见 [Iap2NowPlaying]，与空态常量 [MIB3_NOW_PLAYING_UPDATE_IDLE] 同构。
+     *
+     * 只有车机在 `0x5000` 里点名订阅了某字段，才补发那些可选字段；没解析到掩码时
+     * 只发原本九项，已通车型的字节不变。
      */
-    private fun buildNowPlayingUpdate(np: CarPlayNowPlaying): ByteArray = Iap2NowPlaying.encode(np)
+    private fun buildNowPlayingUpdate(np: CarPlayNowPlaying): ByteArray =
+        Iap2NowPlaying.encode(np, requestedNowPlayingFields.takeIf { it.isNotEmpty() })
+
+    private fun displayNowPlaying(): CarPlayNowPlaying? {
+        val overlay = if (nowPlayingOverrideSubscribed) nowPlayingOverride?.invoke() else null
+        if (overlay == null) return nowPlayingProvider?.invoke()
+        return if (overlay.navigationArtwork && navigationArtworkUnavailable) {
+            overlay.copy(artworkId = null)
+        } else {
+            overlay
+        }
+    }
+
+    /** 解析 `0x5000` 订阅体里的字段掩码；空体 / 解析失败返回空表（= 按旧九项发）。 */
+    private fun parseNowPlayingSubscription(body: ByteArray): Map<Int, Set<Int>> {
+        if (body.isEmpty()) return emptyMap()
+        return runCatching {
+            Iap2Csm.parseParams(body)
+                .mapNotNull { group ->
+                    val ids =
+                        runCatching { Iap2Csm.parseParams(group.value).map { it.id }.toSet() }
+                            .getOrDefault(emptySet())
+                    if (ids.isEmpty()) null else group.id to ids
+                }.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    /**
+     * 把「真实曲目 + 歌词行」编排成这一帧要显示的 title/artist。
+     *
+     * 两个阶段（iAP2 没有歌词字段，歌词只能顶替 title）：
+     * - 换曲后的 [LYRIC_TITLE_HOLD_MILLIS] 内：title = 歌名，artist = 歌手；
+     * - 之后：title = 当前歌词行，artist = 歌名。
+     *
+     * 没有已校验歌词行（[CarPlayNowPlaying.lyricTrack] 为 null）或这是导航覆盖层时，
+     * 原样返回入参——那些路径的报文与旧版完全一致。
+     */
+    private fun stagedNowPlaying(
+        np: CarPlayNowPlaying,
+        now: Long,
+    ): Pair<CarPlayNowPlaying, LyricStage?> {
+        val lyric = np.lyricTrack
+        if (lyric == null || np.navigationOverlay) return np to null
+        val songTitle = lyric.title?.trim()?.takeIf { it.isNotEmpty() } ?: return np to null
+        val songArtist = lyric.artist?.trim()?.takeIf { it.isNotEmpty() }
+        val packageName = np.appBundleId
+        // 同一首曲目：歌名相同，且歌手/包名两边都有值时必须一致。
+        // 歌词行和 CarLife 曲目 ID 都会变，不能拿它们认曲目。
+        val known =
+            lyricStage?.takeIf {
+                it.title == songTitle &&
+                    (it.artist == null || songArtist == null || it.artist == songArtist) &&
+                    (it.packageName == null || packageName == null || it.packageName == packageName)
+            }
+        val stage =
+            (known ?: LyricStage(songTitle, songArtist, packageName, now, lyric.line)).copy(
+                artist = songArtist ?: known?.artist,
+                packageName = packageName ?: known?.packageName,
+                line = lyric.line ?: known?.line,
+            )
+        if (known == null) {
+            log("IAPLINK: 0x5001 歌词分阶段（歌名=「$songTitle」歌手=「${stage.artist ?: "?"}」）")
+        }
+        val line = stage.line?.takeIf { now - stage.firstSeenAtMs >= LYRIC_TITLE_HOLD_MILLIS }
+        val display =
+            if (line == null) {
+                np.copy(title = stage.title, artist = stage.artist ?: np.artist)
+            } else {
+                np.copy(title = line, artist = stage.title)
+            }
+        return display to stage
+    }
 
     /**
      * 发 `0x5001`，并在带封面编号时紧接着发起 session 12 文件传输。
@@ -1120,16 +1549,46 @@ class VirtualIap2Link(
      *
      * 三处发 0x5001 的地方（订阅应答 / 事件补推 / 周期补推）全部走这里，
      * 否则会出现「某条路径带了歌名却漏了封面」这种只有在特定时机才复现的怪相。
+     *
+     * @param onlyIfChanged 内容键与上次发出一致时不发（周期补推用）。歌词分阶段期间
+     *   仍会把最新歌词行记进 [lyricStage]，窗口一到就顶上去。
+     * @return 是否真的发出了帧。
      */
-    private fun sendNowPlayingLocked(np: CarPlayNowPlaying) {
-        sendRawCsmLocked(buildNowPlayingUpdate(np))
-        val id = np.artworkId ?: return
-        if (id == artworkDeliveredId || id == artworkPendingId) return
-        startArtworkTransferLocked(id)
+    private fun sendNowPlayingLocked(
+        np: CarPlayNowPlaying,
+        onlyIfChanged: Boolean = false,
+    ): Boolean {
+        val (display, stage) = stagedNowPlaying(np, nowMillis())
+        val key = nowPlayingKey(display)
+        if (onlyIfChanged && key == lastPushedNowPlayingKey) {
+            if (stage != null) lyricStage = stage
+            return false
+        }
+        sendRawCsmLocked(buildNowPlayingUpdate(display))
+        if (stage != null) lyricStage = stage
+        lastPushedNowPlayingKey = key
+        val id = np.artworkId ?: return true
+        if (id == artworkDeliveredId || id == artworkPendingId) return true
+        startArtworkTransferLocked(id, np.navigationArtwork)
+        return true
     }
 
-    /** 发封面 SETUP，把图放进待发槽，等车机回 START 再按块发。 */
-    private fun startArtworkTransferLocked(id: Int) {
+    /**
+     * 把图放进待发槽，等车机回 `START` 再按块发。
+     *
+     * **发不发 SETUP 取决于对端形态**（[Iap2LinkEngine.peerDeclaresFileTransfer]）：
+     *
+     * - 对端声明了文件传输会话（测试台 WinPlay/DiPlay：`10/k0 11/k2 12/k1`）→ 照旧先发
+     *   `SETUP(编号, 总字节, 类型)`，这是台架上验证过的一整套；
+     * - 对端没有声明（奥迪 MIB3：只声明 `1/control 2/data`）→ **不发 SETUP**，只把编号
+     *   交给 0x5001，等车机在它的数据会话上主动要图。真 iPhone 在奥迪上正是这个形态：
+     *   抓包里奥迪侧一条 SETUP 都没有，只有车机先发的 `80 01` / `81 01`
+     *   （`iphone-ref-1015` §3.4）。
+     *
+     * 以前两条都按「发 SETUP + 等 START」走，而 SETUP 发在写死的 12 号会话上——奥迪
+     * 从没声明过 12 号，于是 19 次 SETUP 一次回声都没有，封面永远到不了车机。
+     */
+    private fun startArtworkTransferLocked(id: Int, navigation: Boolean) {
         if (engine.state != Iap2LinkEngine.State.NORMAL) {
             log("IAPLINK: 封面 id=$id 想传但链路未就绪（${engine.state}）——本轮跳过")
             return
@@ -1143,23 +1602,43 @@ class VirtualIap2Link(
             log("IAPLINK: 封面 id=$id 过大（${bytes.size}B > 16MB）——跳过")
             return
         }
+        val previousId = artworkPendingId
+        val session = engine.artworkSessionId
+        if (previousId != 0 && previousId != id && artworkPendingBytes != null && engine.peerDeclaresFileTransfer) {
+            engine.sendOnSession(
+                byteArrayOf(previousId.toByte(), Iap2ArtworkTransfer.CMD_CANCEL.toByte()),
+                session,
+                nowMillis(),
+                awaitAck = false,
+            )
+            log("IAPLINK: 封面传输 CANCEL id=$previousId 会话=$session（已被新封面 id=$id 取代）")
+        }
         artworkPendingId = id
+        artworkPendingIsNavigation = navigation
         artworkPendingBytes = bytes
         artworkSetupAtMs = nowMillis()
+        artworkWaitLogged = false
+        if (!engine.peerDeclaresFileTransfer) {
+            log(
+                "IAPLINK: 封面 id=$id ${bytes.size}B 等车机在会话 $session 上要图" +
+                    "（对端未声明文件传输会话，不发 SETUP）",
+            )
+            return
+        }
         val queued =
             engine.sendOnSession(
                 Iap2ArtworkTransfer.setup(id, bytes.size),
-                Iap2LinkEngine.SESSION_FILE_TRANSFER,
+                session,
                 nowMillis(),
                 retransmitLimit = ARTWORK_RETRANSMIT_LIMIT,
                 dropWhenExhausted = true,
             )
         log(
-            "IAPLINK: 封面传输 SETUP id=$id ${bytes.size}B（已排队=$queued，等车机 START）",
+            "IAPLINK: 封面传输 SETUP id=$id ${bytes.size}B 会话=$session（已排队=$queued，等车机 START）",
         )
     }
 
-    /** 处理车机在 session 12 上的应答：START → 发块；SUCCESS/FAILURE → 收尾。 */
+    /** 处理车机在文件传输会话上的应答：START → 发块；SUCCESS/FAILURE → 收尾。 */
     private fun handleFileTransferLocked(datagram: ByteArray) {
         val response = Iap2ArtworkTransfer.parseResponse(datagram) ?: return
         if (response.transferId != artworkPendingId) {
@@ -1173,14 +1652,21 @@ class VirtualIap2Link(
             response.isStart -> {
                 // 车机答应了：这条「它收不收封面」的记忆就没意义了，超时判定同步撤掉
                 artworkSetupAtMs = 0L
-                val bytes = artworkPendingBytes ?: return
+                val bytes = artworkPendingBytes
+                if (bytes == null) {
+                    // 编号是我们宣告的、车机也来要了，但本地已经没有这张图的字节
+                    // （链路重置/换歌抢先清槽）。只能放弃这一次传输，车机会自己收尾。
+                    log("IAPLINK: 车机要封面 id=${response.transferId}，但本地无待发字节——跳过")
+                    return
+                }
+                val session = engine.artworkSessionId
                 val chunks = Iap2ArtworkTransfer.chunks(response.transferId, bytes)
                 var queuedChunks = 0
                 var queuedBytes = 0
                 for (chunk in chunks) {
                     if (!engine.sendOnSession(
                             chunk,
-                            Iap2LinkEngine.SESSION_FILE_TRANSFER,
+                            session,
                             nowMillis(),
                             retransmitLimit = ARTWORK_RETRANSMIT_LIMIT,
                             dropWhenExhausted = true,
@@ -1192,7 +1678,8 @@ class VirtualIap2Link(
                     queuedBytes += chunk.size - 2
                 }
                 log(
-                    "IAPLINK: 封面传输 START → 已排队 $queuedChunks 块 / $queuedBytes B" +
+                    "IAPLINK: 封面传输 START id=${response.transferId} 会话=$session → " +
+                        "已排队 $queuedChunks 块 / $queuedBytes B" +
                         if (queuedChunks < chunks.size) "（⚠ 链路拒绝，剩余放弃）" else "",
                 )
             }
@@ -1200,6 +1687,7 @@ class VirtualIap2Link(
             response.isSuccess -> {
                 log("IAPLINK: 封面传输 SUCCESS id=${response.transferId}（车机已收图）")
                 artworkDeliveredId = artworkPendingId
+                artworkPendingId = 0
                 artworkPendingBytes = null
                 artworkSetupAtMs = 0L
             }
@@ -1208,6 +1696,7 @@ class VirtualIap2Link(
                 // 车机拒收（格式不支持/超限/超时）。标记成「已处理」，避免同一张图无限重试。
                 log("IAPLINK: 封面传输 FAILURE id=${response.transferId}（车机拒收，本轮放弃）")
                 artworkDeliveredId = artworkPendingId
+                artworkPendingId = 0
                 artworkPendingBytes = null
                 artworkSetupAtMs = 0L
             }
@@ -1304,6 +1793,66 @@ class VirtualIap2Link(
     /** 车机在 0x6800 StartHID 里给出的 HID 描述符（解析报告用；null = 未提供）。 */
     private var hidDescriptor: ByteArray? = null
 
+    private fun registerLinkDiagnostics() {
+        engine.onPeerSynchronizationAdopted = { sync ->
+            val zeroAck = engine.isZeroAckReliablePeer(sync)
+            log(
+                "IAPLINK: 采纳对端会话表 maxOutgoing=${sync.maxOutgoing} maxLen=${sync.maxLength} " +
+                    "rto=${sync.retransmissionTimeoutMillis}ms ack=${sync.acknowledgementTimeoutMillis}ms " +
+                    "maxRetrans=${sync.maxRetransmissions} maxAck=${sync.maxAcknowledgements} " +
+                    "zeroAck=$zeroAck sessions=" +
+                    sync.sessions.joinToString { "${it.id}/k${it.kind}/v${it.version}" },
+            )
+        }
+        engine.onUnknownSessionData = { sessionId, size ->
+            log("IAPLINK: 丢弃未知会话 $sessionId 的数据帧（$size 字节）")
+        }
+        engine.onFrameAbandoned = { detail ->
+            log("IAPLINK: ⚠ $detail")
+        }
+        engine.onSendWindowHold = { peerMax, effective, backlog ->
+            log(
+                "IAPLINK: 对端窗口 $peerMax 帧（本端声明 ${engine.declaredSendWindow}）→ 按 $effective 发，" +
+                    "其余 $backlog 帧 holding 等 ACK",
+            )
+        }
+        engine.onSendWindowReleased = { effective, heldMillis ->
+            log("IAPLINK: 对端窗口放行（窗口 $effective，停发 ${heldMillis}ms）")
+        }
+        engine.onSendWindowStalled = { heldMillis, backlog ->
+            log("IAPLINK: ⚠ 车机 ${heldMillis}ms 没推进 ACK（发送窗口仍满，积压 $backlog 帧）")
+        }
+        engine.onFrameReceived = { control, sequence, ack, sessionId, size ->
+            if (shouldLogLinkFrame(rxFrameLogs, control, size)) {
+                rxFrameLogs++
+                log(
+                    "IAPLINK rx: ctl=0x${"%02x".format(control)} seq=$sequence ack=$ack " +
+                        "session=$sessionId len=$size",
+                )
+            }
+        }
+        engine.onFrameSent = { control, sequence, ack, sessionId, size ->
+            if (shouldLogLinkFrame(txFrameLogs, control, size)) {
+                txFrameLogs++
+                log(
+                    "IAPLINK tx: ctl=0x${"%02x".format(control)} seq=$sequence ack=$ack " +
+                        "session=$sessionId len=$size",
+                )
+            }
+        }
+    }
+
+    private fun shouldLogLinkFrame(
+        logged: Int,
+        control: Int,
+        size: Int,
+    ): Boolean {
+        if (logged < FRAME_LOG_LIMIT) return true
+        val isBareAck = control == 0x40 && size == 0
+        val isControlSignal = (control and 0xB0) != 0 // SYN(0x80) | EAK(0x20) | RST(0x10)
+        return isBareAck || isControlSignal
+    }
+
     companion object {
         /**
          * 封面数据报的重传上限（帧自身的，不走链路级的 10 次）。
@@ -1333,7 +1882,26 @@ class VirtualIap2Link(
          */
         const val NOW_PLAYING_POLL_MILLIS = 1_500L
 
-        /** 隧道 MFi 冷启动基线（Frida 真机 20B 优先；顺序会被按车机记忆重排）。 */
+        /**
+         * 换曲后「先显示歌名/歌手」的停留时长。
+         *
+         * 歌词行通常 1~2 秒一行，如果它一到就顶掉 title，车机根本来不及画曲目信息，
+         * 用户看到的第一眼是半句歌词。1.5 秒 ≈ 一行歌词的间隔：够读完歌名，
+         * 又不会让歌词明显延迟。只对**确实有歌词行**的源生效。
+         */
+        internal const val LYRIC_TITLE_HOLD_MILLIS = 1_500L
+
+        /**
+         * 隧道 MFi 冷启动基线（Frida 真机 20B 优先；顺序会被按车机记忆重排）。
+         *
+         * 档位数值 20/32/16 与协议核 `libcardeck_protocol.so` 一致（逆向 @0x22520 查表
+         * `[20,32,-1,16]`）。选用机制原先不同：协议核 `nativeMfiChallengeSizeForCertificate`
+         * (@0x9addc) 从 0xAA01 证书**扩展区**的 Apple OID（解析函数 @0xf8a58，不是公钥算法 OID）
+         * 直接识别长度，我们靠 ECDSA 公钥 OID 调优先级 + 逐档试探 + [MfiLengthMemory] 按车机记忆。
+         *
+         * 2026-11-22 已把协议核的证书识别回灌为 `MfiCertificateLength`：识别结果只插到尝试
+         * 顺序队首，失败后仍按本基线 + 车机记忆逐档退路。基线本身是实车迭代结果，保留不动。
+         */
         val TUNNEL_MFI_BASELINE = listOf(20, 32, 16)
 
         /** ECDSA P-256 证书（AuthV3 芯片）冷启动 32B 优先。 */
@@ -1350,6 +1918,13 @@ class VirtualIap2Link(
             }
 
         private const val DETECT_RESPONSE_INTERVAL_MS = 200L
+
+        /** `RECORD` 后先被动等待车机主动发 Wi-Fi iAP2 DETECT/SYN 的宽限窗口；超时无入站才补发一次 DETECT。 */
+        const val PASSIVE_PEER_GRACE_MS = 800L
+
+        /** 车机在宽限期后仍静默时，最多有限补发 3 次 DETECT（+800ms / +2.5s / +5.5s），一旦收到对端字节立刻停止。 */
+        internal const val MIB3_DETECT_MAX_ATTEMPTS = 3
+        internal val MIB3_DETECT_RETRY_DELAYS_MS = longArrayOf(1_700L, 3_000L)
 
         /**
          * 车机在事件通道上连续发到第几个 SYN marker 才判定「它在等我们回 marker」。
@@ -1422,6 +1997,8 @@ class VirtualIap2Link(
 
         /** ---- 以下为 Frida 抓包的逐字节常量（MIB3 真机 iPhone → Audi MMI）---- */
         private val HEX_DIGITS = "0123456789abcdef"
+        /** 常规数据帧逐帧日志上限（每方向每链路周期）；SYN/EAK/RST/裸ACK 始终记录。 */
+        private const val FRAME_LOG_LIMIT = 80
 
         /**
          * 0xFFFA StartLocationInformation。

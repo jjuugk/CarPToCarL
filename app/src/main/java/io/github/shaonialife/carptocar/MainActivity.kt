@@ -2,6 +2,7 @@ package io.github.shaonialife.carptocar
 
 import android.Manifest
 import android.animation.ObjectAnimator
+import android.app.AlertDialog
 import android.app.NotificationManager
 import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
@@ -33,33 +34,40 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import io.github.shaonialife.carptocar.airplay.AudioFirstOption
+import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
 import io.github.shaonialife.carptocar.audio.AudioRatePreference
-import io.github.shaonialife.carptocar.audio.NavAudioRoute
+import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
+import io.github.shaonialife.carptocar.audio.AudioQueueOption
+import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
+import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.session.VideoReadyGateOption
 import io.github.shaonialife.carptocar.bt.AppUiPresence
+import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
+import io.github.shaonialife.carptocar.amap.AmapNaviSource
+import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
-import io.github.shaonialife.carptocar.carlife.VoiceKeyGesture
-import io.github.shaonialife.carptocar.input.CarInputClient
+import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.input.KnobRouter
 import io.github.shaonialife.carptocar.input.TouchRouter
-import io.github.shaonialife.carptocar.launcher.VirtualLauncher
-import io.github.shaonialife.carptocar.launcher.settings.AppOrientationCompat
 import io.github.shaonialife.carptocar.launcher.settings.AutoConnectPrefs
 import io.github.shaonialife.carptocar.launcher.settings.DevModePrefs
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.legal.DisclaimerDialog
 import io.github.shaonialife.carptocar.legal.DisclaimerPrefs
 import io.github.shaonialife.carptocar.legal.needsDisclaimerAtLaunch
+import io.github.shaonialife.carptocar.service.KeepAliveMediaOption
 import io.github.shaonialife.carptocar.session.ConnectionPreflight
 import io.github.shaonialife.carptocar.session.PermissionRepair
+import io.github.shaonialife.carptocar.ui.ConnectionStageCard
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 import io.github.shaonialife.carptocar.ui.PanelWindow
-import io.github.shaonialife.carptocar.ui.ScreenDimmer
 import io.github.shaonialife.carptocar.ui.SignalWavesView
 import io.github.shaonialife.carptocar.util.AppVersion
 import io.github.shaonialife.carptocar.util.Bg
@@ -103,15 +111,22 @@ class MainActivity : AppCompatActivity() {
 
         /** 「启动连接」被门禁拦下时的视觉强度（不透明度）。 */
         const val CTA_BLOCKED_ALPHA = 0.45f
+
+        /** 可发现时长（秒）：系统上限 300，覆盖一次完整的配对+建链。 */
+        const val DISCOVERABLE_DURATION_SECONDS = 300
+
+        /** 两次「请求可发现」之间的最短间隔（ms）：同一进程里连点「启动连接」不重复弹框。 */
+        const val DISCOVERABLE_REQUEST_INTERVAL_MS = 120_000L
     }
 
     private lateinit var deviceSubtitle: TextView
     private lateinit var signalWaves: SignalWavesView
     private lateinit var hubPlate: FrameLayout
     private lateinit var hubCar: ImageView
+    /** 连接成功瞬间出现的轻提示（图标本体不变，3s 后消失）。 */
+    private lateinit var heroAudioHint: TextView
     private lateinit var hubCaption: TextView
     private lateinit var heroStateText: TextView
-    private lateinit var btnResidualCleanup: TextView
     private lateinit var heroSubline: TextView
     private lateinit var heroStats: TextView
     /** 「显示」卡片里的分辨率行（车机通告值 + 本次码流尺寸）。 */
@@ -137,16 +152,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logText: TextView
     private lateinit var carLifeStatus: TextView
     private lateinit var snackbar: TextView
+    /** 连接阶段卡片（只读快照，沿用英雄卡的 1s tick 刷新）。 */
+    private lateinit var connectionStageCard: ConnectionStageCard
+
+    /** 设置页是否正在显示（返回键优先退出设置页）。 */
+    private var settingsOpen = false
 
     // ---- 英雄卡状态机（1s 轮询 SessionController 对账）----
     private var heroState: HeroState? = null
     private var connectedAt = 0L
     private var hubBlink: ObjectAnimator? = null
 
-    // 启动残留屏检查进行中（英雄卡显示「检查中」）；发现的残留暂缓清理时
-    // 记在 pendingResidualDisplays，状态旁的「清理残留屏」按钮可再次发起
-    private var startupCheckRunning = false
-    private var pendingResidualDisplays: List<Pair<Int, String>>? = null
+    /** 连接成功后 3 秒自动收起轻提示；重复连接会重新计时。 */
+    private val hideHeroAudioHint =
+        Runnable {
+            if (!isFinishing && !isDestroyed) heroAudioHint.visibility = View.GONE
+        }
 
     // 英雄卡实时帧率：1s 轮询对 VideoSender 已发帧计数取差值
     private var lastSentFrames = 0L
@@ -382,8 +403,6 @@ class MainActivity : AppCompatActivity() {
      *
      * 满足全部前置条件才发起，任一不满足就**原地返回、保留请求**，由对应时机再调一次：
      * - 免责声明未接受 → 等 [showDisclaimer] 的 onAccept 回调续上；
-     * - 启动残留扫描进行中 / 有残留待确认 → 等 [detectResidualDisplays] 收尾续上
-     *   （否则「是否清理残留屏」弹窗会和连接流程的热点确认弹窗抢焦点）；
      * - 已在连接/已连接 → 不重复发起。
      *
      * 走的是和手动点「启动连接」完全相同的链路（权限 → 蓝牙开关 → WLAN → 会话），
@@ -397,7 +416,6 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!DisclaimerPrefs.hasAcceptedCurrent(this)) return
-        if (startupCheckRunning || pendingResidualDisplays != null) return
         if (SessionController.isSessionRunning() || SessionController.sessionStarting) return
         if (heroState != HeroState.IDLE) return
 
@@ -710,9 +728,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (heroState == HeroState.IDLE) {
             ctaButton.alpha = if (mac == null) CTA_BLOCKED_ALPHA else 1f
-            if (pendingResidualDisplays == null) {
-                heroSubline.text = if (mac == null) HINT_MAC_MISSING else HINT_IDLE_READY
-            }
+            heroSubline.text = if (mac == null) HINT_MAC_MISSING else HINT_IDLE_READY
         }
     }
 
@@ -866,7 +882,63 @@ class MainActivity : AppCompatActivity() {
             ) {
                 permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
             }
+            // 车机列表能不能看到这台手机：MBUX 的 CarPlay 页只列**本轮扫描结果**，
+            // 而 Android 默认 SCAN_MODE_CONNECTABLE 不回应 inquiry。
+            ensureDiscoverableForCarPlay()
             SessionController.startConnection(this)
+        }
+    }
+
+    /** 上一次请求「可发现」的时刻（[SystemClock.elapsedRealtime]）——避免每次握手都弹框。 */
+    private var lastDiscoverableRequestAt = 0L
+
+    /**
+     * 让手机在当前连接轮次内可被发现。
+     *
+     * 2026-11-26 的 MBUX issue：车机「电话 → Apple CarPlay」列表为空，等多久都没有；
+     * `dumpsys bluetooth_manager` 显示 `ScanMode: SCAN_MODE_CONNECTABLE`——Android 默认
+     * 只对**已配对**设备可见，不回应 inquiry；而部分车机（MBUX NTG7）的 CarPlay 列表
+     * 不是「已配对列表」，是本轮扫描结果。手动让手机可发现后，同一列表立刻出现设备。
+     *
+     * 约束：
+     *  - 已经处于可发现状态就不弹框（系统不提供「永久可发现」，每次最长 300 秒）；
+     *  - 同一进程内 2 分钟内只请求一次，避免反复点「启动连接」时连环弹窗；
+     *  - 走系统 `ACTION_REQUEST_DISCOVERABLE`（由设置页执行），不需要应用自己持有
+     *    BLUETOOTH_ADVERTISE；`scanMode` 读取失败（权限/机型差异）时直接跳过。
+     */
+    private fun ensureDiscoverableForCarPlay() {
+        val adapter =
+            runCatching {
+                (getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
+            }.getOrNull() ?: return
+        if (!runCatching { adapter.isEnabled }.getOrDefault(false)) return
+        val alreadyDiscoverable =
+            runCatching { adapter.scanMode }
+                .getOrNull() == android.bluetooth.BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE
+        if (alreadyDiscoverable) {
+            log("BT: 手机已处于可发现状态——车机列表可以直接扫到")
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (lastDiscoverableRequestAt != 0L && now - lastDiscoverableRequestAt < DISCOVERABLE_REQUEST_INTERVAL_MS) {
+            return
+        }
+        lastDiscoverableRequestAt = now
+        runCatching {
+            startActivity(
+                Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                    .putExtra(
+                        android.bluetooth.BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION,
+                        DISCOVERABLE_DURATION_SECONDS,
+                    ),
+            )
+        }.onSuccess {
+            log(
+                "BT: 已请求蓝牙可发现（${DISCOVERABLE_DURATION_SECONDS}s）——" +
+                    "奔驰 MBUX 等车机的 CarPlay 列表只列本轮扫到的设备",
+            )
+        }.onFailure {
+            log("BT: 请求可发现失败 - ${it.message ?: it.javaClass.simpleName}")
         }
     }
 
@@ -900,12 +972,21 @@ class MainActivity : AppCompatActivity() {
         signalWaves = findViewById(R.id.signalWaves)
         hubPlate = findViewById(R.id.hubPlate)
         hubCar = findViewById(R.id.hubCar)
+        heroAudioHint = findViewById(R.id.heroAudioHint)
+        // 连接后点车机图标 = 重启音频；图标外观与动画完全沿用原来的状态机。
+        hubPlate.isClickable = true
+        hubPlate.isFocusable = true
+        hubPlate.setOnClickListener {
+            if (heroState != HeroState.CONNECTED || !SessionController.isStreaming()) {
+                snack("当前没有在推流的会话，无法重启音频")
+                return@setOnClickListener
+            }
+            heroAudioHint.visibility = View.GONE
+            SessionController.requestAudioRestart("英雄卡车机图标")
+            snack("正在重启音频…（结果见日志 AUDIO: 行）")
+        }
         hubCaption = findViewById(R.id.hubCaption)
         heroStateText = findViewById(R.id.heroStateText)
-        btnResidualCleanup = findViewById(R.id.btnResidualCleanup)
-        btnResidualCleanup.setOnClickListener {
-            pendingResidualDisplays?.let { promptResidualDisplays(it) }
-        }
         heroSubline = findViewById(R.id.heroSubline)
         heroStats = findViewById(R.id.heroStats)
         displayResolutionNote = findViewById(R.id.displayResolutionNote)
@@ -928,6 +1009,12 @@ class MainActivity : AppCompatActivity() {
         switchLog = findViewById(R.id.switchLog)
         logText = findViewById(R.id.logText)
         snackbar = findViewById(R.id.snackbar)
+        connectionStageCard = ConnectionStageCard(findViewById(R.id.connectionStageCard))
+
+        // 底部「首页 / 设置」切换：设置页与首页共用同一 Activity，只切可见性。
+        findViewById<View>(R.id.tabHome).setOnClickListener { closeSettings() }
+        findViewById<View>(R.id.tabSettings).setOnClickListener { openSettings() }
+        applyTabState()
 
         deviceSubtitle.text = deviceName()
         logText.movementMethod = ScrollingMovementMethod()
@@ -947,12 +1034,11 @@ class MainActivity : AppCompatActivity() {
             scrollConsoleToBottom()
         }
 
-        // 进程重启兜底：若上次会话未正常退役，「常亮」改过的屏幕超时需要恢复
+        // 进程重启兜底：旧版本「常亮」改过屏幕超时，且崩溃时没来得及还原——
+        // 这里给历史残留兜一次（新版已无常亮功能，只在备份键仍存在时触发一次）
         run {
             val prefs = getSharedPreferences("settings", Context.MODE_PRIVATE)
-            if (prefs.contains("screen_off_timeout_backup") &&
-                VirtualLauncher.appDisplayId < 0
-            ) {
+            if (prefs.contains("screen_off_timeout_backup")) {
                 val backup = prefs.getInt("screen_off_timeout_backup", 60_000)
                 prefs.edit().remove("screen_off_timeout_backup").apply()
                 Bg.run("screen-timeout-restore") {
@@ -1041,10 +1127,8 @@ class MainActivity : AppCompatActivity() {
         // 真正发起由 maybeAutoConnect 判定——前置条件不齐时它会等下一次时机。
         // 「靠近车机」拉起的这一轮即使 Activity 正在后台重建，也要重新武装一次。
         //
-        // 这里刻意留 700ms 再判定：`detectResidualDisplays()` 在 onCreate 更靠后执行，
-        // 它会把 startupCheckRunning 置真。延后判定是为了让残留虚拟屏扫描先开跑——
-        // 一边扫描一边起新会话会互相踩（旧屏未清就建新屏）。扫描结束时它也会再调一次
-        // maybeAutoConnect，所以真正的发起时机以自检完成为准，这里只是起步。
+        // 留 700ms 再判定：等界面完全建好、免责声明之类先落位，再发起连接，
+        // 避免连接流程的热点/网络弹窗与界面初始化抢焦点。
         val launchedByApproach = intent?.getBooleanExtra(EXTRA_CAR_APPROACH, false) == true
         val silentApproach = launchedByApproach && CarApproachPrefs.silentUi(this)
         // 用户**自己**点开了 App = 明确想用：立刻解除「刚断开过」的抑制。
@@ -1069,7 +1153,7 @@ class MainActivity : AppCompatActivity() {
         }
         // 静默触发：界面建好就走（等同按 Home），连接与状态交给通知栏。
         //
-        // 为什么不是「干脆不建界面」：整条管线（CarLife 接管、虚拟屏/编码器、启动自检）
+        // 为什么不是「干脆不建界面」：整条管线（CarLife 接管、编码器、启动自检）
         // 都挂在 Activity 这一路上，绕开界面直接连，握手能过但**车机端收不到数据**
         // （1.2.2 实车结论）。所以先让界面完整建起来，再退到后台——和用户连上后按 Home
         // 是同一种状态。
@@ -1135,7 +1219,7 @@ class MainActivity : AppCompatActivity() {
         // ---- 连接准备 ----
         bindSamsungSettingsShortcut()
         // 启动后自动连接：默认开启。打开 App 即发起连接，不必每次点英雄卡；
-        // 需要在连之前改「下次连接起效」的项（分辨率缩放 / CarLife 劫持开关）时关掉它。
+        // 需要在连之前改「下次连接起效」的项（CarLife 劫持开关）时关掉它。
         //
         // 只有一个开关，就在「连接准备」卡里。顶部标题栏那个快捷开关已按用户要求移除
         // （2026-11-14：加了之后嫌顶部多一块，还是回卡片里）。
@@ -1347,8 +1431,8 @@ class MainActivity : AppCompatActivity() {
                         report.blockingMissing.joinToString("、") { it.requirement.title } + "）"
                 }
             // 「一键获取」只列出**真能自动引导**的项（[PermissionRepair]）：运行时权限弹框、
-            // 开蓝牙/开 WLAN、位置服务、通知使用权、忽略电池优化。本机蓝牙地址、目标车机
-            // 这些设置项不算权限，不放进按钮里冒充。
+            // 开蓝牙/开 WLAN、位置服务、通知使用权、显示在其他应用上层、忽略电池优化。
+            // 本机蓝牙地址、目标车机这些设置项不算权限，不放进按钮里冒充。
             val repairPlan = PermissionRepair.plan(this)
             val actions =
                 buildList {
@@ -1422,9 +1506,6 @@ class MainActivity : AppCompatActivity() {
         // ---- 折叠卡：日志 ----
         bindExpandable(R.id.logHeader, logBody, logChevron)
 
-        // 启动残留虚拟屏检测（页面已不再展示 Shell 状态，仅保留自动清理与英雄卡状态联动）
-        detectResidualDisplays()
-
         // ---- 日志开关（默认开；关闭后不采集、不渲染；选择持久化） ----
         var logEnabled = preferences.getBoolean("logEnabled", true)
         SessionController.logEnabled = logEnabled
@@ -1469,14 +1550,8 @@ class MainActivity : AppCompatActivity() {
         // ---- 显示设置（原「显示」面板迁移至首页，2026-10-24） ----
         bindDisplayCard()
 
-        // 常亮+暗幕：界面开关已移除，行为固定为「默认开启」，由会话起停驱动
-        // （ScreenDimmer 由 VirtualLauncher.attach 在会话启动时挂载）。
-        ScreenDimmer.enabled = true
-
         TouchRouter.logSink = { line -> log(line) }
         KnobRouter.logSink = { line -> log(line) }
-        VirtualLauncher.logSink = { line -> log(line) }
-        CarInputClient.logSink = { line -> log(line) }
 
         // 启动即开始守候 CarLife 端口 —— 车机画面的唯一来源（隐形屏已按用户要求移除）。
         // **不自动拉起 CarLife+**：由用户手动打开它并点「无线连接」，端口一开即接管。
@@ -1550,6 +1625,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ==================== 设置页切换 ====================
+
+    private fun openSettings() {
+        if (settingsOpen) return
+        settingsOpen = true
+        findViewById<View>(R.id.settingsPage).visibility = View.VISIBLE
+        findViewById<View>(R.id.topBar).visibility = View.GONE
+        applyTabState()
+        log("UI: 进入设置页（显示 / 连接实验）")
+    }
+
+    private fun closeSettings() {
+        if (!settingsOpen) return
+        settingsOpen = false
+        findViewById<View>(R.id.settingsPage).visibility = View.GONE
+        findViewById<View>(R.id.topBar).visibility = View.VISIBLE
+        applyTabState()
+    }
+
+    /** 底部两个 tab 的选中态：主色文字 + 指示条，另一半用弱色。 */
+    private fun applyTabState() {
+        val active = ContextCompat.getColor(this, R.color.m3_primary)
+        val inactive = ContextCompat.getColor(this, R.color.m3_on_var)
+        findViewById<TextView>(R.id.tabHomeLabel).setTextColor(if (settingsOpen) inactive else active)
+        findViewById<TextView>(R.id.tabSettingsLabel).setTextColor(if (settingsOpen) active else inactive)
+        findViewById<View>(R.id.tabHomeIndicator).setBackgroundColor(if (settingsOpen) inactive else active)
+        findViewById<View>(R.id.tabSettingsIndicator).setBackgroundColor(if (settingsOpen) active else inactive)
+    }
+
+    override fun onBackPressed() {
+        if (settingsOpen) closeSettings() else super.onBackPressed()
+    }
+
     // ==================== 英雄卡状态机 ====================
 
     /**
@@ -1591,14 +1699,9 @@ class MainActivity : AppCompatActivity() {
         if (s == HeroState.CONNECTING) {
             heroSubline.text = SessionController.phaseHint ?: DEFAULT_CONNECTING_HINT
         }
-        // 启动残留屏检查进行中：状态与副标题临时切换为检查提示
-        if (s == HeroState.IDLE && startupCheckRunning) {
-            heroStateText.text = "检查中"
-            heroSubline.text = "正在检查残留屏…"
-            heroProgress.visibility = View.VISIBLE
-        }
         updateConnectedSubline()
         updateHeroStats()
+        connectionStageCard.render(SessionController.connectionStageSnapshot())
         updateDisplayResolutionNote()
         updateAudioTag()
         updateReadyRow()
@@ -1743,6 +1846,14 @@ class MainActivity : AppCompatActivity() {
         hubBlink?.cancel()
         hubBlink = null
         hubCar.alpha = 1f
+        mainHandler.removeCallbacks(hideHeroAudioHint)
+        if (s == HeroState.CONNECTED) {
+            // 图标本身不变，只在连接成功的瞬间告诉用户「它是可以点的」。
+            heroAudioHint.visibility = View.VISIBLE
+            mainHandler.postDelayed(hideHeroAudioHint, 3_000L)
+        } else {
+            heroAudioHint.visibility = View.GONE
+        }
         if (s == HeroState.CONNECTING) {
             hubBlink =
                 ObjectAnimator.ofFloat(hubCar, View.ALPHA, 1f, 0.45f).apply {
@@ -1764,15 +1875,9 @@ class MainActivity : AppCompatActivity() {
 
         when (s) {
             HeroState.IDLE -> {
-                val pending = pendingResidualDisplays
                 // 门禁：本机蓝牙地址未填写 → 副标题直接说明卡在哪，按钮同时置灰
                 val macMissing = effectiveBluetoothMac() == null
-                heroSubline.text =
-                    when {
-                        pending != null -> "上次会话异常退出，遗留 ${pending.size} 个虚拟屏待清理"
-                        macMissing -> HINT_MAC_MISSING
-                        else -> HINT_IDLE_READY
-                    }
+                heroSubline.text = if (macMissing) HINT_MAC_MISSING else HINT_IDLE_READY
                 styleCta(
                     R.drawable.bg_cta_fill,
                     R.color.m3_on_primary,
@@ -1881,39 +1986,90 @@ class MainActivity : AppCompatActivity() {
             snack(if (checked) "已启用：使用车机 GPS" else "已关闭：只用手机定位")
         }
 
-        // 导航播报通道（实验）：混音 / speechRecognition 独立流。
-        // 只能下次连接起效——audioType 只在 SETUP 里出现一次，一条流建成后改不了语义，
-        // 中途换等于拆掉重建（还会顺带触发 RECORD，正是宝马车机的死点）。
-        // alert 档已在 1.2.58 移除：那台 AUDI 4260 对它的 SETUP 回 400 并直接断整条会话。
-        val navRow = findViewById<android.view.View>(R.id.rowNavAudio)
-        val navValue = findViewById<TextView>(R.id.navAudioValue)
-        val navNote = findViewById<TextView>(R.id.navAudioNote)
-
-        fun refreshNavAudio() {
-            val route = NavAudioRoute.load(ctx)
-            navValue.text =
-                when (route) {
-                    NavAudioRoute.MIX -> "混音"
-                    NavAudioRoute.SPEECH -> "语音识别"
-                }
-            navNote.text = route.detail
+        val navigationNowPlayingSwitch = findViewById<SwitchCompat>(R.id.switchNavigationNowPlaying)
+        navigationNowPlayingSwitch.isChecked = DisplayPrefs.navigationNowPlaying(ctx)
+        navigationNowPlayingSwitch.setOnCheckedChangeListener { _, checked ->
+            DisplayPrefs.setNavigationNowPlaying(ctx, checked)
+            CarLifeHijack.navigationNowPlayingEnabled = checked
         }
 
-        refreshNavAudio()
-        navRow.setOnClickListener {
-            val next = NavAudioRoute.load(ctx).next()
-            NavAudioRoute.save(ctx, next)
-            refreshNavAudio()
+        // 「导航卡片刷新间隔」：默认 3 秒，可选 1–15 秒或不限。
+        // 改完立即生效——SessionController 在每次发帧时读当前值，不必重连。
+        val navRefreshRow = findViewById<View>(R.id.rowNavRefreshInterval)
+        val navRefreshValue = findViewById<TextView>(R.id.navRefreshValue)
+        val navRefreshNote = findViewById<TextView>(R.id.navRefreshNote)
+
+        fun refreshNavCardInterval() {
+            navRefreshValue.text = NavCardRefreshOption.label()
+            navRefreshNote.text = NavCardRefreshOption.note()
+        }
+
+        refreshNavCardInterval()
+        navRefreshRow.setOnClickListener {
+            val steps = NavCardRefreshOption.STEPS
+            val labels = steps.map { NavCardRefreshOption.label(it) }.toTypedArray()
+            val checked = steps.indexOf(NavCardRefreshOption.intervalMillis).coerceAtLeast(0)
+            AlertDialog.Builder(ctx)
+                .setTitle("导航卡片刷新间隔")
+                .setSingleChoiceItems(labels, checked) { dialog, which ->
+                    NavCardRefreshOption.saveInterval(ctx, steps[which])
+                    refreshNavCardInterval()
+                    snack("导航卡片刷新间隔：${NavCardRefreshOption.label()}（立即生效）")
+                    dialog.dismiss()
+                }
+                .setNegativeButton("取消", null)
+                .show()
+        }
+
+        // 「相同箭头图不重复发送」：默认开（沿用同一编号，车机走缓存、不重复收图）。
+        // 关掉后每次刷新都换新编号、车机会重新拉图——只在「箭头不跟着变」时临时排查用。
+        val navReuseArtSwitch = findViewById<SwitchCompat>(R.id.switchNavReuseArtwork)
+        val navReuseArtNote = findViewById<TextView>(R.id.navReuseArtNote)
+        navReuseArtSwitch.isChecked = NavCardRefreshOption.reuseArtwork
+        navReuseArtNote.text = NavCardRefreshOption.reuseArtworkNote()
+        navReuseArtSwitch.setOnCheckedChangeListener { _, checked ->
+            NavCardRefreshOption.saveReuseArtwork(ctx, checked)
+            navReuseArtNote.text = NavCardRefreshOption.reuseArtworkNote()
             snack(
-                if (next == NavAudioRoute.MIX) {
-                    "导航播报已回到混音（下次连接起效）"
+                if (checked) {
+                    "已开启：相同箭头图沿用同一编号，车机不会重复收图"
                 } else {
-                    "导航播报：${next.label}（下次连接起效；车机没声明该档会自动回退混音）"
+                    "已关闭：每次刷新都换新编号，车机会重新拉图（仅用于排查卡图）"
                 },
             )
         }
 
-        // 媒体采样率策略：自动 / 48kHz / 44.1kHz。两端对齐避免重采样，下次连接起效。
+        // 「使用手机高德地图获取导航数据」：打开即**替换** CarLife 0x10030，
+        // 实时生效（SessionController 的拦截是运行时判断，不必重连）。
+        val amapNaviSourceSwitch = findViewById<SwitchCompat>(R.id.switchAmapNaviSource)
+        amapNaviSourceSwitch.isChecked = DisplayPrefs.amapNaviSource(ctx)
+        amapNaviSourceSwitch.setOnCheckedChangeListener { _, checked ->
+            DisplayPrefs.setAmapNaviSource(ctx, checked)
+            AmapNaviSource.setEnabled(ctx, checked)
+            if (checked) {
+                snack("已启用：仪表和媒体卡片转向改读手机高德地图，请在高德中开始导航")
+            } else {
+                snack("已关闭：仪表和媒体卡片转向回到 CarLife")
+            }
+        }
+        findViewById<TextView>(R.id.btnAmapDiagnose).setOnClickListener {
+            showAmapDiagnoseDialog(ctx)
+        }
+
+        // 「转向箭头加深色底」：默认关。只影响媒体卡片里箭头那几张字节的编码方式，
+        // 不动仪表 0x5201/0x5202，也不需要重连——下一次换箭头时按新设置编码。
+        val arrowDarkTileSwitch = findViewById<SwitchCompat>(R.id.switchArrowDarkTile)
+        arrowDarkTileSwitch.isChecked = DisplayPrefs.arrowDarkTile(ctx)
+        arrowDarkTileSwitch.setOnCheckedChangeListener { _, checked ->
+            DisplayPrefs.setArrowDarkTile(ctx, checked)
+            if (checked) {
+                snack("已启用：箭头转成「深底白箭头」再发，浅色卡片上也能看见")
+            } else {
+                snack("已关闭：箭头按官方原图（纯白透明底）发送")
+            }
+        }
+
+        // 媒体采样率策略：跟随车机 / 48kHz / 44.1kHz。两端对齐避免重采样，下次连接起效。
         val audioRateRow = findViewById<android.view.View>(R.id.rowAudioRate)
         val audioRateValue = findViewById<TextView>(R.id.audioRateValue)
         val audioRateNote = findViewById<TextView>(R.id.audioRateNote)
@@ -1929,33 +2085,215 @@ class MainActivity : AppCompatActivity() {
             val next = AudioRatePreference.load(ctx).next()
             AudioRatePreference.save(ctx, next)
             refreshAudioRate()
-            snack("媒体采样率：${next.label}（下次连接起效；引擎已手动设过 48k 偏好时以引擎为准）")
+            snack("媒体采样率：${next.label}（下次连接起效）")
         }
 
-        // 方向盘语音键三连击 → 重启音频（默认开）。
-        // 只说「短按三次」，不提 VR_START/VR_STOP：用户要的是「怎么用」和「什么时候用」。
-        val tripleRestartSwitch = findViewById<SwitchCompat>(R.id.switchVoiceTripleRestart)
-        val tripleRestartNote = findViewById<TextView>(R.id.voiceTripleRestartNote)
-        tripleRestartSwitch.isChecked = VoiceKeyGesture.tripleTapRestartEnabled
+        // 音频兼容实验：默认关、对所有车型生效；点一下循环 关→A→B→A+B。
+        val compatRow = findViewById<android.view.View>(R.id.rowAudioCompatExperiment)
+        val compatValue = findViewById<TextView>(R.id.audioCompatValue)
+        val compatNote = findViewById<TextView>(R.id.audioCompatNote)
 
-        fun refreshTripleRestartNote() {
-            tripleRestartNote.text =
-                if (tripleRestartSwitch.isChecked) {
-                    "方向盘语音键短按三次：清空音频缓冲并重建音频流，专治「画面在、音乐没了」；" +
-                        "后两次不再当作语音识别。"
+        fun refreshCompat() {
+            val mode = AudioCompatExperiment.current
+            compatValue.text = mode.label
+            compatNote.text = mode.detail
+        }
+
+        refreshCompat()
+        compatRow.setOnClickListener {
+            val next = AudioCompatExperiment.current.next()
+            AudioCompatExperiment.save(ctx, next)
+            refreshCompat()
+            snack("音频兼容实验：${next.label}（下次连接起效，对所有车型生效）")
+            log("AUDIO: 兼容实验档切到 ${next.label}（下次连接起效）")
+        }
+
+        // 音频队列治理（默认关）：稳态积压 / 欠载加深 / 静音关流。音频卡顿时可开启尝试。
+        val queueRow = findViewById<android.view.View>(R.id.rowAudioQueueGovernor)
+        val queueSwitch = findViewById<SwitchCompat>(R.id.switchAudioQueueGovernor)
+        val queueNote = findViewById<TextView>(R.id.audioQueueNote)
+
+        fun refreshQueue() {
+            queueSwitch.isChecked = AudioQueueOption.enabled
+            queueNote.text = AudioQueueOption.note
+        }
+
+        refreshQueue()
+        queueRow.setOnClickListener {
+            val next = !AudioQueueOption.enabled
+            AudioQueueOption.save(ctx, next)
+            refreshQueue()
+            snack("音频队列治理：${AudioQueueOption.label}（下次连接起效）")
+            log("AUDIO: 队列治理开关切到 ${AudioQueueOption.label}（下次连接起效）")
+        }
+
+        // 三项连接实验（都默认关，都"下次连接起效"）：接线方式与上面一致——
+        // 开关对象持有进程内当前值，点击立刻落盘并刷新文案。
+        val videoReadyRow = findViewById<android.view.View>(R.id.rowVideoReadyGate)
+        val videoReadySwitch = findViewById<SwitchCompat>(R.id.switchVideoReadyGate)
+        val videoReadyNote = findViewById<TextView>(R.id.videoReadyNote)
+
+        fun refreshVideoReady() {
+            videoReadySwitch.isChecked = VideoReadyGateOption.enabled
+            videoReadyNote.text = VideoReadyGateOption.note
+        }
+
+        refreshVideoReady()
+        videoReadyRow.setOnClickListener {
+            VideoReadyGateOption.save(ctx, !VideoReadyGateOption.enabled)
+            refreshVideoReady()
+            snack("画面送达才算连上：${VideoReadyGateOption.label}（下次连接起效）")
+            log("CONNECT: 画面就绪判据切到 ${VideoReadyGateOption.label}（下次连接起效）")
+        }
+
+        val mfiCertRow = findViewById<android.view.View>(R.id.rowMfiCertBytes)
+        val mfiCertSwitch = findViewById<SwitchCompat>(R.id.switchMfiCertBytes)
+        val mfiCertNote = findViewById<TextView>(R.id.mfiCertNote)
+
+        fun refreshMfiCert() {
+            mfiCertSwitch.isChecked = MfiCertBytesOption.enabled
+            mfiCertNote.text = MfiCertBytesOption.note
+        }
+
+        refreshMfiCert()
+        mfiCertRow.setOnClickListener {
+            MfiCertBytesOption.save(ctx, !MfiCertBytesOption.enabled)
+            refreshMfiCert()
+            snack("MFi 证书兜底：${MfiCertBytesOption.label}（下次连接起效）")
+            log("IAP2: MFi 证书字节兜底切到 ${MfiCertBytesOption.label}（下次连接起效）")
+        }
+
+        val featureTrimRow = findViewById<android.view.View>(R.id.rowFeatureTrim)
+        val featureTrimSwitch = findViewById<SwitchCompat>(R.id.switchFeatureTrim)
+        val featureTrimNote = findViewById<TextView>(R.id.featureTrimNote)
+
+        fun refreshFeatureTrim() {
+            featureTrimSwitch.isChecked = FeatureTrimOption.enabled
+            featureTrimNote.text = FeatureTrimOption.note
+        }
+
+        refreshFeatureTrim()
+        featureTrimRow.setOnClickListener {
+            FeatureTrimOption.save(ctx, !FeatureTrimOption.enabled)
+            refreshFeatureTrim()
+            snack("精简能力清单：${FeatureTrimOption.label}（下次连接起效）")
+            log("AIRPLAY: 特征位裁剪切到 ${FeatureTrimOption.label}（下次连接起效）")
+        }
+
+        // 建链期不断开蓝牙音频（默认关）：MBUX 那类「一断就把 ACL 拽掉、配对反复失效」的车机用。
+        // 打开后 BT-GUARD、出站重试、配对后的断开都不再主动断 HFP/A2DP。
+        val btAudioHoldRow = findViewById<android.view.View>(R.id.rowBtAudioHold)
+        val btAudioHoldSwitch = findViewById<SwitchCompat>(R.id.switchBtAudioHold)
+        val btAudioHoldNote = findViewById<TextView>(R.id.btAudioHoldNote)
+
+        fun refreshBtAudioHold() {
+            btAudioHoldSwitch.isChecked = BtAudioHoldOption.enabled
+            btAudioHoldNote.text = BtAudioHoldOption.note
+        }
+
+        refreshBtAudioHold()
+        btAudioHoldRow.setOnClickListener {
+            BtAudioHoldOption.save(ctx, !BtAudioHoldOption.enabled)
+            refreshBtAudioHold()
+            snack("建链期不断开蓝牙音频：${BtAudioHoldOption.label}（下次连接起效）")
+            log("BT-GUARD: 「建链期不断开音频配置文件」切到 ${BtAudioHoldOption.label}（下次连接起效）")
+        }
+
+        // 音频优先 · 只发一次 RECORD（默认关）：MBUX 那类「补发 RECORD 就断」的车机用。
+        val audioFirstRow = findViewById<android.view.View>(R.id.rowAudioFirst)
+        val audioFirstSwitch = findViewById<SwitchCompat>(R.id.switchAudioFirst)
+        val audioFirstNote = findViewById<TextView>(R.id.audioFirstNote)
+
+        fun refreshAudioFirst() {
+            audioFirstSwitch.isChecked = AudioFirstOption.enabled
+            audioFirstNote.text = AudioFirstOption.note
+        }
+
+        refreshAudioFirst()
+        audioFirstRow.setOnClickListener {
+            AudioFirstOption.save(ctx, !AudioFirstOption.enabled)
+            refreshAudioFirst()
+            snack("音频优先（只发一次 RECORD）：${AudioFirstOption.label}（下次连接起效）")
+            log("STREAM: 音频优先开关切到 ${AudioFirstOption.label}（下次连接起效）")
+        }
+
+        // AMcar 式车机麦克风上行（默认关）。
+        val amcarMicSwitch = findViewById<SwitchCompat>(R.id.switchAmcarMicUplink)
+        val amcarMicNote = findViewById<TextView>(R.id.amcarMicUplinkNote)
+        amcarMicSwitch.isChecked = AmcarMicUplinkOption.enabled
+
+        fun refreshAmcarMicNote() {
+            amcarMicNote.text =
+                if (amcarMicSwitch.isChecked) {
+                    "已开启：引擎请求车机麦时开一路输入流，解密后写回 9242；请在 CarWith 里把麦克风来源切到「车机」。"
                 } else {
-                    "已关闭：语音键按几次就起几次语音识别（原样）。"
+                    "默认关。打开后引擎请求车机麦（0x10024）才开一路输入流，解密并降到 16k 后写回 9242；CarWith 的麦克风来源需手动选「车机」。"
                 }
         }
-        refreshTripleRestartNote()
-        tripleRestartSwitch.setOnCheckedChangeListener { _, checked ->
-            VoiceKeyGesture.saveTripleTapRestart(ctx, checked)
-            refreshTripleRestartNote()
+        refreshAmcarMicNote()
+        amcarMicSwitch.setOnCheckedChangeListener { _, checked ->
+            AmcarMicUplinkOption.save(ctx, checked)
+            refreshAmcarMicNote()
             snack(
                 if (checked) {
-                    "已开启：方向盘语音键短按三次重启音频"
+                    "已开启车机麦克风上行实验——下次连接生效"
                 } else {
-                    "已关闭：语音键恢复原来的单次识别行为"
+                    "已关闭车机麦克风上行——会话中途关闭会立刻停输入流"
+                },
+            )
+        }
+        // 旋钮走 CarLife 原生硬键（debug 实验，默认关）。
+        val knobHardKeyRow = findViewById<android.view.View>(R.id.rowKnobHardKey)
+        val knobHardKeySwitch = findViewById<SwitchCompat>(R.id.switchKnobHardKey)
+        fun refreshKnobHardKey() {
+            knobHardKeySwitch.isChecked = KnobHardKeyOption.enabled
+        }
+        refreshKnobHardKey()
+        knobHardKeyRow.setOnClickListener {
+            val next = !KnobHardKeyOption.enabled
+            KnobHardKeyOption.save(ctx, next)
+            refreshKnobHardKey()
+            snack(
+                if (next) {
+                    "旋钮改发 0x68008 硬键（6/7/20）——下次连接生效。" +
+                        "验证：先让 CarLife+ 开始播放，日志「引擎焦点: 音乐=1」时转旋钮，" +
+                        "看焦点是否随 6/7 移动；连按 20 不动即是 isRemoteAlive 门没开。"
+                } else {
+                    "旋钮回到触摸翻译（转动→滑动）——下次连接生效"
+                },
+            )
+            log("KNOB: 原生硬键实验开关切到 ${if (next) "开" else "关"}（下次连接起效）")
+        }
+        // 旋钮方向（仅硬键模式）：这台车实测 steps>0 是上一项，默认反转。
+        val knobDirectionRow = findViewById<android.view.View>(R.id.rowKnobDirection)
+        val knobDirectionSwitch = findViewById<SwitchCompat>(R.id.switchKnobDirection)
+        fun refreshKnobDirection() {
+            knobDirectionSwitch.isChecked = KnobHardKeyOption.invertWheelDirection
+        }
+        refreshKnobDirection()
+        knobDirectionRow.setOnClickListener {
+            val next = !KnobHardKeyOption.invertWheelDirection
+            KnobHardKeyOption.saveInvertWheel(ctx, next)
+            refreshKnobDirection()
+            snack(
+                if (next) {
+                    "旋钮方向已反转：顺时针=下一项（0x06）、逆时针=上一项（0x07）——下次连接生效"
+                } else {
+                    "旋钮方向恢复原始：顺时针=上一项、逆时针=下一项——下次连接生效"
+                },
+            )
+            log("KNOB: 方向反转开关切到 ${if (next) "开" else "关"}（下次连接起效）")
+        }
+        // 连上后主动取一次主音频（实验，默认关；按车型自行开启，不做车机指纹判定）。
+        val proactiveAudioSwitch = findViewById<SwitchCompat>(R.id.switchProactiveAudio)
+        proactiveAudioSwitch.isChecked = DisplayPrefs.proactiveAudioOnLink(ctx)
+        proactiveAudioSwitch.setOnCheckedChangeListener { _, checked ->
+            DisplayPrefs.setProactiveAudioOnLink(ctx, checked)
+            snack(
+                if (checked) {
+                    "已开启「连上后主动取主音频」——下次连接 1.5 秒后自动取一次（日志见「主动申请主音频」）"
+                } else {
+                    "已关闭——恢复等播放意图再申请主音频"
                 },
             )
         }
@@ -1969,112 +2307,64 @@ class MainActivity : AppCompatActivity() {
             snack("正在重启音频…（结果见日志 AUDIO: 行）")
         }
 
-        // 流分辨率缩放（30%–160%，步进 5；下次连接起效）
-        val scaleSeek = findViewById<SeekBar>(R.id.displayScaleSeek)
-        val scaleValue = findViewById<TextView>(R.id.displayScaleValue)
-        val scaleNote = findViewById<TextView>(R.id.displayScaleNote)
-
-        fun progressOf(percent: Int) = (percent - DisplayPrefs.SCALE_MIN) / DisplayPrefs.SCALE_STEP
-
-        fun percentOf(progress: Int) = DisplayPrefs.SCALE_MIN + progress * DisplayPrefs.SCALE_STEP
-
-        val saved = DisplayPrefs.scalePercent(ctx)
-        scaleSeek.progress = progressOf(saved)
-        scaleValue.text = "$saved%"
-
-        fun refreshScaleNote() {
-            val runningNow = SessionController.videoSender?.isRunning == true
-            val percent = DisplayPrefs.scalePercent(ctx)
-            // 百分比单独摆着没有信息量：顺手换算成像素（与 SessionController 同一套
-            // 偶数对齐、最小边限制），用户一眼能看出「120% 到底是多少」。
-            val car =
-                if (runningNow && SessionController.activeCarWidth > 0) {
-                    SessionController.activeCarWidth to SessionController.activeCarHeight
-                } else {
-                    DisplayPrefs.lastSession(ctx)?.let { it.carWidth to it.carHeight }
-                }
-            val mapped =
-                car?.let { (w, h) ->
-                    val sw = ((w * percent / 100f).toInt().coerceAtLeast(320) / 2) * 2
-                    val sh = ((h * percent / 100f).toInt().coerceAtLeast(180) / 2) * 2
-                    "$percent% ≈ ${sw}×$sh"
-                }
-            scaleNote.text =
-                when {
-                    runningNow ->
-                        "保存后下次连接起效；当前连接按 ${SessionController.activeScalePercent}% 运行" +
-                            (mapped?.let { "（$it）" } ?: "") +
-                            // 直通模式下码流尺寸是 CarLife 引擎说了算，缩放只影响本地虚拟屏：
-                            // 不点明的话，这行的像素换算会被当成「实际在推的分辨率」。
-                            if (CarLifeHijack.isAttached || CarLifeHijack.isActive) {
-                                " · 直通码流由引擎定"
-                            } else {
-                                ""
-                            }
-                    mapped != null -> "保存后下次连接起效 · $mapped"
-                    else -> "保存后下次连接起效"
-                }
-        }
-        refreshScaleNote()
-
-        scaleSeek.setOnSeekBarChangeListener(
-            object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(
-                    seekBar: SeekBar?,
-                    progress: Int,
-                    fromUser: Boolean,
-                ) {
-                    if (!fromUser) return
-                    scaleValue.text = "${percentOf(progress)}%"
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    val percent = percentOf(scaleSeek.progress)
-                    DisplayPrefs.setScalePercent(ctx, percent)
-                    snack("分辨率 $percent% 已保存，下次连接起效")
-                    refreshScaleNote()
-                }
-            },
-        )
-
         // 目标帧率没有设置项：车机 /info 报 maxFPS 就跟随，没报按 60（见 video/StreamFps.kt）。
-        // 这里先按默认 60 起，等 SETUP 拿到车机值后由 SessionController 覆盖。
-        VirtualLauncher.setStreamFps(StreamFps.DEFAULT_FPS)
 
-        // 触摸注入节流（0=关闭，步进 8ms）
-        val throttleSeek = findViewById<SeekBar>(R.id.throttleSeek)
-        val throttleValue = findViewById<TextView>(R.id.throttleValue)
+        // 触摸域自适应（默认关）：上报坐标域比画面大时按观测上限线性映射。
+        // 即时生效——直接改 CarLifeHijack 的开关字段，不必重连；持久化走 DisplayPrefs。
+        val adaptiveTouchSwitch = findViewById<SwitchCompat>(R.id.switchAdaptiveTouch)
+        adaptiveTouchSwitch.isChecked = DisplayPrefs.adaptiveTouchDomain(ctx)
+        CarLifeHijack.adaptiveTouchDomain = adaptiveTouchSwitch.isChecked
+        adaptiveTouchSwitch.setOnCheckedChangeListener { _, checked ->
+            DisplayPrefs.setAdaptiveTouchDomain(ctx, checked)
+            CarLifeHijack.adaptiveTouchDomain = checked
+            snack(
+                if (checked) {
+                    "触摸域自适应已开启——下一笔触摸起按实测上报域换算（日志见「触控 ↓」行）"
+                } else {
+                    "触摸域自适应已关闭——坐标恢复原样透传"
+                },
+            )
+        }
+        // 车机占屏时保留视频流（实验，默认关）：车机借屏放转向/倒车影像时不再拆流，
+        // 归还后补关键帧 + 重武装 HID 即可恢复。即时生效——直接改静态开关字段，不必重连。
+        val keepScreenSwitch = findViewById<SwitchCompat>(R.id.switchKeepScreenStream)
+        keepScreenSwitch.isChecked = DisplayPrefs.keepScreenStreamOnTake(ctx)
+        io.github.shaonialife.carptocar.airplay.CarPlayResourceStreams.keepScreenStreamOnTake =
+            keepScreenSwitch.isChecked
+        keepScreenSwitch.setOnCheckedChangeListener { _, checked ->
+            DisplayPrefs.setKeepScreenStreamOnTake(ctx, checked)
+            io.github.shaonialife.carptocar.airplay.CarPlayResourceStreams.keepScreenStreamOnTake = checked
+            snack(
+                if (checked) {
+                    "已开启「车机占屏保留视频流」——不再 TEARDOWN，归还后补关键帧恢复（下一轮起算）"
+                } else {
+                    "已关闭——恢复旧行为（让屏即 TEARDOWN，归还后整套重建）"
+                },
+            )
+        }
 
-        fun throttleText(ms: Int) = if (ms <= 0) "关闭" else "${ms}ms"
-
-        val savedThrottle = DisplayPrefs.moveThrottleMs(ctx)
-        throttleSeek.progress = savedThrottle / 8
-        throttleValue.text = throttleText(savedThrottle)
-        TouchRouter.moveThrottleMs = savedThrottle.toLong()
-
-        throttleSeek.setOnSeekBarChangeListener(
-            object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(
-                    seekBar: SeekBar?,
-                    progress: Int,
-                    fromUser: Boolean,
-                ) {
-                    if (!fromUser) return
-                    val ms = progress * 8
-                    throttleValue.text = throttleText(ms)
-                    DisplayPrefs.setMoveThrottleMs(ctx, ms)
-                    TouchRouter.moveThrottleMs = ms.toLong()
-                }
-
-                override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                    snack("触摸节流 ${throttleText(DisplayPrefs.moveThrottleMs(ctx))}")
-                }
-            },
-        )
+        // 媒体保活伪装（默认开）：关掉后不再注册假 MediaSession，车机就不会把
+        // 本 App 当成音乐软件。当前会话内立即释放会话，前台类型下次启动完全生效。
+        KeepAliveMediaOption.load(ctx)
+        val keepAliveSwitch = findViewById<SwitchCompat>(R.id.switchKeepAliveMedia)
+        val keepAliveNote = findViewById<TextView>(R.id.keepAliveNote)
+        fun refreshKeepAlive() {
+            keepAliveSwitch.isChecked = KeepAliveMediaOption.enabled
+            keepAliveNote.text = KeepAliveMediaOption.note
+        }
+        refreshKeepAlive()
+        keepAliveSwitch.setOnCheckedChangeListener { _, checked ->
+            KeepAliveMediaOption.save(ctx, checked)
+            refreshKeepAlive()
+            snack(
+                if (checked) {
+                    "媒体保活伪装已开启——下次启动服务时重新注册（防冻结，车机可能显示音乐卡片）"
+                } else {
+                    "媒体保活伪装已关闭——本轮会释放假 MediaSession；下次连接完全生效"
+                },
+            )
+            log("SVC: 媒体保活伪装开关切到 ${KeepAliveMediaOption.label}")
+        }
     }
 
     private fun updateAudioTag() {
@@ -2581,21 +2871,29 @@ class MainActivity : AppCompatActivity() {
                 // 「只配对、不连接」：系统/车机在配对完成后常会自动建立 HFP/A2DP
                 // 连接，而奥迪实测这种「已连接」状态会让车机拒绝 CarPlay。立即与
                 // 1.5s 后各断一次（车机侧重连通常在这两个时间点之间发生）。
+                //
+                // 例外：开了「建链期不断开蓝牙音频」（[BtAudioHoldOption]）就一次都不断。
+                // 刚配对完正是链路密钥最脆弱的时候，MBUX 那类车机被断一次就会把 ACL
+                // 一起拽掉、下一轮拿旧密钥加密失败（bond-loss reason: 2）。
                 val app = applicationContext
-                Bg.run("bt-pair-only") {
-                    repeat(2) { attempt ->
-                        val dropped = BtProfiles.disconnect(app, device)
-                        if (dropped.isNotEmpty()) {
-                            log(
-                                "BT-PAIR: 已断开配对后自动建立的 ${dropped.joinToString("/")} 连接" +
-                                    "（保持仅配对，避免车机拒绝 CarPlay）",
-                            )
-                        }
-                        if (attempt == 0) {
-                            try {
-                                Thread.sleep(1_500)
-                            } catch (_: InterruptedException) {
-                                return@run
+                if (BtAudioHoldOption.enabled) {
+                    log("BT-PAIR: 「建链期不断开音频配置文件」已打开——不做配对后的断开（保持车机自建的 HFP/A2DP）")
+                } else {
+                    Bg.run("bt-pair-only") {
+                        repeat(2) { attempt ->
+                            val dropped = BtProfiles.disconnect(app, device)
+                            if (dropped.isNotEmpty()) {
+                                log(
+                                    "BT-PAIR: 已断开配对后自动建立的 ${dropped.joinToString("/")} 连接" +
+                                        "（保持仅配对，避免车机拒绝 CarPlay）",
+                                )
+                            }
+                            if (attempt == 0) {
+                                try {
+                                    Thread.sleep(1_500)
+                                } catch (_: InterruptedException) {
+                                    return@run
+                                }
                             }
                         }
                     }
@@ -2727,16 +3025,6 @@ class MainActivity : AppCompatActivity() {
         // 写入进程级缓冲（logcat + 文件 + 挂屏渲染均由 SessionController 统一处理）
         SessionController.appendLog(message)
     }
-
-    /** Shell 查询/执行（仅后台线程调用；两个诊断面板共用，勿再各写局部函数）。 */
-    private fun shExec(
-        cmd: String,
-        timeoutMs: Long = 4_000L,
-    ): SysShell.Result =
-        SysShell
-            .exec(cmd, timeoutMs)
-
-    private fun sh(cmd: String): String = shExec(cmd).output
 
     /**
      * 导出日志到「下载/CarPToCarL/」并弹窗告知位置。
@@ -2928,6 +3216,51 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 高德数据源自检。
+     *
+     * 存在的唯一理由：这套数据源的三种失败（没装高德 / 被厂商拦 bindService /
+     * 装了但没开始导航）在用户眼里长得一模一样——"没反应"。这里把结论摊开，
+     * 每秒刷新一次，用户在高德里点「开始导航」时能当场看到帧数动起来。
+     */
+    private fun showAmapDiagnoseDialog(context: Context) {
+        val padH = (20 * resources.displayMetrics.density).toInt()
+        val padV = (12 * resources.displayMetrics.density).toInt()
+        val body =
+            TextView(context).apply {
+                textSize = 13f
+                setPadding(padH, padV, padH, padV / 2)
+                setTextIsSelectable(true)
+            }
+        fun refresh() {
+            body.text = AmapNaviSource.diagnose()
+        }
+        refresh()
+        val dialog =
+            AlertDialog
+                .Builder(context)
+                .setTitle("高德数据源自检")
+                .setView(body)
+                .setPositiveButton("关闭", null)
+                .setNeutralButton("启用并检测") { _, _ ->
+                    DisplayPrefs.setAmapNaviSource(context, true)
+                    AmapNaviSource.setEnabled(context, true)
+                    refresh()
+                }.create()
+        dialog.show()
+        // 每秒刷新；对话框一关就停，不留跑不停的 Runnable。
+        val tick =
+            object : Runnable {
+                override fun run() {
+                    if (!dialog.isShowing) return
+                    refresh()
+                    mainHandler.postDelayed(this, 1_000L)
+                }
+            }
+        mainHandler.postDelayed(tick, 1_000L)
+        dialog.setOnDismissListener { mainHandler.removeCallbacks(tick) }
+    }
+
     private var snackRunnable: Runnable? = null
 
     /** 自绘 M3 Snackbar（底部反色胶囊，替代 Toast）。 */
@@ -2953,167 +3286,6 @@ class MainActivity : AppCompatActivity() {
                     .withEndAction { snackbar.visibility = View.GONE }
                     .start()
             }.also { mainHandler.postDelayed(it, durationMs) }
-    }
-
-    /**
-     * 解析 dumpsys display 中的 CarPlay 虚拟屏：返回 (displayId, 名称)。
-     * 注意 uniqueId 形如 virtual:com.android.shell,2000,CarPlayDock,36——尾数 36 是
-     * 代次计数器而非显示屏 ID；真实 ID 在 "displayId=39, uniqueId='…'" 段里。
-     */
-    private fun parseCarPlayDisplays(dump: String): List<Pair<Int, String>> =
-        Regex("displayId=(\\d+), uniqueId='[^']*CarPlay(Dock|AppHi|App|Map)")
-            .findAll(dump)
-            .map { it.groupValues[1].toInt() to "CarPlay${it.groupValues[2]}" }
-            .distinctBy { it.first }
-            .toList()
-
-    /**
-     * 启动残留虚拟屏检测。
-     *
-     * 「高级 · Shell 全局状态」面板已按用户要求从界面移除（2026-10-24），这里只保留
-     * 有实际价值的部分：上次会话异常退出遗留的 CarPlay 虚拟屏自动清理 + 英雄卡状态联动。
-     */
-    private fun detectResidualDisplays() {
-        startupCheckRunning = true
-        tickHero()
-        Bg.run("residual-scan") {
-            var residual =
-                parseCarPlayDisplays(sh("dumpsys display"))
-                    .filter { it.first !in currentSessionDisplayIds() }
-            if (residual.isNotEmpty()) {
-                log(
-                    "SHELL: 启动检测到 ${residual.size} 个残留虚拟屏: " +
-                        residual.joinToString(", ") { "${it.second}(${it.first})" },
-                )
-                // 残留屏 = 上次会话异常退出（进程被杀）：横屏覆盖的会话末复原
-                // 也没执行——一并清理，避免应用在手机侧残留横屏状态
-                runCatching {
-                    val reset =
-                        AppOrientationCompat
-                            .resetAll(applicationContext)
-                    if (reset > 0) log("ORIENTATION: 残留会话的横屏覆盖已复原 $reset 个")
-                }
-                // 先自动清理一轮（含旧版本 UserService 进程回收——其持有的屏跨进程
-                // 无法 release，只有进程回收能释放；重装 APK 后按版本复用的旧进程正是
-                // 「点清理释放 0/N」的根因，2026-10-16）。清不掉的再问用户。
-                val released = releaseDisplays(residual.map { it.first })
-                log("SHELL: 启动残留自动清理（释放 $released/${residual.size}）")
-                if (released > 0) {
-                    residual =
-                        parseCarPlayDisplays(sh("dumpsys display"))
-                            .filter { it.first !in currentSessionDisplayIds() }
-                }
-            }
-            runOnUiThread {
-                startupCheckRunning = false
-                if (residual.isNotEmpty()) {
-                    // 用户「暂不」时保留 pending，状态旁的按钮可再次发起清理
-                    pendingResidualDisplays = residual
-                    updateResidualChip()
-                    if (heroState == HeroState.IDLE) applyHeroState(HeroState.IDLE)
-                    promptResidualDisplays(residual)
-                    // 自动展开日志卡：启动清理的两条记录直接可见（卡片默认折叠）
-                    findViewById<View>(R.id.logBody).visibility = View.VISIBLE
-                    findViewById<ImageView>(R.id.logChevron)
-                        .animate()
-                        .rotation(180f)
-                        .setDuration(250L)
-                        .start()
-                } else if (heroState == HeroState.IDLE) {
-                    // 无残留：恢复「未连接」默认状态展示
-                    applyHeroState(HeroState.IDLE)
-                }
-
-                // 启动自动连接在这里续最后一次：扫描期间英雄卡显示「检查中」，
-                // 且若有残留待确认，连接流程的热点/网络弹窗会和清理弹窗抢焦点，故推迟到这里。
-                maybeAutoConnect()
-            }
-
-            // 预绑定 UserService：预热触摸注入，并触发旧版本残留进程回收（绑定回调内含
-            // reapStaleUserServices——重装 APK 后旧进程持有的虚拟屏只有进程回收能释放）。
-            // **必须晚于上方残留扫描**：回收会让旧进程的虚拟屏立即消失。
-            CarInputClient.ensure(this)
-        }
-    }
-
-    /** 当前会话持有的虚拟屏（不参与残留清理）。 */
-    private fun currentSessionDisplayIds(): Set<Int> =
-        buildSet {
-            val launcher = VirtualLauncher
-            listOf(
-                launcher.dockDisplayId,
-                launcher.appDisplayId,
-                launcher.mapDisplayId,
-                launcher.gridDisplayId,
-            ).forEach { if (it >= 0) add(it) }
-        }
-
-    /** 启动检测到残留 CarPlay 虚拟屏：询问是否立即清理（上次会话异常退出遗留）。 */
-    private fun promptResidualDisplays(residual: List<Pair<Int, String>>) {
-        if (isFinishing || isDestroyed) return
-        val names = residual.joinToString("\n") { "· ${it.second}（displayId=${it.first}）" }
-        DarkMessageDialog.show(
-            activity = this,
-            title = "检测到残留虚拟屏",
-            message =
-                "发现 ${residual.size} 个上次会话遗留的 CarPlay 虚拟屏：\n$names\n\n" +
-                    "残留屏会持续占用显示资源，并可能影响下次连接。是否立即清理？",
-            actions =
-                listOf(
-                    DarkMessageDialog.Action("暂不") {},
-                    DarkMessageDialog.Action("清理", DarkMessageDialog.Emphasis.PRIMARY) {
-                        pendingResidualDisplays = null
-                        updateResidualChip()
-                        if (heroState == HeroState.IDLE) applyHeroState(HeroState.IDLE)
-                        Bg.run("residual-cleanup") {
-                            val released = releaseDisplays(residual.map { it.first })
-                            log("SHELL: 残留虚拟屏清理完成（释放 $released/${residual.size}）")
-                            runOnUiThread {
-                                snack("已释放 $released/${residual.size} 个残留屏")
-                                if (heroState == HeroState.IDLE) applyHeroState(HeroState.IDLE)
-                            }
-                        }
-                    },
-                ),
-            onCancel = {
-                // 返回键/点外部关闭 = 暂不：保留英雄卡的「清理残留屏」入口
-                updateResidualChip()
-            },
-        )
-    }
-
-    /** 英雄卡状态旁的「清理残留屏」按钮显隐（有待清理残留时出现）。 */
-    private fun updateResidualChip() {
-        btnResidualCleanup.visibility =
-            if (pendingResidualDisplays != null) View.VISIBLE else View.GONE
-    }
-
-    /** 释放指定虚拟屏（CarInputClient 懒绑定 + 3 秒短等）。后台线程调用，返回成功数。 */
-    private fun releaseDisplays(ids: List<Int>): Int {
-        if (ids.isEmpty()) return 0
-        var svc = CarInputClient.service
-        if (svc == null) {
-            CarInputClient
-                .ensure(this)
-            val deadline = SystemClock.uptimeMillis() + 3_000L
-            while (svc == null && SystemClock.uptimeMillis() < deadline) {
-                Thread.sleep(150)
-                svc = CarInputClient.service
-            }
-        }
-        val bound = svc ?: return 0
-        ids.forEach { runCatching { bound.releaseDisplay(it) } }
-        // 未直接释放的屏极可能由旧版本 UserService 进程持有（releaseDisplay 只查本进程
-        // map，跨进程无法释放——重装 APK 后 Shizuku 不回收旧进程的已知问题）。
-        // 回收旧进程让其随进程销毁释放，再以实际扫描结果复核（进程回收是异步的）。
-        CarInputClient.reapStaleUserServices()
-        val deadline = SystemClock.uptimeMillis() + 2_000L
-        while (true) {
-            val alive = parseCarPlayDisplays(sh("dumpsys display")).map { it.first }.toSet()
-            val gone = ids.count { it !in alive }
-            if (gone >= ids.size || SystemClock.uptimeMillis() >= deadline) return gone
-            Thread.sleep(200)
-        }
     }
 
     /**

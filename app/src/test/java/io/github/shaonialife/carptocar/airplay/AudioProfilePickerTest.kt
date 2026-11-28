@@ -107,4 +107,148 @@ class AudioProfilePickerTest {
         val declared = listOf(channel(100L, "alert", pcm48k))
         assertNull(pickDeclaredFormat(declared, "   ", ordered))
     }
+
+    @Test
+    fun opusOnlyNavDefaultIsRejected() {
+        // BMW iD8 实车 /info：101/default 仅声明 bit 30（Opus 48k 单声道，0x40000000）
+        val navOrder =
+            listOf(
+                101L to pcm48k,
+                101L to (1L shl 14),
+                101L to pcm44k,
+                101L to (1L shl 10),
+                101L to aac48k,
+                101L to aac44k,
+                100L to pcm48k,
+                100L to (1L shl 14),
+                100L to pcm44k,
+                100L to (1L shl 10),
+                100L to aac48k,
+                100L to aac44k,
+            )
+        val declared = listOf(channel(101L, "default", 1L shl 30))
+        assertNull(pickDeclaredFormat(declared, "default", navOrder))
+    }
+
+    @Test
+    fun opus48kMonoSelectedOnAltAudioOnlyWhenPcmAndAacAbsent() {
+        val opus48kMono = 1L shl 30
+        val navOrder =
+            listOf(
+                101L to pcm48k,
+                101L to (1L shl 14),
+                101L to pcm44k,
+                101L to (1L shl 10),
+                101L to aac48k,
+                101L to aac44k,
+                101L to opus48kMono,
+            )
+        assertEquals(
+            101L to opus48kMono,
+            pickDeclaredFormat(listOf(channel(101L, "default", opus48kMono)), "default", navOrder),
+        )
+        // 同时声明 PCM 单声道与 Opus（奥迪 MIB3）：仍优先 PCM，不改既有车型行为
+        assertEquals(
+            101L to (1L shl 14),
+            pickDeclaredFormat(listOf(channel(101L, "default", opus48kMono or (1L shl 14))), "default", navOrder),
+        )
+    }
+
+    @Test
+    fun navBorrowIsSkippedWhenNavStreamUnavailable() {
+        val plan =
+            CarPlayResourceStreams.planAudioStep(
+                media = false,
+                navigation = true,
+                canPlayNavigationAudio = false,
+                phoneOwnsAudio = false,
+                phoneBorrowsAudio = false,
+            )
+        assertEquals(false, plan.effectiveNavigation)
+        assertNull(plan.acquirePriority)
+        assertEquals(false, plan.acquireTemporary)
+        assertEquals(false, plan.releaseBorrow)
+    }
+
+    @Test
+    fun navBorrowStillAcquiresWhenNavStreamSupported() {
+        val plan =
+            CarPlayResourceStreams.planAudioStep(
+                media = false,
+                navigation = true,
+                canPlayNavigationAudio = true,
+                phoneOwnsAudio = false,
+                phoneBorrowsAudio = false,
+            )
+        assertEquals(true, plan.effectiveNavigation)
+        assertEquals(AirPlayResourceState.PRIORITY_BACKGROUND, plan.acquirePriority)
+        assertEquals(true, plan.acquireTemporary)
+        assertEquals(false, plan.releaseBorrow)
+    }
+
+    @Test
+    fun mediaStillAcquiresEvenWhenNavStreamUnavailable() {
+        val plan =
+            CarPlayResourceStreams.planAudioStep(
+                media = true,
+                navigation = true,
+                canPlayNavigationAudio = false,
+                phoneOwnsAudio = false,
+                phoneBorrowsAudio = false,
+            )
+        assertEquals(false, plan.effectiveNavigation)
+        assertEquals(AirPlayResourceState.PRIORITY_USER, plan.acquirePriority)
+        assertEquals(false, plan.acquireTemporary)
+        assertEquals(false, plan.releaseBorrow)
+    }
+
+    @Test
+    fun mbuxExperimentBorrowsMediaWithoutChangingPriority() {
+        // B 策略：媒体从「永久 claim」改「临时借用」，优先级仍是 USER（借得到），
+        // 永久归属留车机——减少 MBUX 对永久夺走主音频的翻脸概率。
+        val plan =
+            CarPlayResourceStreams.planAudioStep(
+                media = true,
+                navigation = false,
+                canPlayNavigationAudio = false,
+                phoneOwnsAudio = false,
+                phoneBorrowsAudio = false,
+                borrowMediaAudio = true,
+            )
+        assertEquals(AirPlayResourceState.PRIORITY_USER, plan.acquirePriority)
+        assertEquals(true, plan.acquireTemporary)
+        assertEquals(true, plan.borrowMediaAudio)
+        assertEquals(false, plan.releaseBorrow) // 媒体一直在播就不归还
+    }
+
+    @Test
+    fun defaultMediaStillClaimsPermanently() {
+        // 默认（OFF）行为必须与加开关前一致：媒体 USER 优先级 + 永久 claim。
+        val plan =
+            CarPlayResourceStreams.planAudioStep(
+                media = true,
+                navigation = false,
+                canPlayNavigationAudio = false,
+                phoneOwnsAudio = false,
+                phoneBorrowsAudio = false,
+            )
+        assertEquals(AirPlayResourceState.PRIORITY_USER, plan.acquirePriority)
+        assertEquals(false, plan.acquireTemporary)
+        assertEquals(false, plan.borrowMediaAudio)
+    }
+
+    @Test
+    fun existingNavBorrowIsReleasedIfNavStreamBecomesUnavailable() {
+        val plan =
+            CarPlayResourceStreams.planAudioStep(
+                media = false,
+                navigation = true,
+                canPlayNavigationAudio = false,
+                phoneOwnsAudio = true,
+                phoneBorrowsAudio = true,
+            )
+        assertEquals(false, plan.effectiveNavigation)
+        assertNull(plan.acquirePriority)
+        assertEquals(true, plan.releaseBorrow)
+    }
 }

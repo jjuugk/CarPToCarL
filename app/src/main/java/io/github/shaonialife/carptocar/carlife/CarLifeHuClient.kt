@@ -1,5 +1,9 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.media.NavigationDisplay
+import io.github.shaonialife.carptocar.media.NavigationIcon
+import io.github.shaonialife.carptocar.util.LogThrottle
+import io.github.shaonialife.carptocar.video.H264Sps
 import java.io.DataInputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -7,7 +11,6 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import io.github.shaonialife.carptocar.util.LogThrottle
 
 /**
  * 本机 CarLife **车机端（HU）** 客户端。
@@ -81,6 +84,20 @@ class CarLifeHuClient(
     private val onMediaInfo: (info: CarLifeMediaInfo) -> Unit = {},
     /** 收到媒体播放进度（0x10036，ms，约每秒一条）。 */
     private val onMediaProgress: (progressMs: Int) -> Unit = {},
+    /**
+     * 收到手机端导航诱导信息（0x10030 / `CarlifeNaviNextTurnInfo`）。
+     *
+     * 导航开始/结束/每条诱导都会走这里。解析函数自己吞异常，畸形包不会拆链。
+     */
+    private val onNaviNextTurn: (info: CarLifeNaviNextTurn) -> Unit = {},
+    private val navigationNowPlayingEnabled: () -> Boolean = { false },
+    /**
+     * 控制通道意外断开（EOF/reset，非我们主动 [stop]）。
+     *
+     * 上层据此同步补发 iAP2 0x5201 清除帧，让车机立刻结束 HUD 引导；
+     * 不再只停心跳等 DiPlay 的 30s 陈旧兜底（会留下额外 HUD 残留）。
+     */
+    private val onEngineDisconnected: () -> Unit = {},
     /**
      * 引擎是否处于**语音会话**（`语音(4)` 模块从 0 变非 0，以及反向）。
      *
@@ -206,6 +223,39 @@ class CarLifeHuClient(
     @Volatile
     private var touchOut: OutputStream? = null
 
+    /** AMcar 车机麦桥：9242 的独立写通道（默认不开，行为与改造前一致）。 */
+    @Volatile
+    private var micSocket: java.net.Socket? = null
+
+    @Volatile
+    private var micOut: OutputStream? = null
+
+    /** 打开（或复用）9242 写通道，返回 OutputStream 给有界写回器。 */
+    @Synchronized
+    fun openMicOutput(): OutputStream? {
+        micOut?.let { return it }
+        if (!running.get()) return null
+        val socket =
+            runCatching { openPortSocket(CarLifeProtocol.PORT_VR) }
+                .onFailure { log("CARLIFE-VOICE: 9242 写通道连接失败 - ${it.message}") }
+                .getOrNull() ?: return null
+        micSocket = socket
+        micOut =
+            runCatching { socket.getOutputStream() }
+                .onFailure { runCatching { socket.close() } }
+                .getOrNull()
+        return micOut
+    }
+
+    /** 关闭 9242 写通道；不碰读通道与其他端口。 */
+    @Synchronized
+    fun closeMicOutput() {
+        runCatching { micOut?.close() }
+        runCatching { micSocket?.close() }
+        micOut = null
+        micSocket = null
+    }
+
     @Volatile
     private var lastTouchReconnectAt = 0L
 
@@ -218,6 +268,10 @@ class CarLifeHuClient(
      */
     private val progressLog = LogThrottle(10_000L)
     private val emptyMediaLog = LogThrottle(5_000L)
+    /** 导航诱导每秒多拍，日志限流 10 秒一行；回调本身不受限流影响。 */
+    private val naviLog = LogThrottle(10_000L)
+    private val hudSubscription = CarLifeHudSubscription(::send)
+    internal val navigationDisplay = NavigationDisplay()
 
     /** 命令帧写锁：心跳线程、握手线程与视频看门狗会并发下发，必须串行写同一条 socket。 */
     private val writeLock = Any()
@@ -428,6 +482,10 @@ class CarLifeHuClient(
     /** 已记录过的未处理控制消息 id（避免刷屏）。 */
     private val unknownLogged = HashSet<Int>()
 
+    /** 引擎请求/结束使用车机麦克风（0x10024 / 0x10023）。默认无消费者，行为与改造前一致。 */
+    @Volatile
+    var onCarMicRequest: ((Boolean) -> Unit)? = null
+
     /** 「引擎要求内容加密」这轮是否已经报过（每轮一条，见 [CarLifeProtocol.MD_ENCRYPT_SETUP]）。 */
     private val encryptSetupLogged = AtomicBoolean(false)
 
@@ -566,6 +624,7 @@ class CarLifeHuClient(
 
     fun stop() {
         running.set(false)
+        navigationDisplay.clear()
         touchLock.lock()
         try {
             touchQueue.clear()
@@ -614,6 +673,15 @@ class CarLifeHuClient(
      *   引擎消费不过来时自动合并，不做无意义的排队；
      * - 队列总长有上限，超了从最老的 MOVE 开始丢，仍保留 DOWN/UP。
      */
+    /**
+     * touch 队列里的「裸帧」事件：`[0]=serviceType`，`[1]=payload`。
+     *
+     * 硬键 0x68008 与触摸同属 touch 通道（9340），必须走同一条 carlife-touch 线程串行写，
+     * 否则会与触摸帧并发写坏同一个 OutputStream。这里用单独的队列，在 worker 里优先取。
+     */
+    private data class RawTouchFrame(val serviceType: Int, val payload: ByteArray)
+    private val rawTouchQueue = ArrayDeque<RawTouchFrame>()
+
     private val touchQueue = ArrayDeque<IntArray>()
 
     private val touchLock = java.util.concurrent.locks.ReentrantLock()
@@ -659,6 +727,26 @@ class CarLifeHuClient(
         }
     }
 
+    /**
+     * 把一条裸报文入队到 touch 通道（硬键 0x68008 专用）。
+     *
+     * 与 [enqueueTouch] 同一把锁、同一条 worker，保证和触摸帧串行写出、不会写坏帧。
+     * 队列上限小、满了丢最旧——旋钮快转时丢几格硬键远好过堵住整个 touch 通道。
+     */
+    private fun enqueueRawTouch(serviceType: Int, payload: ByteArray): Boolean {
+        if (!running.get()) return false
+        touchLock.lock()
+        try {
+            if (!running.get()) return false
+            if (rawTouchQueue.size >= TOUCH_QUEUE_MAX) rawTouchQueue.removeFirst()
+            rawTouchQueue.addLast(RawTouchFrame(serviceType, payload))
+            touchReady.signalAll()
+        } finally {
+            touchLock.unlock()
+        }
+        return true
+    }
+
     /** 是不是「可合并的移动事件」：单点 MOVE，或复合动作里的 ACTION_MOVE。 */
     private fun isMoveEvent(
         serviceType: Int,
@@ -672,10 +760,18 @@ class CarLifeHuClient(
         val worker = Thread({
             while (running.get()) {
                 var event: IntArray? = null
+                var raw: RawTouchFrame? = null
                 touchLock.lock()
                 try {
-                    if (touchQueue.isEmpty()) touchReady.await(400, java.util.concurrent.TimeUnit.MILLISECONDS)
-                    if (touchQueue.isNotEmpty()) event = touchQueue.removeFirst()
+                    // 硬键裸帧优先：它是一次性的语义事件，排在连续 MOVE 后面会被队列上限丢掉。
+                    if (touchQueue.isEmpty() && rawTouchQueue.isEmpty()) {
+                        touchReady.await(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                    if (rawTouchQueue.isNotEmpty()) {
+                        raw = rawTouchQueue.removeFirst()
+                    } else if (touchQueue.isNotEmpty()) {
+                        event = touchQueue.removeFirst()
+                    }
                 } catch (_: InterruptedException) {
                     Thread.currentThread().interrupt()
                     break
@@ -683,7 +779,11 @@ class CarLifeHuClient(
                     touchLock.unlock()
                 }
                 if (!running.get()) break
-                if (event != null) sendTouch(event[0], event[1], event[2], event[3])
+                if (raw != null) {
+                    sendRawTouchFrame(raw.serviceType, raw.payload)
+                } else if (event != null) {
+                    sendTouch(event[0], event[1], event[2], event[3])
+                }
             }
         }, "carlife-touch").apply {
             isDaemon = true
@@ -722,6 +822,24 @@ class CarLifeHuClient(
         touchWriteFailures++
         if (touchWriteFailures == 1 || touchWriteFailures % 50 == 0) {
             log("CARLIFE: 触摸写入失败 $touchWriteFailures 次（通道可能已断）")
+        }
+    }
+
+    /**
+     * 在 touch worker 线程里写一条裸控制帧（硬键 0x68008）。
+     *
+     * 帧格式与 [sendTouch] 相同（packCommand 的 8B 头），只是负载由调用方给。
+     * 重连策略照抄 [sendTouch]——touch 通道断了就强制重连一次。
+     */
+    private fun sendRawTouchFrame(serviceType: Int, payload: ByteArray) {
+        val frame = CarLifeProtocol.packCommand(serviceType, payload)
+        val current = touchOut ?: reopenTouch()
+        if (current != null && writeTouchBytes(current, frame)) return
+        val reopened = reopenTouch(force = true)
+        if (reopened != null && writeTouchBytes(reopened, frame)) return
+        touchWriteFailures++
+        if (touchWriteFailures == 1 || touchWriteFailures % 50 == 0) {
+            log("CARLIFE: 硬键写入 touch 通道失败 $touchWriteFailures 次")
         }
     }
 
@@ -823,7 +941,11 @@ class CarLifeHuClient(
         } catch (error: Exception) {
             if (running.get()) log("CARLIFE: 控制通道断开 - ${error.message}")
         } finally {
+            // 先判断再 stop()：主动 stop() 时 running 已 false，不能再回调上层清 HUD，
+            // 否则正常会话退役也会被当成「引擎断开」，把车机导航误清。
+            val unexpected = running.get()
             stop()
+            if (unexpected) runCatching { onEngineDisconnected() }
         }
     }
 
@@ -899,6 +1021,16 @@ class CarLifeHuClient(
                 }.apply { isDaemon = true }.start()
             }
 
+            CarLifeProtocol.MD_MIC_RECOGNITION, CarLifeProtocol.MD_MIC_END -> {
+                // 小爱用「车机麦克风」时才会发；上层默认没有消费者，这里只记一行。
+                val active = serviceType == CarLifeProtocol.MD_MIC_RECOGNITION
+                log(
+                    "CARLIFE-VOICE: 识别状态 active=$active（AMcar 车机麦桥" +
+                        if (onCarMicRequest == null) "未启用，仅上报）" else "已接线）",
+                )
+                onCarMicRequest?.invoke(active)
+            }
+
             CarLifeProtocol.MD_MODULE_STATUS -> {
                 val modules = CarLifeProtocol.parseModuleStatus(payload)
                 if (modules.isEmpty()) return
@@ -923,7 +1055,7 @@ class CarLifeHuClient(
                     if (vr != null && before[CarLifeProtocol.Module.VR] != vr.second) {
                         log(
                             if (vr.second == 0) {
-                                "CARLIFE: 语音模块=0——引擎当前没有语音会话（发了 0x21 却一直看到这行，说明 0x68008 被判无效）"
+                                "CARLIFE: 语音模块=0——引擎当前没有语音会话（连接初期也会出现；若刚发过 0x21 仍未翻 1，才说明硬键被引擎判无效）"
                             } else {
                                 "CARLIFE: 语音模块=${vr.second}——引擎已进入语音态（0x68008 0x21 生效）"
                             },
@@ -936,10 +1068,14 @@ class CarLifeHuClient(
                         onVoiceSession(voiceNow)
                     }
                 }
-                if (modules.any { it.second == 0 }) {
+                // module 4（语音）/ 6（麦克风）上报 0 是「当前没有语音会话 / 用手机麦」的
+                // 真实状态，不能再回 98344 把它强行置 1——那等于压着引擎的语音态。
+                // 对齐 AuDiCar CarLifeVoiceProtocol.modulesToEnable()，其余模块不变。
+                val toEnable = CarLifeProtocol.modulesToEnable(modules)
+                if (toEnable.isNotEmpty()) {
                     send(
                         CarLifeProtocol.HU_MODULE_CONTROL,
-                        CarLifeProtocol.moduleControl(modules.map { it.first }),
+                        CarLifeProtocol.moduleControl(toEnable),
                     )
                 }
             }
@@ -1020,6 +1156,41 @@ class CarLifeHuClient(
                     if (progressLog.allow("media-progress")) {
                         log("CARLIFE: 媒体进度 ${progress}ms（同类提示 10 秒最多一行）")
                     }
+                }
+            }
+
+            CarLifeHudProtocol.SUBSCRIBE_DONE -> {
+                hudSubscription.receive(payload)
+            }
+
+            CarLifeProtocol.MD_NAVI_NEXT_TURN -> {
+                if (navigationNowPlayingEnabled()) {
+                    val turn = CarLifeHudProtocol.turn(payload)
+                    if (turn != null) {
+                        val request = synchronized(navigationDisplay) {
+                            if (running.get() && navigationNowPlayingEnabled()) navigationDisplay.receive(turn) else null
+                        }
+                        if (request != null) NavigationIcon.prepare(navigationDisplay, request)
+                    }
+                }
+                // 手机导航诱导（转向/路名/距离）。只在第一条与解析失败时限流打日志：
+                // 诱导每秒多拍，逐条刷会把 0x10035 歌名和握手日志全挤掉。
+                val info = CarLifeNaviGuide.parse(payload)
+                if (info == null) {
+                    if (naviLog.allow("next-turn-parse")) {
+                        val head = payload.take(32).joinToString(" ") { "%02x".format(it) }
+                        log("CARLIFE: 导航诱导解析失败（${payload.size}B）head=$head（10 秒最多一行）")
+                    }
+                } else {
+                    if (naviLog.allow("next-turn")) {
+                        log(
+                            "CARLIFE: 导航诱导 action=${info.action}" +
+                                " raw=${info.rawNextTurn} → ${CarLifeNaviGuide.label(info.nextTurn)}" +
+                                " icon=${info.nextTurn} road=${info.roadName}" +
+                                " remain=${info.remainDistance}m total=${info.totalDistance}m（10 秒最多一行）",
+                        )
+                    }
+                    onNaviNextTurn(info)
                 }
             }
 
@@ -1470,15 +1641,105 @@ class CarLifeHuClient(
                     CarLifeProtocol.HardKey.VR_START ->
                         "（语音识别开始）→ CarLife+ 应起小度；等它的「引擎模块状态 …语音=1」确认"
                     CarLifeProtocol.HardKey.VR_STOP -> "（语音识别结束）"
+                    CarLifeProtocol.HardKey.KNOB_CLOCKWISE -> "（旋钮顺时针）→ 待引擎焦点下一项"
+                    CarLifeProtocol.HardKey.KNOB_ANTI_CLOCKWISE -> "（旋钮逆时针）→ 待引擎焦点上一项"
+                    CarLifeProtocol.HardKey.KNOB_OK -> "（旋钮按下）→ 待引擎确认当前项"
+                    CarLifeProtocol.HardKey.KNOB_BACK -> "（返回）"
                     else -> ""
                 },
-            ) + if (ok) "" else " —— 命令通道不可用，未送达",
+            ) + " " + focusSnapshot() + if (ok) "" else " —— 命令通道不可用，未送达",
+        )
+        return ok
+    }
+
+    /**
+     * 硬键发送时刻的引擎焦点快照（旋钮 debug 判据，2026-11-28）。
+     *
+     * 开源 CarLife 车机端实证：旋钮/硬键只有在「CarLife 持有音频焦点」时才被引擎处理
+     * （车机侧 `isHoldingAudioFocus` 门 + 手机侧 `MultiScreenManager.isRemoteAlive()` 门）。
+     * 我们这台车机是自己的引擎投屏，焦点状态就落在 65574 的 `MUSIC(3)` 模块里。
+     * 把这行打进硬键日志，实车就能区分两种失败：
+     * - `音乐焦点=0` → 引擎根本不在音乐态，硬键被焦点门挡掉属预期，先让 CarLife+ 开始播放；
+     * - `音乐焦点=1` 且连按 20（按下）也不动 → 才指向 `isRemoteAlive()` 门没置位。
+     *
+     * 不缓存、不推断，只读最近一次 65574 上报；连接初期没有上报时如实显示 `-`。
+     */
+    private fun focusSnapshot(): String {
+        val modules = lastModuleStatus ?: return "[引擎焦点: 无上报]"
+        val music = modules.firstOrNull { it.first == CarLifeProtocol.Module.MUSIC }?.second
+        val vr = modules.firstOrNull { it.first == CarLifeProtocol.Module.VR }?.second
+        return "[引擎焦点: 音乐=${music?.toString() ?: "-"} 语音=${vr?.toString() ?: "-"}" +
+            " · 音乐=1 才有焦点处理旋钮]"
+    }
+
+    /**
+     * 旋钮硬键专用：把 `0x68008` 写进 **touch 通道（9340）**而非 command 通道（7240）。
+     *
+     * 为什么必须走 touch 通道（2026-11-28 日志定谳）：开源 Apollo `CarLife-Android-Vehicle`
+     * 的 `TouchListenerManager.sendHardKeyCodeEvent()` 收尾是
+     * `ConnectManager.writeCarlifeTouchMessage(command)`——硬键与触摸同属 touch 通道，
+     * 端口 9340/9300。我们此前把 6/7/20 写进 command 通道，socket 写成功（日志「已送达」）
+     * 但引擎的 touch 消息分发根本不看那条 socket，于是焦点毫无反应。
+     *
+     * 与 [sendHardKeyCode] 分开、不动它，是为了不影响已验证的语音/媒体键路径；
+     * 复用同一条 carlife-touch worker 串行写出，避免与触摸帧并发写坏帧。
+     *
+     * @return 是否成功入队到 touch 通道（写入结果由 worker 线程记录）
+     */
+    fun sendKnobHardKeyOnTouch(keycode: Int): Boolean {
+        if (!running.get()) return false
+        val payload = CarLifeProtocol.carHardKeyCode(keycode)
+        val ok = enqueueRawTouch(CarLifeProtocol.TOUCH_CAR_HARD_KEY_CODE, payload)
+        log(
+            "CARLIFE: 旋钮硬键 0x%02X → touch 通道入队 %s %s".format(
+                keycode,
+                if (ok) "成功" else "失败（未连接）",
+                focusSnapshot(),
+            ),
+        )
+        return ok
+    }
+
+    /**
+     * 唤起 CarLife+ 语音（小度）：`MSG_CMD_HU_VOICE_CONTROL (0x10066)`。
+     *
+     * 与 [sendHardKeyCode] 的区别见 [CarLifeProtocol.HU_VOICE_CONTROL] 的注释：
+     * 硬键 `0x21` 这台车机（CarLife+ 8.8.5）**完全不处理**，语音控制是另一条消息。
+     *
+     * 判据仍然是引擎自己的 `65574`：真的起了识别才会报 `语音=1`。这里打 `已送达`
+     * 只代表 socket 写成功，**不代表引擎执行了**——日志里必须往下一行找 `语音=1`。
+     */
+    fun sendVoiceControl(command: Int, opt: Int): Boolean {
+        if (!running.get()) return false
+        val ok = send(CarLifeProtocol.HU_VOICE_CONTROL, CarLifeProtocol.voiceControlRequest(command, opt))
+        log(
+            "CARLIFE: 语音控制 0x10066 command=$command opt=$opt " +
+                (if (ok) "已送达（等引擎「语音=1」确认）" else "未送达——控制通道不可用"),
         )
         return ok
     }
 
     /** 下发 `MSG_CMD_PAUSE_MEDIA (0x1800E)` 兼容暂停指令（配合硬键 `MEDIA_STOP` 兜底）。 */
     fun sendPauseMedia(): Boolean = if (running.get()) send(CarLifeProtocol.HU_PAUSE_MEDIA, ByteArray(0)) else false
+
+    /**
+     * 把 CarPlay 车机下发的昼夜状态送进手机 CarLife+ 引擎（0x18078）。
+     *
+     * 载荷 protobuf `CarlifeThemeChange{ themeModes }`：日间=0 / 夜间=1，
+     * 由引擎在自己的进程里切换导航/UI 配色。返回报文是否写出成功；
+     * 命令通道未握手时直接 false，调用方可据此判「引擎不在线」。
+     */
+    fun sendThemeChange(night: Boolean): Boolean {
+        if (!running.get()) return false
+        val mode = if (night) CarLifeProtocol.MODE_NIGHT else CarLifeProtocol.MODE_DAY
+        val ok = send(CarLifeProtocol.HU_THEME_CHANGE, CarLifeProtocol.themeChange(mode))
+        log(
+            "CARLIFE: 主题切换 0x18078 themeModes=$mode" +
+                "（${if (night) "夜间" else "日间"}）" +
+                if (ok) "" else " —— 命令通道不可用，未送达",
+        )
+        return ok
+    }
 
     /**
      * 只重发 98311 编码初始化（**不碰** 98386）。
@@ -2049,6 +2310,9 @@ class CarLifeHuClient(
                 Thread.sleep(1000)
                 if (!running.get()) return
                 send(CarLifeProtocol.HEARTBEAT, ByteArray(0))
+                if (versionMatched) {
+                    hudSubscription.tick(android.os.SystemClock.uptimeMillis())
+                }
             }
         } catch (error: Exception) {
             if (running.get()) log("CARLIFE: 心跳中止 - ${error.message}")
@@ -2104,6 +2368,7 @@ class CarLifeHuClient(
         sockets.clear()
         cmdOut = null
         touchOut = null
+        closeMicOutput()
     }
 
     private fun startReader(name: String, body: () -> Unit) {
@@ -2266,14 +2531,20 @@ class CarLifeHuClient(
         private const val TOUCH_RECONNECT_COOLDOWN_MS = 1_000L
         private const val TOUCH_FORCE_RETRY_MIN_MS = 200L
 
-        private val PORTS = intArrayOf(
-            CarLifeProtocol.PORT_CMD,
-            CarLifeProtocol.PORT_VIDEO,
-            CarLifeProtocol.PORT_MEDIA,
-            CarLifeProtocol.PORT_TTS,
-            CarLifeProtocol.PORT_VR,
-            CarLifeProtocol.PORT_TOUCH,
-            CarLifeProtocol.PORT_DATA,
-        )
+        // 端口清单固定为全量：**不要**因为「用不到某一路」就少连一个端口。
+        // 2026-11-19 的教训——「只推音乐」档曾试过不连 9241，结果引擎照样接受 98311、
+        // 回「启动推流」，却一直 0 帧；会话是多端口一起认的，缺一个就有被判定「不完整」
+        // 的风险。要屏蔽播报，就在回调里丢掉它的 PCM（见 CarLifeHijack 的 directAudio），
+        // 而不是不接这条连接。
+        private val PORTS =
+            intArrayOf(
+                CarLifeProtocol.PORT_CMD,
+                CarLifeProtocol.PORT_VIDEO,
+                CarLifeProtocol.PORT_MEDIA,
+                CarLifeProtocol.PORT_TTS,
+                CarLifeProtocol.PORT_VR,
+                CarLifeProtocol.PORT_TOUCH,
+                CarLifeProtocol.PORT_DATA,
+            )
     }
 }

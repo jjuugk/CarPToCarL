@@ -5,7 +5,6 @@ import android.media.AudioFormat
 import android.media.AudioPlaybackCaptureConfiguration
 import android.media.AudioRecord
 import android.media.projection.MediaProjection
-import android.os.Debug
 import io.github.shaonialife.carptocar.airplay.AirPlayCrypto
 import io.github.shaonialife.carptocar.airplay.TimingServer
 import java.io.IOException
@@ -31,16 +30,27 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    对照 catplay `payload_type = stream_type`）、
  *    SSRC=0（catplay 同款）、timestamp = 累计样本帧数、seq 逐包递增
  *  - **首个音频包置 Marker 位**（规范：RECORD/FLUSH 之后的首包要打标记，接收端据此
- *    切分播放边界；catplay 恒 false，但我们的会话是「RECORD 之后才加入音频流」，
- *    首包标记能帮接收端重新对齐）
+ *    切分播放边界）
  *
  * 旁路：
  *  - **同步包**：[AudioSyncPacket] 每 1 秒发往该流的 `controlPort`，建立 RTP↔NTP 锚点。
  *    （缺了它接收端只能「按到达时刻猜」，严格的实现干脆不排播——2026-10-20 实测）
  *
- * 采集：`AudioPlaybackCapture`（Android 10+）捕获手机端其他应用播放的媒体/导航音频
- * （需要 MediaProjection——与镜像模式的同一授权）。每包 [SAMPLES_PER_PACKET] 样本帧
- * （48000Hz 立体声 16bit = 2048B 负载，总包 ~2084B，不超接收端 4096B 收包缓冲）。
+ * ## 只有一条出帧路径：直通
+ *
+ * PCM 到齐一帧（[SAMPLES_PER_PACKET] 样本）就封包发走，**没有混音器、没有定拍泵、
+ * 没有空载补静音**。1.2.71 之前有两套：混音泵（定拍 + 双路相加 + duck + 水位裁剪 +
+ * 补静音）与直通。那层“智能”本身成了变量——音乐听起来不对时，定拍、补帧、duck、
+ * 水位任何一环出问题都和引擎给的 PCM 混在一起看不出来。1.2.72 把混音层整体删掉，
+ * 只留直通：谁给的 PCM 就是什么，RTP 时间戳逐包推进。
+ *
+ * 两个入口共用这条路径：
+ *  - [startPassthrough]：外部注入（CarLife 引擎的裸 PCM，见 [feedPcm]）；
+ *  - [start]：`AudioPlaybackCapture` 采集本机播放（普通投屏，需要 MediaProjection）。
+ *    采集是阻塞式 `read`，天然按实时速率来，不需要泵来定拍。
+ *
+ * 代价（刻意的取舍）：源头不推 PCM 就不发包，车机 jitter buffer 会排空，恢复瞬间
+ * 可能“卡一下”。补静音帧正是被删掉的那部分，不再有。
  */
 class AudioSender(
     private val host: String,
@@ -65,7 +75,27 @@ class AudioSender(
      * 发一个 [AudioSyncPacket] 建立 RTP↔NTP 锚点；0 = 车机没给（旧车机），只发音频。
      */
     private val controlPort: Int = 0,
-) {
+    /**
+     * 该流的声道数（1 = 单声道，2 = 立体声）。
+     *
+     * 必须与 SETUP 里声明的格式位一致：`101 AltAudio/default` 上奥迪只给**单声道** PCM
+     * （bit14/bit10），发立体声负载过去会被解成噪声或干脆不响。媒体流仍是立体声。
+     */
+    private val channelCount: Int = CHANNELS,
+    /**
+     * 是否媒体流。**只有媒体流**启用队列治理的静音关流与欠载加深；导航流有大段空白，
+     * 按静音断流会把播报切断（见 [AudioQueueGovernor] 类注释）。默认 true 保持既有构造
+     * 点（媒体流）与单测的行为不变；导航流在 SessionController 里显式传 false。
+     */
+    private val isMedia: Boolean = true,
+    /**
+     * 队列治理开关（默认关）。**关掉时 [writePcm] 走原来的同步直发，字节与时间轴完全不变**；
+     * 打开后才启用单写者泵线程 + 分帧队列 + 三态治理。由 [AudioQueueOption] 在会话起步时读取。
+     */
+    private val queueGovernorEnabled: Boolean = false,
+    /** 单调时钟源（纳秒，仅用于静音长停顿后对齐 RTP 时间轴，单测可注入）。 */
+    private val nowNanos: () -> Long = { System.nanoTime() },
+) : AudioSink {
     companion object {
         const val CHANNELS = 2
 
@@ -86,33 +116,38 @@ class AudioSender(
         /** 「音频链路体检」节拍（30 秒一行；窗口太短会被单帧抖动带偏）。 */
         private const val HEALTH_INTERVAL_MILLIS = 30_000L
 
-        /**
-         * 「多久没有真实 PCM 就算空转」的阈值。
-         *
-         * 定拍泵始终按实时速率出帧（欠载补静音），所以它现在只用于日志语义；
-         * 留 300ms 是为了保留「引擎报停 → 立即补帧」那套诊断文案的原始含义。
-         */
-        private const val IDLE_FILL_AFTER_MILLIS = 300L
-
-        /**
-         * 混音泵单拍超过这个时长就打一条「停拍归因」。
-         *
-         * 正常一拍 = 一帧 352 样本 ≈ 7.33ms，park 会被钳到 20ms。100ms 是十倍余量，
-         * 不会把正常的调度抖动也记下来；而实车那次停摆是 1400ms，远超阈值。
-         */
-        private const val STALL_REPORT_NANOS = 100_000_000L
-
-        /** 两次「停拍归因」之间的最小间隔（避免连续停摆时把日志刷爆）。 */
-        private const val STALL_REPORT_GAP_NANOS = 300_000_000L
-
         /** 两次「缓冲满丢包」日志之间的最小间隔（5 秒；拥塞时别刷屏）。 */
         private const val DROP_FULL_LOG_GAP_NANOS = 5_000_000_000L
 
-        /** 每次会话最多报这么多条「停拍归因」。 */
-        private const val STALL_REPORT_LIMIT = 40
+        /** 直通发包静默停顿超过此阈值（250ms）后再续播时，按实际流逝时间推进 RTP 时间轴并重置 Marker。 */
+        internal const val SILENCE_GAP_REALIGN_NANOS = 250_000_000L
+
+        /** 静音时间轴补齐上限（24h），防止异常时钟跳变导致溢出。 */
+        private const val MAX_SILENCE_GAP_MILLIS = 86_400_000L
 
         /** 一次 `sendSyncOnce` 内最多尝试次数（ICMP 端口不可达时就地补发一次）。 */
         private const val SYNC_SEND_ATTEMPTS = 2
+
+        /**
+         * 一包音频的最大尝试次数（首发 + 重开数据口后补发一次）。
+         *
+         * 2026-11-21 现场（奥迪 MIB3 + 荣耀 Magic7 Pro）：三次 `Message too long`
+         * （内核 `EMSGSIZE`）分别落在 17:17:14 / 17:27:14 / 17:37:14，**间隔恰好 600 秒**，
+         * 而那一刻 WiFi 心跳一条事件都没有、视频帧照发（写入 p95=2ms）。说明链路没断，
+         * 只是**这一刻内核认为这条路放不下这个包**（PCM 包 1444B，加 IP/UDP 头 1472B，
+         * 离 1500 MTU 只剩 28 字节）。这类一过性错误重开数据口就能继续，
+         * 旧实现却当场 `stop()` 把整条音频通路拆了。
+         */
+        private const val SEND_ATTEMPTS = 2
+
+        /**
+         * 连续多少次「所有尝试都失败」才放弃这条数据口。
+         *
+         * 单次失败一律按丢包处理（音频是实时流，丢一包无害）；连续 3 包（≈24ms）都发不出去
+         * 才是真的没了。放弃后交给 [io.github.shaonialife.carptocar.SessionController]
+         * 的音频自愈去重建整条流——那是唯一能恢复的路径。
+         */
+        private const val SEND_FAILURES_BEFORE_STOP = 3
 
         /**
          * 是否是「车机 controlPort 没监听」引起的 ICMP 端口不可达。
@@ -136,6 +171,16 @@ class AudioSender(
         /** 静音前媒体音量的持久化键（进程被杀也不丢恢复目标）。 */
         private const val KEY_SAVED_VOLUME = "audio_saved_media_volume"
 
+        /** 队列溢出日志节流（2 秒一条，避免欠载时刷屏）。 */
+        private const val QUEUE_OVERFLOW_LOG_GAP_NANOS = 2_000_000_000L
+
+        /** 泵线程空闲等待（有 notify 唤醒，超时只是兜底）。 */
+        private const val PUMP_IDLE_WAIT_MILLIS = 200L
+
+        /** 软配额之上的硬缓冲余量（帧）：媒体 6 / 导航 10，吸收 GC 造成的瞬时落后。 */
+        private const val MEDIA_HARD_EXTRA_FRAMES = 6
+        private const val NAV_HARD_EXTRA_FRAMES = 10
+
         /** 小端 s16 → 大端 s16（每两字节换序）。CarPlay 线格式要求大端样本。 */
         fun bigEndianS16(source: ByteArray): ByteArray {
             val out = source.copyOf()
@@ -154,14 +199,15 @@ class AudioSender(
 
     /** stop() 幂等闸门（多条收尾路径都会调 stop）。 */
     private val stopped = AtomicBoolean(false)
+
     /**
      * 数据口 6000 的发送通道。
      *
      * 2026-11-17 从阻塞式 `DatagramSocket.send()` 换成**非阻塞** `DatagramChannel`：
      * 车机暂停/掉网时内核发送缓冲填满，`DatagramSocket.send()` 会一直阻塞在 sendto
      * （11:00:12 日志「发包 1138ms / 本线程 CPU +10ms」——墙钟走了 1.1 秒但线程几乎没耗 CPU，
-     * 只可能是阻塞在内核，不是编码）。一个 send 卡住就把整个定拍泵线程拖住，后面所有帧
-     * 挤在一起补，表现为「声音卡顿/choppy」。
+     * 只可能是阻塞在内核，不是编码）。一个 send 卡住就把调用线程拖住（直通模式下就是
+     * 引擎的读线程），后面所有帧挤在一起补，表现为「声音卡顿/choppy」。
      *
      * 非阻塞模式下 send 返回 0（缓冲满）时**丢掉这一包**即可：音频是实时流，晚到的一包
      * 毫无意义，丢掉反而保住后续帧的节拍。车机恢复消费后自然续发，无需重建会话。
@@ -201,6 +247,8 @@ class AudioSender(
 
     /** AAC-LC 编码器（仅 [AudioCodec.AAC_LC] 时创建）。 */
     private var aacEncoder: AacLcEncoder? = null
+    /** Opus 编码器（仅 [AudioCodec.OPUS] 时创建）。 */
+    private var opusEncoder: OpusEncoder? = null
 
     /**
      * RTP 游标（原本是采集循环里的局部变量）。提到字段上是因为**同步包线程**要读
@@ -215,15 +263,28 @@ class AudioSender(
     /** 首个音频包标记（打完就清）；AAC 自检只跑一次。 */
     private var markerPending = true
     private var selfChecked = false
+    private var lastPacketAtNanos = 0L
 
-    /** 每包/每帧对应的 PCM 字节数（PCM 通路=一包的负载；AAC 通路=一帧的输入）。 */
+    /** 一包负载字节数（按本流声道数：立体声 1408B / 单声道 704B）。 */
+    private val packetBytes: Int = SAMPLES_PER_PACKET * channelCount * 2
+
+    /** 每包/每帧对应的 PCM 字节数（PCM=一包负载；AAC=1024 采样；Opus=960 采样）。 */
     private val framePcmBytes: Int
-        get() = if (codec == AudioCodec.AAC_LC) AacLcEncoder.pcmBytes(CHANNELS) else PACKET_BYTES
+        get() =
+            when (codec) {
+                AudioCodec.AAC_LC -> AacLcEncoder.pcmBytes(channelCount)
+                AudioCodec.OPUS -> OpusEncoder.pcmBytes(channelCount)
+                AudioCodec.PCM -> packetBytes
+            }
 
-    /** 每包推进的样本数（AAC 一帧 1024，PCM 一包 352）。 */
+    /** 每包推进的样本数（AAC=1024，Opus=960，PCM=352）。 */
     private val samplesPerPacket: Long
-        get() = if (codec == AudioCodec.AAC_LC) AacLcEncoder.FRAME_SAMPLES.toLong() else SAMPLES_PER_PACKET.toLong()
-
+        get() =
+            when (codec) {
+                AudioCodec.AAC_LC -> AacLcEncoder.FRAME_SAMPLES.toLong()
+                AudioCodec.OPUS -> OpusEncoder.FRAME_SAMPLES.toLong()
+                AudioCodec.PCM -> SAMPLES_PER_PACKET.toLong()
+            }
     /**
      * RTP SSRC：固定 0（catplay `prepare_header` 在真车上即用 0；DiPlay 收端不校验）。
      * 2026-10-17 实测：此前用随机值，奥迪接收端无声音——部分车机按 SSRC 关联 SETUP
@@ -234,6 +295,13 @@ class AudioSender(
     /** 采集+推流统计（日志限流用）。 */
     private var packetsSent = 0L
     private var bytesSent = 0L
+
+    /** 有非零样本的 PCM 包数（连接阶段卡片用；AAC 通路不统计，保持 0）。 */
+    @Volatile private var signalPackets = 0L
+
+    /** 连接阶段卡片实时读取，只在 UI 线程调用。 */
+    val packetsSentTotal: Long get() = packetsSent
+    val nonSilentPacketsTotal: Long get() = signalPackets
 
     /**
      * 非阻塞发送时因内核缓冲满而丢掉的包数（2026-11-17）。
@@ -246,7 +314,58 @@ class AudioSender(
     private var lastLogAt = 0L
     private var readFailures = 0
 
-    val isRunning: Boolean get() = running.get()
+    /**
+     * 连续「一整包的所有尝试都失败」的次数（[SEND_ATTEMPTS] 次全败才算 1）。
+     * 成功发出一包即清零——它衡量的是链路，不是单包运气。
+     */
+    private var sendFailures = 0
+
+    override val isRunning: Boolean get() = running.get()
+
+    // ---- 直通：待发 PCM 缓冲（外部注入与采集共用一条出帧路径） ----
+
+    /** 是否已经收到 RECORD（未收到前不发包，见 [onRecorded]）。 */
+    private val readyToSend = AtomicBoolean(false)
+
+    /** 待发缓冲的锁：只有注入/采集线程写，[clearPcm] 与 stop() 会并发清空。 */
+    private val pcmLock = Any()
+
+    private var pcmBuf = ByteArray(packetBytes * 16)
+
+    private var pcmLen = 0
+
+    /** 复用的一帧缓冲（[dispatchPcm] 内部会再拷一份，不会别名）。 */
+    private val pcmFrame = ByteArray(framePcmBytes)
+
+    // ---- 队列治理（默认关；开时才用）----
+
+    /** 三态策略：稳态积压 / 欠载加深 / 静音关流。时钟可注入，纯 JVM。 */
+    private val queueGovernor = AudioQueueGovernor(isMedia = isMedia)
+
+    /** 待发帧队列：只有开关打开、且走直通模式时才有人写。 */
+    /** 用 Object 而非 Any：synchronized 块里要调 wait/notifyAll。 */
+    private val pendingLock = java.lang.Object()
+    private val pendingFrames = ArrayDeque<ByteArray>()
+    private var pumpThread: Thread? = null
+    private var framesDroppedQueue = 0L
+    private var lastQueueOverflowLogAtNanos = 0L
+    private var lastSilenceLogAtNanos = 0L
+
+    /** 软配额（帧）：关闭时恒 1（= 攒满一帧即发）；开启时按三态算。 */
+    private val queueCapacity: Int
+        get() = queueGovernor.capacity()
+
+    private val hardCap: Int
+        get() = queueCapacity + if (isMedia) MEDIA_HARD_EXTRA_FRAMES else NAV_HARD_EXTRA_FRAMES
+
+    /**
+     * 重采样器：CarLife 引擎可能给 44.1k，车机协商的是 48k（或反之）。
+     * 只有一路源，所以只需要一份相位（见 [PcmResampler]）。
+     */
+    private val resampler = PcmResampler()
+
+    /** 上次重采样认定的输入采样率（变了就重置相位，避免拿上一段的尾巴去插值）。 */
+    private var resampleInRate = 0
 
     /** 静音前的手机媒体音量 index（-1 = 未静音）。 */
     private var mutedOriginalVolume = -1
@@ -339,6 +458,8 @@ class AudioSender(
     /**
      * 启动音频发送。需要 MediaProjection（AudioPlaybackCapture 的授权来源）。
      * 返回是否成功进入采集循环。
+     *
+     * 采集循环读多少发多少，与直通共用 [dispatchPcm]，没有泵线程。
      */
     fun start(projection: MediaProjection): Boolean {
         if (running.get()) return true
@@ -348,14 +469,10 @@ class AudioSender(
             socket = client
 
             // AAC 通路先把编码器立起来：编不出来就没必要采集（也避免「有包无声」的假象）
-            if (codec == AudioCodec.AAC_LC) {
-                val encoder = AacLcEncoder(sampleRate, CHANNELS, wrapAdts = adtsFrames, log = log)
-                if (!encoder.start()) {
-                    client.close()
-                    socket = null
-                    return false
-                }
-                aacEncoder = encoder
+            if (!startEncoderIfNeeded()) {
+                client.close()
+                socket = null
+                return false
             }
 
             val captureConfig = buildCaptureConfig(projection)
@@ -364,7 +481,9 @@ class AudioSender(
                     .Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                    .setChannelMask(
+                        if (channelCount == 1) AudioFormat.CHANNEL_IN_MONO else AudioFormat.CHANNEL_IN_STEREO,
+                    )
                     .build()
             val recorder =
                 AudioRecord
@@ -376,8 +495,7 @@ class AudioSender(
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 log("AUDIO: AudioRecord 初始化失败（state=${recorder.state}）")
                 runCatching { recorder.release() }
-                aacEncoder?.stop()
-                aacEncoder = null
+                stopEncoders()
                 client.close()
                 socket = null
                 return false
@@ -386,13 +504,15 @@ class AudioSender(
             running.set(true)
             mutePhoneMedia()
             log(
-                "AUDIO: 已启动（播放捕获 ${sampleRate}Hz 立体声 → $host:$dataPort，" +
+                "AUDIO: 已启动（播放捕获 ${sampleRate}Hz ${if (channelCount == 1) "单声道" else "立体声"} → $host:$dataPort，" +
                     "通路=t$streamType/${codec.name}，" +
-                    if (codec == AudioCodec.AAC_LC) {
-                        "每包 1 个 AAC 帧（${AacLcEncoder.FRAME_SAMPLES} 采样" +
-                            (if (adtsFrames) "，ADTS 封装））" else "，裸帧））")
-                    } else {
-                        "每包 ${SAMPLES_PER_PACKET} 帧 PCM）"
+                    when (codec) {
+                        AudioCodec.AAC_LC ->
+                            "每包 1 个 AAC 帧（${AacLcEncoder.FRAME_SAMPLES} 采样" +
+                                (if (adtsFrames) "，ADTS 封装））" else "，裸帧））")
+                        AudioCodec.OPUS ->
+                            "每包 1 个 Opus 帧（${OpusEncoder.FRAME_SAMPLES} 采样，20ms））"
+                        AudioCodec.PCM -> "每包 ${SAMPLES_PER_PACKET} 帧 PCM）"
                     },
             )
 
@@ -431,8 +551,8 @@ class AudioSender(
      * 封包（RTP + ChaCha20 密封）与发送——彻底绕开「本机播放 + 播放捕获」中转，
      * 因此不依赖录屏授权，也少一次系统内混音/重采样往返。
      *
-     * 采样率/声道对齐由注入方负责（[feedPcm] 会按 [sampleRate]/[CHANNELS] 重采样），
-     * 但 AAC 通路仍走 [AacLcEncoder]（注入的是 PCM，编码照常）。
+     * 采样率/声道对齐由 [feedPcm] 负责（按 [sampleRate]/[CHANNELS] 重采样），
+     * AAC 通路仍走 [AacLcEncoder]（车机只吃 AAC 时，编码不可避免）。
      */
     fun startPassthrough(): Boolean {
         if (running.get()) return true
@@ -441,22 +561,25 @@ class AudioSender(
             val client = openDataSocket()
             socket = client
 
-            if (codec == AudioCodec.AAC_LC) {
-                val encoder = AacLcEncoder(sampleRate, CHANNELS, wrapAdts = adtsFrames, log = log)
-                if (!encoder.start()) {
-                    client.close()
-                    socket = null
-                    return false
-                }
-                aacEncoder = encoder
+            if (!startEncoderIfNeeded()) {
+                client.close()
+                socket = null
+                return false
             }
 
             running.set(true)
             // 直通模式不静音手机：音频来源是 CarLife 引擎（它已自行采集并推 PCM），
             // 静音 STREAM_MUSIC 可能破坏引擎的采集源（采集点不确定，不能赌是 REMOTE_SUBMIX）。
+            // 队列治理只在开关打开时启用：关掉时下面不建泵线程，writePcm 走原来的同步直发。
+            queueGovernor.enabled = queueGovernorEnabled
+            if (queueGovernorEnabled) {
+                queueGovernor.onStreamStarted()
+                startPumpIfNeeded()
+            }
             log(
                 "AUDIO: 已启动直通模式（外部注入 PCM → $host:$dataPort，" +
-                    "通路=t$streamType/${codec.name}，目标 ${sampleRate}Hz 立体声；RECORD 后开始发包）",
+                    "通路=t$streamType/${codec.name}，目标 ${sampleRate}Hz ${if (channelCount == 1) "单声道" else "立体声"}；RECORD 后开始发包，" +
+                    "队列治理=${if (queueGovernorEnabled) "开（${if (isMedia) "媒体" else "导航"}，软配额 $queueCapacity 帧）" else "关（逐帧直发）"}）",
             )
             true
         } catch (error: Exception) {
@@ -467,314 +590,254 @@ class AudioSender(
     }
 
     /**
-     * 会话 `RECORD` 成功后才启动同步包与混音泵（幂等，多条 RECORD 成功路径都会调）。
+     * 会话 `RECORD` 成功后才允许发包（幂等，多条 RECORD 成功路径都会调）。
      *
      * 接收端在 RECORD 激活会话前还没挂上这条流的播放时钟：抢跑的 RTP/同步包要么被
-     * controlPort 的 ICMP 拒绝，要么提前把 jitter buffer 填偏。
+     * controlPort 的 ICMP 拒绝，要么提前把 jitter buffer 填偏。所以这里只做两件事：
+     * 起同步包线程（RTP↔NTP 锚点）与打开发包闸门。
      */
     @Synchronized
     fun onRecorded() {
-        if (!running.get() || record != null || pumpThread != null) return
+        if (!running.get() || record != null) return
+        if (!readyToSend.compareAndSet(false, true)) return
         startSyncLoop()
-        startPump()
-        log("AUDIO: RECORD 已激活——开始发同步包与混音帧")
-    }
-
-    /**
-     * 混音器：媒体（9240）与播报（9241）各一路环形缓冲，由泵线程定拍相加成一条流。
-     *
-     * 放在这里而不是每条 sink 一个，是因为**只能用一条 RTP 流**（无线 CarPlay 的
-     * AltAudio 要 AAC-ELD/OPUS，我们没有），两路必须在我们这侧先合成。
-     * 详见 [AudioMixer] 的文件头注释（旧实现「拼接 + 2× 时钟」就是卡顿的根因）。
-     *
-     * 例外：[NavAudioRoute] 选 speechRecognition 时，导航播报由**另一个
-     * [AudioSender] 实例**（`SessionController.navAudioSender`）单独发，这里只剩媒体一路。
-     * 那个实例只收 TTS，混音器仍然照跑（时钟与封包逻辑一行没改），只是 NAV 路空着。
-     */
-    private val mixer: AudioMixer by lazy {
-        AudioMixer(sampleRate = sampleRate, channels = CHANNELS, frameSamples = samplesPerPacket.toInt())
-    }
-
-    /** 每个源一份重采样器 + 它认定的输入采样率（+ 相位，见 [PcmResampler]）。 */
-    private val resamplers = arrayOf(PcmResampler(), PcmResampler())
-    private val resampleInRates = IntArray(2)
-
-    /** 混音泵：唯一调用编码/封包/发送的线程（直通模式下）。 */
-    private var pumpThread: Thread? = null
-
-    /** 泵线程复用的输出缓冲，避免每帧 4KB 的垃圾。 */
-    private val mixFrameBuffer = ByteArray(samplesPerPacket.toInt() * CHANNELS * 2)
-
-    /** 最近一次收到**真实** PCM 的时刻（uptimeMillis）；诊断用。 */
-    @Volatile
-    private var lastRealFeedAt = 0L
-
-    /** 「多久没有真实 PCM 就补静音」的阈值——已被定拍泵取代，仅保留给日志语义。 */
-    @Volatile
-    private var idleFillAfterMillis = IDLE_FILL_AFTER_MILLIS
-
-    /**
-     * 当前线程累计 CPU 时间（纳秒）。取不到返回 0。
-     *
-     * 「停拍归因」的关键对照：wall clock 走了 1400ms 而本线程 CPU 只涨了 2ms，说明这段
-     * 时间线程根本没在跑（被冻结/让出 CPU）；若 CPU 也涨了 1.3 秒，才是我们自己算得慢。
-     * 两者后续要做的修复完全相反——挪线程 vs 提优先级/减分配。
-     */
-    private fun threadCpuNanos(): Long =
-        runCatching { Debug.threadCpuTimeNanos() }.getOrDefault(0L).coerceAtLeast(0L)
-
-    /**
-     * ART 累计 GC 次数。取不到返回 0。
-     *
-     * 只用差值：一次停拍里「GC +12 次」能直接把嫌疑指向分配压力，而不是网络或发送。
-     */
-    private fun gcCount(): Long =
-        runCatching {
-            Debug.getRuntimeStat("art.gc.gc-count")?.toLongOrNull() ?: 0L
-        }.getOrDefault(0L)
-
-    /**
-     * 混音泵：直通模式下**唯一**的编码/封包/发送线程。
-     *
-     * 三件事合到一条线程：
-     *
-     * 1. **定拍**：按 `nanoTime` 反算「现在该产第几帧」，输出严格 [sampleRate] 样本/秒。
-     *    旧实现是「凑满一帧就发」，跟着输入量走——导航与音乐同时播时一秒产出两秒样本，
-     *    RTP 时钟 2×，车机按 1× 消费，缓冲只增不减，几条播报之后溢出 → 丢包/重同步，
-     *    表现就是「一起播放，过一会儿开始卡」（2026-11-14 用户报告）。
-     * 2. **混音 + 播报让路**：见 [AudioMixer]（两路相加、播报时音乐 −12dB）。
-     * 3. **欠载补静音**：两路都没数据时输出静音帧，保持 RTP 时间戳连续、车机 jitter
-     *    buffer 不排空。这就是原来那条 `audio-silence-keepalive` 线程的职责，合并进来
-     *    顺带消掉了「补静音线程与 feedPcm 线程同时进编码器 / 抢着改时间戳」的竞态。
-     *
-     * 唤醒频率 = 每秒帧数（AAC 47 次），相比视频编码与推流可忽略。
-     */
-    private fun startPump() {
-        if (pumpThread != null) return
-        mixer.reset()
-        val thread =
-            Thread(
-                {
-                    // 定拍泵晚 21ms 就是接收端一个 21ms 空洞（2026-11-14 WinPlay 侧的
-                    // `pumpGapMs` 出现过 40）。把优先级提到音频级，让 GC/视频编码抢不走
-                    // 这一拍；拿不到高优先级也能跑，只是回到默认调度。
-                    val priority =
-                        runCatching {
-                            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
-                            "URGENT_AUDIO"
-                        }.getOrElse {
-                            runCatching {
-                                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
-                                "AUDIO"
-                            }.getOrDefault("默认")
-                        }
-                    log("AUDIO: 混音泵线程优先级=$priority")
-                    var lastLoopEnd = 0L
-                    var lastMixNanos = 0L
-                    var lastSendNanos = 0L
-                    var stallReports = 0
-                    var lastReportAt = 0L
-                    var gcMark = gcCount()
-                    var cpuMarkNanos = threadCpuNanos()
-
-                    // 停拍归因：把一次「晚到」拆成 park / 混音 / 发包 / 循环外四段。
-                    // 没有这个分解，日志里那句「最长停拍 1400ms」只能靠猜——GC？后台限制？
-                    // 还是 UDP 发送阻塞？2026-11-14 排查时三种猜测都成立，无法证伪。
-                    fun reportStall(
-                        totalNanos: Long,
-                        parkNanos: Long,
-                        mixNanos: Long,
-                        sendNanos: Long,
-                        outerNanos: Long,
-                        due: Int,
-                    ) {
-                        if (totalNanos < STALL_REPORT_NANOS || !running.get()) return
-                        val now = System.nanoTime()
-                        if (lastReportAt != 0L && now - lastReportAt < STALL_REPORT_GAP_NANOS) return
-                        if (stallReports >= STALL_REPORT_LIMIT) return
-                        lastReportAt = now
-                        stallReports++
-                        val gcNow = gcCount()
-                        val cpuNow = threadCpuNanos()
-                        val gcDelta = gcNow - gcMark
-                        val cpuDeltaMs = (cpuNow - cpuMarkNanos) / 1_000_000
-                        gcMark = gcNow
-                        cpuMarkNanos = cpuNow
-                        val suspect =
-                            when {
-                                parkNanos * 10 >= totalNanos * 7 ->
-                                    "线程没被按时唤醒（GC/后台限制/CPU 被抢）"
-                                sendNanos * 2 >= totalNanos -> "编码或 UDP 发送慢（dispatchPcm 占大头）"
-                                mixNanos * 2 >= totalNanos -> "混音/锁竞争"
-                                outerNanos * 2 >= totalNanos -> "循环外开销（日志/状态检查）"
-                                else -> "分散，无单一主因"
-                            }
-                        log(
-                            "AUDIO: 停拍 ${totalNanos / 1_000_000}ms —— " +
-                                "park ${parkNanos / 1_000_000} / 混音 ${mixNanos / 1_000_000} / " +
-                                "发包 ${sendNanos / 1_000_000} / 循环外 ${outerNanos / 1_000_000} ms；" +
-                                "本拍 $due 帧；GC +$gcDelta 次、本线程 CPU +${cpuDeltaMs}ms → $suspect",
-                        )
-                    }
-
-                    while (running.get()) {
-                        val loopStart = System.nanoTime()
-                        val outerNanos = if (lastLoopEnd == 0L) 0L else loopStart - lastLoopEnd
-                        val due = mixer.dueFrames(loopStart)
-                        if (due <= 0) {
-                            val parkStart = System.nanoTime()
-                            java.util.concurrent.locks.LockSupport.parkNanos(mixer.nanosToNextFrame(loopStart))
-                            val parkEnd = System.nanoTime()
-                            val parked = parkEnd - parkStart
-                            reportStall(
-                                outerNanos + parked,
-                                parked,
-                                lastMixNanos,
-                                lastSendNanos,
-                                outerNanos,
-                                0,
-                            )
-                            lastLoopEnd = parkEnd
-                            continue
-                        }
-                        var produced = 0
-                        var mixNanos = 0L
-                        var sendNanos = 0L
-                        while (produced < due && running.get()) {
-                            val mixStart = System.nanoTime()
-                            mixer.mixNextFrame(mixFrameBuffer, mixStart)
-                            val sendStart = System.nanoTime()
-                            dispatchPcm(mixFrameBuffer)
-                            val sendEnd = System.nanoTime()
-                            mixNanos += sendStart - mixStart
-                            sendNanos += sendEnd - sendStart
-                            produced++
-                        }
-                        val loopEnd = System.nanoTime()
-                        reportStall(
-                            outerNanos + (loopEnd - loopStart),
-                            0L,
-                            mixNanos,
-                            sendNanos,
-                            outerNanos,
-                            due,
-                        )
-                        lastLoopEnd = loopEnd
-                        lastMixNanos = mixNanos
-                        lastSendNanos = sendNanos
-                    }
-                },
-                "audio-mixer-pump",
-            )
-        thread.isDaemon = true
-        pumpThread = thread
-        thread.start()
-    }
-
-    /**
-     * 引擎报「音频停」时调用。定拍泵本身一直在补静音，这里只留日志语义。
-     *
-     * 2026-11-09 的教训仍然有效：引擎发 `0x30003` 后 311ms 才 `0x30002`，这段空档
-     * **不能一个包都不发**——车机 jitter buffer 会被排空，恢复瞬间重新缓冲，听感是
-     * 「卡一下」。现在泵线程始终按 48000 样本/秒出帧，天然不会再出现空档。
-     */
-    fun beginIdleFill(reason: String) {
-        if (!running.get()) return
-        idleFillAfterMillis = 0L
-        log("AUDIO: $reason → 泵线程继续按实时速率补静音帧（RTP 连续，恢复不再卡一下）")
-    }
-
-    /** 引擎音频恢复。阈值已由定拍泵接管，这里只复位日志语义。 */
-    fun endIdleFill() {
-        if (idleFillAfterMillis == IDLE_FILL_AFTER_MILLIS) return
-        idleFillAfterMillis = IDLE_FILL_AFTER_MILLIS
-        log("AUDIO: 引擎音频恢复（泵线程不受影响，仍按实时速率出帧）")
+        // RECORD 激活才是真正的起流点：开启 1s 欠载过滤窗口（此时车机刚开始消费，
+        // 早期空窗属正常），关闭时 onStreamStarted 不产生任何行为差异。
+        queueGovernor.onStreamStarted()
+        log(
+            "AUDIO: RECORD 已激活——开始发包（直通：PCM 到齐 ${framePcmBytes}B 一帧即发，" +
+                "每包 $samplesPerPacket 样本；无混音、无定拍泵、不补静音" +
+                (if (queueGovernor.enabled) "；队列治理开（软配额 $queueCapacity 帧）" else "") + "）",
+        )
     }
 
     /**
      * 外部注入 PCM（CarLife 直通）。
      *
-     * 只做「重采样 + 写入该源的环形缓冲」，**不编码、不发送、不阻塞**。
-     * 媒体（9240）与播报（9241）是两条独立读线程；旧实现让它们在这里同步跑完
-     * AAC 编码 + ChaCha20 + UDP 发送，网络一抖就反压引擎，引擎再丢音频 = 卡顿。
-     *
-     * 每个源一份 [PcmResampler]：媒体 44.1k 与播报 16k 交替进来时，共用一份会每块
-     * 重置相位（每块丢半样本 + 块边界跳变，听感是持续的毛刺）。
+     * 只做「重采样对齐 + 攒帧 + 封包发送」，**不阻塞引擎的读线程**：UDP 是非阻塞的
+     * （缓冲满就丢这一包），AAC 编码一帧 1024 样本在本机约 1~2ms。
      *
      * @param srcPcm   输入 PCM（16bit 小端交织）
      * @param size     有效字节数
      * @param srcRate  输入采样率（<=0 时按 [sampleRate] 处理，不重采样）
      * @param srcChannels 输入声道数（1 或 2；其它按 2 处理）
-     * @param source   哪一路（媒体/播报），决定进哪个环形缓冲、用哪份重采样器
      */
-    fun feedPcm(
+    override fun feedPcm(
         srcPcm: ByteArray,
         size: Int,
-        srcRate: Int = 0,
-        srcChannels: Int = 2,
-        source: AudioSource = AudioSource.MEDIA,
+        srcRate: Int,
+        srcChannels: Int,
     ) {
         if (!running.get() || record != null) return // 采集模式在跑时不接受注入
         if (size <= 0) return
-        lastRealFeedAt = android.os.SystemClock.uptimeMillis()
-        val resampled = alignPcm(source, srcPcm, size, srcRate, srcChannels) ?: return
-        mixer.feed(source, resampled, 0, resampled.size)
+        // RECORD 之前不发：抢跑的 RTP 会被车机拒掉，或者提前把它的 jitter buffer 填偏
+        if (!readyToSend.get()) return
+        val resampled = alignPcm(srcPcm, size, srcRate, srcChannels) ?: return
+        writePcm(resampled)
     }
 
-    /** 清空某一路尚未混出的 PCM（车机暂停/静音时立即止声，不影响另一路与 RTP 时间轴）。 */
-    fun clearPcm(source: AudioSource) = mixer.clear(source)
+    /**
+     * 直通写入：到齐一帧就封包发走。
+     *
+     * 不做的事（1.2.72 删掉的一整层）：
+     *  - **不定拍**：没有泵线程，没有 nanoTime 推到第几帧的计算，到多少发多少；
+     *  - **不补静音**：引擎不推 PCM 就不发（车机 jitter buffer 会排空，恢复时可能卡一下）；
+     *  - **不相加**：只有一路源，不存在 duck / 水位裁剪 / 双路时钟 2× 的问题。
+     *
+     * 时间戳按 `samplesPerPacket` 逐包推进（[sendPayload]），而引擎的推流速率本身就是
+     * 实时的，所以 RTP 时钟与墙钟长期一致；唯一的偏差是引擎开局的突发（它自己的解码
+     * 缓冲一次推几百毫秒）——这里照发，让车机的 jitter buffer 去吸收，不做水位裁剪。
+     */
+    private fun writePcm(pcm: ByteArray) {
+        val frameBytes = pcmFrame.size
+        synchronized(pcmLock) {
+            while (pcmLen + pcm.size > pcmBuf.size) {
+                pcmBuf = pcmBuf.copyOf(pcmBuf.size * 2)
+            }
+            pcm.copyInto(pcmBuf, pcmLen)
+            pcmLen += pcm.size
+        }
+        // 派发在锁外：dispatchPcm 失败时会调 stop()（要拿实例锁），锁内派发有机会互相等死。
+        // 同一时刻只有一条源线程（9240 读线程或采集线程），pcmFrame 不会被第二个人改写。
+        while (true) {
+            val frameReady =
+                synchronized(pcmLock) {
+                    if (pcmLen < frameBytes) {
+                        false
+                    } else {
+                        pcmBuf.copyInto(pcmFrame, 0, 0, frameBytes)
+                        if (pcmLen > frameBytes) {
+                            pcmBuf.copyInto(pcmBuf, 0, frameBytes, pcmLen)
+                        }
+                        pcmLen -= frameBytes
+                        true
+                    }
+                }
+            if (!frameReady) break
+            if (queueGovernor.enabled) {
+                enqueueFrame(pcmFrame)
+            } else {
+                dispatchPcm(pcmFrame)
+            }
+        }
+    }
+
+    /**
+     * 队列治理开启时，把一帧放进待发队列（[writePcm] 的出口）。
+     *
+     * 静音关流：只媒体流生效，连续 3s 无有效样本就丢弃待发帧、暂停入队，恢复有声自动续流；
+     * 起流 3s 宽限期内照常发送（车机靠静音包维持时钟），只有判定 STOP 才断。
+     * 溢出：排队超过「软配额 + 硬余量」才裁回软配额（丢最旧的帧，保留最新音频）。
+     */
+    private fun enqueueFrame(frame: ByteArray) {
+        val silence = queueGovernor.observe(frame, frame.size)
+        if (silence == AudioQueueGovernor.Silence.STOP) {
+            var dropped = 0
+            synchronized(pendingLock) {
+                dropped = pendingFrames.size
+                pendingFrames.clear()
+            }
+            framesDroppedQueue += dropped
+            logSilenceStopOnce(dropped)
+            return
+        }
+        val overflow =
+            synchronized(pendingLock) {
+                pendingFrames.addLast(frame.copyOf())
+                var dropped = 0
+                while (pendingFrames.size > hardCap) {
+                    pendingFrames.removeFirst()
+                    dropped++
+                    framesDroppedQueue++
+                }
+                pendingLock.notifyAll()
+                dropped
+            }
+        if (overflow > 0) logQueueOverflowOnce(overflow)
+    }
+
+    private fun logSilenceStopOnce(dropped: Int) {
+        val now = System.nanoTime()
+        if (lastSilenceLogAtNanos != 0L && now - lastSilenceLogAtNanos < QUEUE_OVERFLOW_LOG_GAP_NANOS) return
+        lastSilenceLogAtNanos = now
+        log(
+            "AUDIO: 媒体流静音超过 ${AudioQueueGovernor.SILENCE_STOP_MILLIS / 1000}s——" +
+                "暂停入队（丢弃 $dropped 帧），恢复有声后自动续流",
+        )
+    }
+
+    private fun logQueueOverflowOnce(dropped: Int) {
+        val now = System.nanoTime()
+        if (lastQueueOverflowLogAtNanos != 0L && now - lastQueueOverflowLogAtNanos < QUEUE_OVERFLOW_LOG_GAP_NANOS) return
+        lastQueueOverflowLogAtNanos = now
+        log(
+            "AUDIO: 队列积压丢弃 $dropped 帧（排队 ${synchronized(pendingLock) { pendingFrames.size }}，" +
+                "软配额 $queueCapacity，硬上限 $hardCap）——泵长期跟不上，不是抖动",
+        )
+    }
+
+    /** 车机 `/feedback` 报欠载时由主控调用；返回是否被采纳（起流 1s 内反馈会被过滤）。 */
+    fun noteUnderflow(): Boolean {
+        val accepted = queueGovernor.noteUnderflow()
+        if (accepted) {
+            log(
+                "AUDIO: 车机报欠载——媒体目标积压升到 ${AudioQueueGovernor.UNDERFLOW_MEDIA_FRAMES} 帧，" +
+                    "保持 ${AudioQueueGovernor.UNDERFLOW_HOLD_MILLIS / 1000}s",
+            )
+            synchronized(pendingLock) { pendingLock.notifyAll() }
+        }
+        return accepted
+    }
+
+    /** 启动单写者泵线程（幂等；只在队列治理开启时调用）。 */
+    private fun startPumpIfNeeded() {
+        if (pumpThread != null) return
+        Thread(
+            {
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
+                while (running.get()) {
+                    val frame =
+                        synchronized(pendingLock) {
+                            val next = pendingFrames.removeFirstOrNull()
+                            if (next == null) runCatching { pendingLock.wait(PUMP_IDLE_WAIT_MILLIS) }
+                            next
+                        }
+                    if (frame == null || !running.get()) continue
+                    dispatchPcm(frame)
+                }
+            },
+            "audio-pump",
+        ).apply {
+            isDaemon = true
+            start()
+            pumpThread = this
+        }
+    }
+
+    /** 清空尚未发出的 PCM（车机暂停/静音时立即止声）。RTP 时间轴保持连续。 */
+    fun clearPcm() {
+        synchronized(pcmLock) { pcmLen = 0 }
+        synchronized(pendingLock) { pendingFrames.clear() }
+    }
 
     /**
      * 用户手动「重启音频」（方向盘语音键三连击，见 [io.github.shaonialife.carptocar.carlife.VoiceKeyGesture]）。
      *
-     * 只重置**泵侧**的状态，不动 socket、不动 RTP 时间轴：
+     * 只清掉**我方**待发样本与重采样相位，不动 socket、不动 RTP 时间轴：
      *
-     * - 两路环形缓冲清空——积压了几百毫秒的旧样本本来就是「重启」要丢掉的东西；
-     * - 定拍原点归零、账本基线在下一拍按当时的 RTP 时间戳重设——时间轴错位（停拍追不回来、
-     *   重采样相位卡住）就是这么救的；
+     * - 缓冲里积压的旧样本本来就是「重启」要丢掉的东西；
+     * - 重采样相位归零，避免时间轴错位后拿上一段的尾巴继续插值；
      * - `seq` / `timestamp` **保持连续**：车机按时间戳排播，凭空跳一段会让它判成丢包或重复，
      *   反而更久不出声。
      *
      * 这条路径**不重建 RTSP 流**（那是 [io.github.shaonialife.carptocar.airplay.CarPlayResourceStreams.restartAudio]
-     * 干的事）。两者一起用：先重置泵，流真的坏了再拆建。
+     * 干的事）。两者一起用：先重置这里，流真的坏了再拆建。
+     *
+     * @return 是否真的重置了。**false 表示这条发送端根本不在跑**（被 stop 了）——
+     *   此时「重置缓冲」无从谈起，调用方必须升级成「重建整条流」。
+     *   2026-11-21 现场：日志只留一行「重启音频被忽略」，用户按了按钮毫无作用，
+     *   看上去像按钮坏了，实际是这里放弃了、上层也没接手。
      */
     @Synchronized
-    fun restartPipeline(reason: String) {
+    fun restartPipeline(reason: String): Boolean {
         if (!running.get()) {
-            log("AUDIO: 重启音频被忽略——音频发送没在运行（$reason）")
-            return
+            log("AUDIO: 发送端没在运行，无法重置缓冲（$reason）——需重建整条音频流")
+            return false
         }
-        lastRealFeedAt = 0L
-        resamplers.forEach { it.reset() }
-        mixer.reset()
-        log(
-            "AUDIO: 已重置混音泵（清空两路缓冲、定拍原点重排；RTP 时间轴保持连续）——$reason",
-        )
+        resampler.reset()
+        resampleInRate = 0
+        sendFailures = 0
+        synchronized(pcmLock) { pcmLen = 0 }
+        synchronized(pendingLock) { pendingFrames.clear() }
+        queueGovernor.onStreamStarted()
+        log("AUDIO: 已清空待发 PCM、重采样相位归零；RTP 时间轴保持连续——$reason")
+        return true
     }
 
     /**
      * 把一段 PCM 重采样到 [sampleRate] 立体声，返回新数组；无需处理时返回原输入。
      *
-     * 44.1k↔48k 这类小比值、以及 16k 播报 → 44.1k 的大比值，都交给 [PcmResampler]
-     * （四点三次插值 + 相位跨块延续），不引第三方库：
+     * 44.1k↔48k 这类小比值交给 [PcmResampler]（四点三次插值 + 相位跨块延续），不引第三方库：
      * CarLife 引擎实际只会输出 44.1k 或 48k。任意其它比值同一套逻辑也成立，不会中断推流。
      */
     private fun alignPcm(
-        source: AudioSource,
         src: ByteArray,
         size: Int,
         srcRate: Int,
         srcChannels: Int,
-    ): ByteArray {
-        val index = source.ordinal
-        val resampler = resamplers[index]
+    ): ByteArray? {
+        if (size <= 0) return null
         val inRate = if (srcRate > 0) srcRate else sampleRate
         val inCh = if (srcChannels == 1) 1 else 2
 
-        // 先处理声道：单声道 → 立体声（复制到左右）
-        var rateAligned: ByteArray
+        // 先对齐声道：
+        //  - 单声道 → 立体声：复制到左右；
+        //  - 立体声 → 单声道：左右取平均（直接丢掉一边会让只在一侧的音源消失）；
+        //  - 相同：原样。
+        // 目标声道由 SETUP 的格式位决定（奥迪 101/default 只有单声道位，见 [channelCount]）。
+        val rateAligned: ByteArray
         var rateChannels = inCh
-        if (inCh == 1 && CHANNELS == 2) {
+        if (inCh == 1 && channelCount == 2) {
             val monoFrames = size / 2
             val out = ByteArray(monoFrames * 4)
             var i = 0
@@ -791,6 +854,24 @@ class AudioSender(
             }
             rateAligned = out
             rateChannels = 2
+        } else if (inCh == 2 && channelCount == 1) {
+            val frames = size / 4
+            val out = ByteArray(frames * 2)
+            var i = 0
+            var o = 0
+            while (i + 3 < size) {
+                val left =
+                    (((src[i + 1].toInt() and 0xFF) shl 8) or (src[i].toInt() and 0xFF)).toShort().toInt()
+                val right =
+                    (((src[i + 3].toInt() and 0xFF) shl 8) or (src[i + 2].toInt() and 0xFF)).toShort().toInt()
+                val mixed = (left + right) / 2
+                out[o] = (mixed and 0xFF).toByte()
+                out[o + 1] = ((mixed shr 8) and 0xFF).toByte()
+                i += 4
+                o += 2
+            }
+            rateAligned = out
+            rateChannels = 1
         } else {
             rateAligned = if (size == src.size) src else src.copyOf(size)
         }
@@ -798,33 +879,37 @@ class AudioSender(
         // 采样率一致直接返回（顺带清相位：万一中途换过源采样率，别拿上一段的尾巴去插值）
         if (inRate == sampleRate) {
             resampler.reset()
+            resampleInRate = 0
             return rateAligned
         }
 
-        // 有状态线性重采样：相位与末帧跨块延续（见 [PcmResampler] 的文件头注释——
+        // 有状态重采样：相位与末帧跨块延续（见 [PcmResampler] 的文件头注释——
         // 旧实现每块独立截断，实测长期少 0.05% 样本，25 分钟欠 0.7 秒）。
-        // **每源一份**：媒体 44.1k 与播报 16k 交替进来时，共用一份会每块 reset 相位。
-        if (inRate != resampleInRates[index]) {
+        if (inRate != resampleInRate) {
             resampler.reset()
-            resampleInRates[index] = inRate
+            resampleInRate = inRate
         }
         return resampler.convert(rateAligned, rateAligned.size, inRate, sampleRate, rateChannels)
     }
 
-    /** 走与采集循环一致的封包/编码/发送路径（[feedPcm] 与采集循环共用）。 */
+    /** 走与采集循环一致的封包/编码/发送路径（[writePcm] 与采集循环共用）。 */
     private fun dispatchPcm(pcm: ByteArray) {
         try {
             val payloads: List<ByteArray> =
-                if (codec == AudioCodec.AAC_LC) {
-                    val encoder = aacEncoder ?: return
-                    encoder.encode(pcm, pcm.size)
-                } else {
-                    listOf(pcm)
+                when (codec) {
+                    AudioCodec.AAC_LC -> {
+                        val encoder = aacEncoder ?: return
+                        encoder.encode(pcm, pcm.size)
+                    }
+                    AudioCodec.OPUS -> {
+                        val encoder = opusEncoder ?: return
+                        encoder.encode(pcm, pcm.size)
+                    }
+                    AudioCodec.PCM -> listOf(pcm)
                 }
             if (payloads.isEmpty()) return
-            // 一次性自检只对**真实音频**做：定拍泵在没人放音乐时也会出静音帧，
-            // 拿静音帧去自检只会得到「⚠ 解码为全零」，把「编码器坏了」误报成事实。
-            if (!selfChecked && !isAllZero(pcm)) {
+            // 一次性自检只对**真实音频**做（仅 AAC 通道复用 AacLcEncoder 自解码）。
+            if (!selfChecked && codec == AudioCodec.AAC_LC && !isAllZero(pcm)) {
                 selfChecked = true
                 verifyEncodedFrame(payloads.first())
             }
@@ -837,12 +922,12 @@ class AudioSender(
             }
             if (sendFailed) stop()
         } catch (error: Throwable) {
-            log("AUDIO: 直通注入异常 - ${error.message}")
+            log("AUDIO: 音频发送异常 - ${error.message}")
             stop()
         }
     }
 
-    /** 这一帧是不是全零（静音）。定拍泵空载时持续输出静音帧，自检必须跳过它们。 */
+    /** 这一帧是不是全零（静音）。自检必须跳过静音，否则会把「没人播」报成「编码器坏」。 */
     private fun isAllZero(pcm: ByteArray): Boolean {
         var i = 0
         while (i < pcm.size) {
@@ -866,8 +951,7 @@ class AudioSender(
         runCatching { record?.stop() }
         runCatching { record?.release() }
         record = null
-        aacEncoder?.stop()
-        aacEncoder = null
+        stopEncoders()
         runCatching { socket?.close() }
         socket = null
         runCatching { syncSocket?.close() }
@@ -875,9 +959,20 @@ class AudioSender(
         syncThread = null
         healthThread?.interrupt()
         healthThread = null
-        pumpThread = null
         thread = null
-        mixer.reset()
+        readyToSend.set(false)
+        lastPacketAtNanos = 0L
+        synchronized(pcmLock) { pcmLen = 0 }
+        synchronized(pendingLock) {
+            pendingFrames.clear()
+            pendingLock.notifyAll()
+        }
+        pumpThread?.interrupt()
+        pumpThread = null
+        queueGovernor.reset()
+        queueGovernor.enabled = false
+        resampler.reset()
+        resampleInRate = 0
         restorePhoneMedia()
         if (syncSent > 0 && syncIcmpDeferrals > 0) {
             // 「已就地补发」只说明我们这一侧没丢包，不代表车机收到了：ICMP 端口不可达
@@ -896,6 +991,36 @@ class AudioSender(
         }
         log("AUDIO: 已停止（共发 $packetsSent 包 / ${bytesSent / 1024}KB" +
             if (packetsDroppedFull > 0) "；缓冲满主动丢 $packetsDroppedFull 包）" else "）")
+    }
+
+    private fun startEncoderIfNeeded(): Boolean =
+        when (codec) {
+            AudioCodec.AAC_LC -> {
+                val encoder = AacLcEncoder(sampleRate, channelCount, wrapAdts = adtsFrames, log = log)
+                if (encoder.start()) {
+                    aacEncoder = encoder
+                    true
+                } else {
+                    false
+                }
+            }
+            AudioCodec.OPUS -> {
+                val encoder = OpusEncoder(sampleRate, channelCount, log = log)
+                if (encoder.start()) {
+                    opusEncoder = encoder
+                    true
+                } else {
+                    false
+                }
+            }
+            AudioCodec.PCM -> true
+        }
+
+    private fun stopEncoders() {
+        aacEncoder?.stop()
+        aacEncoder = null
+        opusEncoder?.stop()
+        opusEncoder = null
     }
 
     /** 捕获配置：媒体/游戏/导航等常见播放用途（逐项添加，个别用途被系统拒绝时跳过）。 */
@@ -949,7 +1074,7 @@ class AudioSender(
         val bufferNote = if (bufferOk >= 32 * 1024) "" else "（⚠ 系统限制，按默认走）"
         val dscpNote = if (dscpOk) "" else "（⚠ 不支持，按默认 QoS）"
         log(
-            "AUDIO: 数据口 → $host:$dataPort（非阻塞，缓冲满即丢这一包不卡泵）；" +
+            "AUDIO: 数据口 → $host:$dataPort（非阻塞，缓冲满即丢这一包）；" +
                 "发送缓冲 ${bufferOk / 1024}KB$bufferNote；DSCP=EF$dscpNote",
         )
         return channel
@@ -1086,69 +1211,6 @@ class AudioSender(
                 ""
             }
         log("AUDIO: 链路体检 t$streamType/${codec.name} —— 累计 $packetsSent 包；$rateText；$anchor$dropFullText")
-        // 混音体检：一行回答「两路各自占多少、有没有被 duck、环形缓冲有没有丢」。
-        // 导航+音乐同时播时看这行就能判定是不是混音侧的问题（产出必须 ≈ 每秒帧数）。
-        val mixFrames = mixer.windowFrames
-        if (mixFrames > 0) {
-            val mediaPct = mixer.windowMediaFrames * 100 / mixFrames
-            val navPct = mixer.windowNavFrames * 100 / mixFrames
-            val maxGapMs = mixer.windowMaxGapNanos / 1_000_000
-            val perSecond = (mixFrames * samplesPerPacket / (seconds.coerceAtLeast(0.001))).toInt()
-            val dropText =
-                if (mixer.droppedBytes > 0) {
-                    "环形缓冲丢 ${mixer.droppedBytes / 1024}KB（某一路推得比实时快，正在丢最旧）"
-                } else {
-                    "环形缓冲丢 0KB（无溢出）"
-                }
-            // 「最长停拍」= 我方两次产出之间的最大间隔，正常 ≈7.33ms（一帧）。
-            // 超过 50ms 就是我们自己晚发了（GC / 调度），接收端那边必然是一个同样长的
-            // 空洞——与「链路丢包」区分开就靠这个数（2026-11-14 WinPlay 对照）。
-            val gapText =
-                if (maxGapMs >= 50) {
-                    "；最长停拍 ${maxGapMs}ms（⚠ 我方泵线程被拖住，不是链路问题）"
-                } else {
-                    "；最长停拍 ${maxGapMs}ms"
-                }
-            // 落后/追回/重排：回答「停摆有没有变成空洞」。
-            // 旧实现落后 22ms 以上就丢弃并重排原点，所以那时候这三个数根本不存在；
-            // 现在的设计是追回来，`重排` 一旦 >0 就说明真的丢过一段时间轴（2 秒以上）。
-            val lagText =
-                if (mixer.windowMaxDueFrames > 1) {
-                    val lagMs = mixer.windowMaxDueFrames * SAMPLES_PER_PACKET * 1000 / sampleRate
-                    "；最大落后 ${mixer.windowMaxDueFrames} 帧（≈${lagMs}ms）、" +
-                        "本会话累计追回 ${mixer.catchUpFrames} 帧、重排 ${mixer.resyncCount} 次"
-                } else {
-                    "；定拍准（无落后）"
-                }
-            // 峰值 / 软限幅占比：直接回答「音质是不是被顶到满幅了」。
-            // 峰值长期 100% 且软限幅占比高 = 送进来的音乐本身就是满幅，该降手机音量；
-            // 峰值 100% 但软限幅 0% = 只是偶尔擦到拐点，软限幅没有白白压电平。
-            val peakPct = mixer.windowPeak * 100 / 32768
-            val totalSamples = mixFrames * samplesPerPacket * CHANNELS
-            val limitedPct =
-                if (totalSamples > 0) (mixer.windowLimitedSamples * 100 / totalSamples).toInt() else 0
-            val limitText =
-                if (limitedPct > 0) "折回 $limitedPct% 的样本" else "未触发"
-            val peakText = "峰值 $peakPct% / 软限幅 $limitText"
-            // 水位：直接回答「声音为什么慢半拍」。
-            // 媒体路正常应贴着目标水位（150ms）——那是「音频延迟」的实测值；
-            // 接近容量 500ms 说明积压没被压下去，播报路顶到容量说明 TTS 在排队，
-            // 表现就是「一句话越说越晚」。
-            val waterText =
-                "；水位 媒体 ${mixer.windowMediaWaterMaxMillis}ms / 播报 " +
-                    "${mixer.windowNavWaterMaxMillis}ms" +
-                    if (mixer.windowMediaTrimBytes > 0) {
-                        "（为压延迟裁掉 ${mixer.windowMediaTrimBytes / 1024}KB 最旧的媒体）"
-                    } else {
-                        "（未触发裁剪）"
-                    }
-            log(
-                "AUDIO: 混音体检 —— 本窗口 $mixFrames 帧 / $perSecond 样本每秒；" +
-                    "媒体 $mediaPct% / 播报 $navPct%；duck 已触发 ${mixer.duckedFrames} 帧；" +
-                    "$peakText；" + dropText + waterText + gapText + lagText,
-            )
-            mixer.resetWindow()
-        }
         healthAtNanos = now
         healthSyncSent = syncSent
         healthIcmpSent = syncIcmpDeferrals
@@ -1245,7 +1307,7 @@ class AudioSender(
         val frameBytes = framePcmBytes
         val pcm = ByteArray(frameBytes)
         // 诊断抽样节拍：PCM 约 125 包/s（每 20s 一次）；AAC 约 47 帧/s
-        val diagnosticStride = if (codec == AudioCodec.AAC_LC) 600 else 1875
+        val diagnosticStride = if (codec == AudioCodec.PCM) 1875 else 600
         try {
             while (running.get()) {
                 val read =
@@ -1288,32 +1350,7 @@ class AudioSender(
                     )
                 }
 
-                // PCM 通路：采一段 = 发一包；AAC 通路：喂一帧 PCM，编码器可能吐出 0~N 帧
-                val payloads: List<ByteArray> =
-                    if (codec == AudioCodec.AAC_LC) {
-                        val encoder = aacEncoder ?: break
-                        encoder.encode(pcm, frameBytes)
-                    } else {
-                        listOf(pcm)
-                    }
-                if (payloads.isEmpty()) continue
-
-                // 一次性自检：把编码结果自己解一遍，证明比特流有效且非静音。
-                // 这是「车机无声」最需要的一条证据——如果自解码峰值是 0，问题在编码器，
-                // 如果自解码有声音而车机静音，问题在车机侧（会话/音量/路由）。
-                if (!selfChecked) {
-                    selfChecked = true
-                    verifyEncodedFrame(payloads.first())
-                }
-
-                var sendFailed = false
-                for (payload in payloads) {
-                    if (!sendPayload(payload)) {
-                        sendFailed = true
-                        break
-                    }
-                }
-                if (sendFailed) break
+                dispatchPcm(pcm)
                 val now = android.os.SystemClock.uptimeMillis()
                 if (now - lastLogAt >= 30_000L) {
                     lastLogAt = now
@@ -1334,36 +1371,142 @@ class AudioSender(
     /** 封包 + 发送一包（同步更新 seq/ts/nonce 游标）。返回 false 表示链路已断。 */
     @Synchronized
     private fun sendPayload(payload: ByteArray): Boolean {
+        val now = nowNanos()
+        val previous = lastPacketAtNanos
+        if (previous > 0L) {
+            val gapNanos = now - previous
+            if (gapNanos >= SILENCE_GAP_REALIGN_NANOS) {
+                val gapMs = (gapNanos / 1_000_000L).coerceAtMost(MAX_SILENCE_GAP_MILLIS)
+                val elapsedSamples = (gapMs * sampleRate.toLong()) / 1_000L
+                val missed = (elapsedSamples - samplesPerPacket).coerceAtLeast(0L)
+                val skippedSamples = (missed / samplesPerPacket) * samplesPerPacket
+                if (skippedSamples > 0L) {
+                    timestamp += skippedSamples
+                    markerPending = true
+                    log(
+                        "AUDIO: 静音停顿 ${gapMs}ms 后续播——RTP 时间轴推进 +$skippedSamples 样本并重置 Marker" +
+                            "（防落后车机缓冲窗）",
+                    )
+                }
+            }
+        }
         val wire = sealPacket(payload, sequence, timestamp, nonceCounter, markerPending)
+        // 游标先推进：重试时重发**同一个 wire**（同 seq / 同 ts），绝不能各算一次——
+        // 时间轴重复或跳空都会被车机判成丢包/重复而更久不出声。
         markerPending = false
+        lastPacketAtNanos = now
         sequence = (sequence + 1) and 0xFFFF
         timestamp += samplesPerPacket
         nonceCounter++
-        val client = socket ?: return false
-        return try {
-            // 非阻塞：缓冲满时 send 返回 0，绝不卡住泵线程。丢这一包（晚到无意义），
-            // RTP 序号/时间戳上面已经推进过——保持时间轴单调，车机按 seq gap 识别丢包。
-            val written = client.write(ByteBuffer.wrap(wire))
-            if (written <= 0) {
-                packetsDroppedFull++
-                val now = System.nanoTime()
-                if (lastDropFullLogAt == 0L || now - lastDropFullLogAt >= DROP_FULL_LOG_GAP_NANOS) {
-                    lastDropFullLogAt = now
-                    log(
-                        "AUDIO: 数据口缓冲满——已主动丢 $packetsDroppedFull 包" +
-                            "（车机暂停/拥塞时不消费；非阻塞不卡泵，恢复后自动续发）",
-                    )
+        var lastError: Exception? = null
+        for (attempt in 1..SEND_ATTEMPTS) {
+            val client = socket ?: return false
+            try {
+                // 非阻塞：缓冲满时 send 返回 0，绝不卡住调用线程。丢这一包（晚到无意义），
+                // RTP 序号/时间戳上面已经推进过——保持时间轴单调，车机按 seq gap 识别丢包。
+                val written = client.write(ByteBuffer.wrap(wire))
+                if (written <= 0) {
+                    packetsDroppedFull++
+                    val now = System.nanoTime()
+                    if (lastDropFullLogAt == 0L || now - lastDropFullLogAt >= DROP_FULL_LOG_GAP_NANOS) {
+                        lastDropFullLogAt = now
+                        log(
+                            "AUDIO: 数据口缓冲满——已主动丢 $packetsDroppedFull 包" +
+                                "（车机暂停/拥塞时不消费；非阻塞不卡发送线程，恢复后自动续发）",
+                        )
+                    }
+                    resetSendFailures()
+                    return true // 不是链路断，别 stop——丢包是预期行为
                 }
-                true // 不是链路断，别 stop——丢包是预期行为
-            } else {
                 packetsSent++
+                if (codec == AudioCodec.PCM && payload.any { it != 0.toByte() }) signalPackets++
                 bytesSent += wire.size
-                true
+                resetSendFailures()
+                return true
+            } catch (error: IOException) {
+                lastError = error
+                if (attempt < SEND_ATTEMPTS) {
+                    // 一过性错误（EMSGSIZE / ENETUNREACH / 网络切换瞬间）：先把现场打全，
+                    // 再重开数据口补发同一包。UDP 无状态，重开是零成本的。
+                    logSendFailure(error, wire.size)
+                    if (reopenDataSocket()) {
+                        log("AUDIO: 已重开数据口并重发同一包（首发失败：${error.message}）")
+                    } else {
+                        log("AUDIO: 重开数据口失败——这条音频通路已不可用")
+                        return false
+                    }
+                }
             }
-        } catch (error: IOException) {
-            log("AUDIO: UDP 发送失败 - ${error.message}")
+        }
+
+        // 所有尝试都失败：单次按丢包处理，连续多次才认链路真的断了。
+        sendFailures++
+        if (sendFailures < SEND_FAILURES_BEFORE_STOP) {
+            log(
+                "AUDIO: 第 $sendFailures/${SEND_FAILURES_BEFORE_STOP} 次整包发送失败" +
+                    "（${lastError?.message}）——按丢包处理，继续推流",
+            )
+            return true
+        }
+        log("AUDIO: 连续 $sendFailures 次整包发送失败，放弃这条数据口（交给上层重建音频流）")
+        return false
+    }
+
+    /** 成功发出一包（或预期内的缓冲满丢包）即清零连续失败计数。 */
+    private fun resetSendFailures() {
+        if (sendFailures == 0) return
+        log("AUDIO: 发包恢复（连续失败 $sendFailures 次后发出）")
+        sendFailures = 0
+    }
+
+    /**
+     * 重开数据口（同一目标、同一密钥，只换 socket）。
+     *
+     * 为什么要重开：`EMSGSIZE` / `ENETUNREACH` 这类错误由内核在 send 时按**当时的**路由与
+     * MTU 判定，连接式 UDP 还会把上一条 ICMP 的错误延后一拍上报；重开一个 socket 等于
+     * 重新解析路由、清掉挂起的错误，通常立刻就通了。RTP 时间轴与 seq 全在字段上，
+     * 与 socket 无关，所以换 socket 不会让车机看到断点。
+     */
+    private fun reopenDataSocket(): Boolean =
+        try {
+            runCatching { socket?.close() }
+            socket = openDataSocket()
+            true
+        } catch (error: Exception) {
+            socket = null
+            log("AUDIO: 重开数据口异常 - ${error.message}")
             false
         }
+
+    /**
+     * 发包失败的现场诊断（**只在失败时打**，正常零噪声）。
+     *
+     * 2026-11-21 的两份现场里，`Message too long` 那一刻 WiFi 心跳一条事件都没有、
+     * 视频帧照发——「网络断没断」这个问题日志回答不了，只能靠猜 PMTU。这里把当时
+     * 能读到的路况一次打全，下次直接看数字：
+     *  - 包长与 IP/UDP 头（判断离 MTU 还有多少余量）；
+     *  - 各本机接口的 MTU（`wlan0` 被压到 1400 就是答案）；
+     *  - 数据口当时的发送缓冲（系统回收过缓冲也会让大包发不出去）。
+     */
+    private fun logSendFailure(
+        error: Exception,
+        wireSize: Int,
+    ) {
+        val interfaces =
+            runCatching {
+                java.net.NetworkInterface
+                    .getNetworkInterfaces()
+                    ?.toList()
+                    .orEmpty()
+                    .filter { it.isUp && !it.isLoopback }
+                    .mapNotNull { nic -> nic.mtu.takeIf { it > 0 }?.let { "${nic.name} mtu=$it" } }
+            }.getOrDefault(emptyList())
+        val socketBuffer = runCatching { socket?.socket()?.sendBufferSize ?: 0 }.getOrDefault(0)
+        log(
+            "AUDIO: 发包失败现场 —— 目标 $host:$dataPort，包长 ${wireSize}B" +
+                "（含 IP/UDP 头 ${wireSize + 28}B），本机接口 ${interfaces.joinToString("、").ifEmpty { "读不到" }}，" +
+                "发送缓冲 ${socketBuffer / 1024}KB，错误=${error.javaClass.simpleName}: ${error.message}",
+        )
     }
 
     /** 用平台解码器把首帧解回 PCM，记录峰值（后台线程，不阻塞推流）。 */
@@ -1372,7 +1515,7 @@ class AudioSender(
         Thread(
             {
                 try {
-                    val result = AacLcEncoder.decodePeak(payload, sampleRate, CHANNELS)
+                    val result = AacLcEncoder.decodePeak(payload, sampleRate, channelCount)
                     if (result == null) {
                         log("AUDIO: 自检 = 本机解码器没解出样本（首帧 ${payload.size}B）——无法证伪，继续推流")
                         return@Thread
@@ -1414,7 +1557,7 @@ class AudioSender(
         //
         // AAC 通路不做换序：AAC 比特流是字节流，不是 16bit 样本序列，换序会直接把
         // 比特流搅烂（车机解码失败 → 有包无声）。
-        val wirePayload = if (codec == AudioCodec.AAC_LC) pcm else bigEndianS16(pcm)
+        val wirePayload = if (codec == AudioCodec.PCM) bigEndianS16(pcm) else pcm
         val sealed = AirPlayCrypto.chachaSeal(streamKey, AirPlayCrypto.nonce64(nonceCounter), wirePayload, aad)
         val wire = ByteArray(RTP_HEADER_LEN + sealed.size + NONCE_SIZE)
         header.copyInto(wire, 0)

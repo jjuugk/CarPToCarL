@@ -20,6 +20,10 @@ class Iap2LinkChannel(
     private val lock = Object()
     private val controls = LinkedBlockingQueue<ByteArray?>()
     private val readyLatch = CountDownLatch(1)
+    private val startedAtMillis = nowMillis()
+    private var negotiationReadBytes = 0L
+    private var negotiationWrittenBytes = 0L
+    private var negotiationFailure: IOException? = null
 
     @Volatile
     private var terminated = false
@@ -149,9 +153,10 @@ class Iap2LinkChannel(
         }
     }
 
-    /** 等待链路协商完成（会话 10 可写）。 */
+    /** 等待链路协商完成（会话 10 可写），协商中断时保留底层错误。 */
     fun awaitReady(timeoutMillis: Long): Boolean {
         if (!readyLatch.await(timeoutMillis, TimeUnit.MILLISECONDS)) return false
+        negotiationFailure?.let { throw it }
         return !terminated
     }
 
@@ -212,12 +217,13 @@ class Iap2LinkChannel(
             while (true) {
                 val count = stream.read(buffer)
                 if (count < 0) {
-                    finish(null)
+                    finish("对端结束读取（EOF）")
                     return
                 }
                 if (count == 0) continue
                 synchronized(lock) {
                     if (terminated) return
+                    if (!readySignalled) negotiationReadBytes += count
                     dumpInbound(buffer.copyOf(count))
                     engine.feed(buffer.copyOf(count), nowMillis())
                     processEventsLocked()
@@ -226,7 +232,7 @@ class Iap2LinkChannel(
                 }
             }
         } catch (error: Throwable) {
-            finish(error.message ?: error.javaClass.simpleName)
+            finish("读取失败", error)
         }
     }
 
@@ -296,8 +302,9 @@ class Iap2LinkChannel(
         dumpOutbound(bytes)
         try {
             stream.write(bytes)
+            if (!readySignalled) negotiationWrittenBytes += bytes.size
         } catch (error: IOException) {
-            finishLocked(error)
+            finishLocked(IOException("写入失败：${error.message ?: error.javaClass.simpleName}", error))
         }
         signalReadyLocked()
     }
@@ -316,12 +323,21 @@ class Iap2LinkChannel(
         }
     }
 
-    private fun finish(reason: String?) {
-        synchronized(lock) { finishLocked(reason?.let { IOException(it) }) }
+    private fun finish(reason: String, cause: Throwable? = null) {
+        val detail = cause?.let { "：${it.message ?: it.javaClass.simpleName}" }.orEmpty()
+        synchronized(lock) { finishLocked(IOException(reason + detail, cause)) }
     }
 
     private fun finishLocked(failure: IOException?) {
         if (terminated) return
+        if (!readySignalled && !closedLocally) {
+            val elapsed = nowMillis() - startedAtMillis
+            negotiationFailure = IOException(
+                "iAP2 链路协商中断（${failure?.message ?: "链路已关闭"} · 通道已打开 ${elapsed}ms" +
+                    " · 写入 ${negotiationWrittenBytes}B / 收到 ${negotiationReadBytes}B · 对端帧 $peerFrameCount）",
+                failure,
+            )
+        }
         terminated = true
         controls.offer(POISON) // 哨兵：唤醒阻塞的接收方（LBQ 不接受 null）
         readyLatch.countDown()

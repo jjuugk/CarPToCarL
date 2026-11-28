@@ -121,6 +121,17 @@ class Iap2SenderSession(
     private var receiverIdentity: String = ""
 
     /**
+     * 从 0xAA01 证书识别出的首选 MFi 挑战长度（协议核 OID 规则，见 [MfiCertificateLength]）。
+     *
+     * null = 没识别到 / 还没收到证书 → 沿用原「记忆重排 + 逐档试探」。
+     * 识别结果**只插到队首**，失败后仍按原顺序试探，不是硬指定。
+     */
+    private var mfiRecognizedLength: Int? = null
+
+    /** 证书 X.509 Apple 扩展 OID 明确认证的挑战长度（不含参数总长兜底）；外部断链时不得记硬拒绝。 */
+    private var mfiOidRecognizedLength: Int? = null
+
+    /**
      * 本轮 0x4300 用的报文体形态。
      *
      * null = 不启用试错阶梯（没有 Context：单测/纯 JVM），一律用新版嵌套体，行为与
@@ -404,9 +415,6 @@ class Iap2SenderSession(
             return copyOf(end).decodeToString()
         }
 
-        /** 等 StartHID 的窗口：xcertplay 会发（订阅后立即到），DiPlay 不发。 */
-        const val HID_WAIT_NANOS = 2_000_000_000L
-
         /**
          * 等 0x4301 的短窗口（声明会发的测试台毫秒级应答；没声明的车机直接跳过）。
          * 只在「车机没给声明清单」时才会用满窗口——从 10s 收到 3s：真车整个
@@ -519,8 +527,79 @@ class Iap2SenderSession(
         /** 挑战档位（长度, 首次试探窗口）：顺序与窗口由 DiPlay/Audi 双端实测决定。 */
         private val MFI_ATTEMPTS = listOf(32 to 3_000L, 20 to 6_000L, 16 to 3_000L)
 
+        /**
+         * BMW EntryEVO 干净单档：挑战帧的有限重传次数。
+         *
+         * 耗尽只丢这一帧、不拆链、不塞窗口（[sendAwaitingWithBudget] 的 dropWhenExhausted 语义）。
+         * 诊断版用普通 [send]（无限重传到链路死）连发 6 个 challenge 包，车机窗口只有 5 帧，
+         * 全部占满（实车日志「未确认帧已占满车机接收窗口」「积压 9 帧」），后续
+         * 0xaa05/0x5702/0x4300 全堵在发送队列 —— 这才是「连 0x5702 都无应答」的真因。
+         */
+        const val MFI_CLEAN_RETRANSMIT_LIMIT = 1
+
+        /** EntryEVO 干净单档：等 0xaa03/0xaa04 的窗口（真 iPhone 应答在 100ms 级）。 */
+        const val MFI_CLEAN_RESPONSE_WINDOW_MS = 1_500L
+
         /** 真车系接收端特征（0x1D01 name/model/manufacturer 子串，小写比对）。 */
         private val LEGACY_RECEIVER_MARKERS = listOf("audi", "delphi", "mib", "harman", "porsche")
+
+        /**
+         * BMW EntryEVO（阿尔派代工，如 BMW 51953 / Entry Evo / ALPINE Electronics）身份特征。
+         *
+         * 2026-11-21 实车日志：该平台的 0xaa02 挑战 **16B 会直接断链**（32/20B 静默但链路存活）。
+         * 断链后外层在死链路上发 0xaa05 → 整轮会话失败，车机卡在「正在建立连接」。
+         * 因此冷启动时即从基线剔除 16B（不依赖持久化记忆，避免重装/清记忆后第一轮又踩坑）。
+         * 两个标记按 AND 命中，避免误伤同样含 alpine 的其它车机。
+         */
+        private val MFI_BREAKS_ON_16B_MARKERS = listOf("entry evo", "alpine")
+        private const val MFI_BREAKS_ON_16B_LENGTH = 16
+
+        /**
+         * 身份文本是否属于「16B 挑战会断链」的 BMW EntryEVO/ALPINE 平台。
+         * 全部标记按 AND 命中（纯函数，便于单测）。传入的是 [identityText] 的小写结果。
+         */
+        internal fun breaksOn16BChallenge(identityLower: String): Boolean =
+            MFI_BREAKS_ON_16B_MARKERS.all { identityLower.contains(it) }
+
+        // ---- 诊断版：MFi 封装变体扫描（标准三档全失败后的兜底探测）----
+
+        /** 单个诊断变体的收帧窗口（真 iPhone 应答在 100ms 级，1.2s 足够且不过度拖长会话）。 */
+        const val DIAG_VARIANT_WINDOW_MS = 1_200L
+
+        /**
+         * 按变体把 challenge 字节封装成 `0xaa02` 报文体（纯函数，便于单测）。
+         * 全部基于 20B 挑战（EntryEVO 的 16B 会断链，扫描阶段不碰）。
+         */
+        internal fun buildDiagChallenge(variant: DiagChallengeVariant, challenge: ByteArray): ByteArray =
+            when (variant) {
+                DiagChallengeVariant.PARAM0_STD -> Iap2Csm.param(0, challenge)
+                DiagChallengeVariant.RAW -> challenge
+                DiagChallengeVariant.PARAM1 -> Iap2Csm.param(1, challenge)
+                DiagChallengeVariant.PARAM0_ZERO -> Iap2Csm.param(0, ByteArray(challenge.size))
+                DiagChallengeVariant.PARAM0_8B -> Iap2Csm.param(0, challenge.copyOf(8))
+            }
+
+        /** 字节数组转十六进制摘要（诊断日志用；超长截断并标注实际长度）。 */
+        internal fun hexOf(bytes: ByteArray, limit: Int = 64): String {
+            val shown = if (bytes.size > limit) bytes.copyOf(limit) else bytes
+            return shown.joinToString(" ") { "%02x".format(it) } +
+                if (bytes.size > limit) " …(${bytes.size}B)" else ""
+        }
+    }
+
+    /**
+     * 诊断版要逐一试探的 `0xaa02` 挑战封装变体。
+     *
+     * 标准 `param(0, challenge)`（[MFI_ATTEMPTS] 三档）由主流程先试，全失败后才进扫描。
+     * 这里覆盖「车机可能认的其它封装」：裸发、param id≠0、全零 nonce、更短挑战。
+     * 定义在类级别（非 companion 内），便于单测以 Iap2SenderSession.DiagChallengeVariant 引用。
+     */
+    internal enum class DiagChallengeVariant(val label: String) {
+        PARAM0_STD("param0/std"),
+        RAW("raw"),
+        PARAM1("param1"),
+        PARAM0_ZERO("param0/zero-nonce"),
+        PARAM0_8B("param0/8B"),
     }
 
     /** 从 0x1D01 提取接收端身份文本（name/model/manufacturer 小写拼接）——MFi 挑战长度选择用。 */
@@ -618,6 +697,26 @@ class Iap2SenderSession(
         }
         val certificate = expect(Iap2MessageIds.MFI_CERTIFICATE, deadline)
         log("iap2 rx=0xaa01 certificate bytes=${certificate.body.size}（跳过校验）")
+        // 协议核逆向回灌：先从证书扩展区的 Apple OID 识别首选长度（零试探）。
+        // 识别不出就保持 null，runMfiChallenge 完全走原来的基线+记忆试探。
+        val certDer =
+            Iap2Csm.parseParams(certificate.body).firstOrNull { it.id == 0 && it.value.isNotEmpty() }?.value
+                ?: certificate.body
+        mfiOidRecognizedLength = MfiCertificateLength.recognize(certDer)
+        mfiRecognizedLength = mfiOidRecognizedLength
+        if (mfiRecognizedLength != null) {
+            log("iap2 MFi 证书识别 → 首选 ${mfiRecognizedLength}B（协议核 OID 规则；失败自动回退试探）")
+        } else if (MfiCertBytesOption.enabled) {
+            // 证书里没有 Apple 私有 OID（新车型 / 非标准配件常见）：按参数总长粗判一个首猜，
+            // 同样只插队首、猜错自动回退——避免首连盲试 3+6+3 秒。
+            mfiRecognizedLength = MfiCertificateLength.fallbackByParamBytes(certDer.size)
+            log(
+                "iap2 MFi 证书无可识别 OID → 按参数总长 ${certDer.size + MfiCertificateLength.PARAM_HEADER_BYTES}B " +
+                    "兜底首选 ${mfiRecognizedLength}B（>${MfiCertificateLength.CERTIFICATE_PARAM_THRESHOLD_BYTES}→20/否则 32；猜错自动回退）",
+            )
+        } else {
+            log("iap2 MFi 证书未识别到长度——按原基线+记忆逐档试探")
+        }
         // 挑战长度按接收端身份选择（2026-10-11 奥迪字节级实测修正）：
         //  - 真车系（Audi/Delphi MIB 等）：**20B 首试**。真 iPhone 实录（carplay-wifi-extractor
         //    client）与 catplay 发送端都用 20B；奥迪对 20B 秒答。32B 先行会导致车机
@@ -634,21 +733,11 @@ class Iap2SenderSession(
         // 排在 awaitOptionalHid（最多 2s）之后，等于让车机多等 2 秒——凯迪拉克日志里
         // 0xaa05 在 33.248、问候在 35.249，中间空了 2 秒正是那段 HID 等待。
         sendDeviceStateGreetings()
+        drainDeferredPostAuthFrames()
 
-        // ---- 订阅与 HID：0x6800 是可选步骤 ----
-        // xcertplay 在订阅后发 StartHID；DiPlay 删掉了这一步（订阅完直接等 0x5702）。
-        // 因此这里只短暂等待：收到 0x6800 就应答 0x6801，2 秒内没等到就直接继续。
-        //
-        // **新协议代（NEW）干脆不等**：参考实现 link_plus 的 modernBootstrap 分支就是
-        // 「问候完立刻发 0x4300」。我们在这段空等 2 秒，等于让 0x4300 前出现一段静默——
-        // BUICK_8948（E2LB）两次实测里，车机最后一次 ACK 都停在问候的最后一帧（ack=110），
-        // 2 秒后发出的 0x4300 连链路 ACK 都拿不到（2026-11-07 12:33 / 12:39 两轮）。
-        // 晚到的 0x6800 仍会被 expect 循环接住并应答（见 expectOrNull / respondToStartHid）。
-        if (wifiGen == ReceiverProfile.WifiGen.NEW) {
-            log("iap2 新协议代：不在 0x6800 上空等 2s——问候后立刻发 0x4300（与参考实现一致）")
-        } else {
-            awaitOptionalHid(deadline)
-        }
+        // ---- 订阅与 HID：0x6800 纯事件驱动应答 ----
+        // 晚到的 0x6800 在 expectOrNull 与 pumpIncomingForever 中均会就地应答 0x6801，
+        // 不再在问候后按固定墙钟空等（避免拖慢 0x5702/0x4300 并与 Wi-Fi ctrl-int 产生竞态）。
 
         // ---- WiFi 配置交换（两代协议）----
         // 旧协议（0x5702 → 0x5703）：手机请求，车机回 AP 明文——Audi MIB3 走这条。
@@ -1081,11 +1170,22 @@ class Iap2SenderSession(
      *
      * `0x5200` 特判：车机可收清单里**明确没有** 0x52xx 时不回 `0x5201`，
      * 避免给不接受导航数据的车机塞越权消息；清单未到（null）则照回空态。
-     * 没有 maneuver 数据源，所以只回空体——不编造导航报文。
+     * 有 CarLife 诱导数据时回真载荷，没有时仍回空体保住控制通道。
      *
      * @return true = 本帧已作为订阅处理，调用方不必再暂存/记 keep-alive
      */
     private fun answerSubscription(frame: Iap2Csm.Frame): Boolean {
+        if (frame.messageId == Iap2MessageIds.START_POWER_UPDATES) {
+            val battery = Iap2SubscriptionReplies.readBatterySnapshot(context)
+            val body = Iap2SubscriptionReplies.powerUpdateBody(battery)
+            send(Iap2SubscriptionReplies.POWER_UPDATE, body)
+            log("iap2 订阅应答 0xae00 → 0xae01（${body.size}B 电源状态 level=${battery.chargeLevel}% charging=${battery.chargingState}）")
+            return true
+        }
+        if (frame.messageId == Iap2SubscriptionReplies.STOP_POWER_UPDATES) {
+            log("iap2 0xae02 车机停止电源状态订阅")
+            return true
+        }
         val replyId = Iap2SubscriptionReplies.replyIdFor(frame.messageId) ?: return false
         if (replyId == Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE &&
             AccessoryDeclaration.acceptsRouteGuidance() == false
@@ -1093,12 +1193,21 @@ class Iap2SenderSession(
             log("iap2 0x5200 订阅但车机可收清单未声明导航引导——不回 0x5201（按声明裁剪）")
             return true
         }
-        val body = Iap2SubscriptionReplies.idleBodyFor(replyId) ?: return false
+        if (replyId == Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE) {
+            val body = Iap2RouteGuidance.onSubscribe(Iap2RouteGuidance.Link.BT, frame.body)
+            if (body.isEmpty()) {
+                log("iap2 0x5200 导航订阅已登记（尚无导航诱导，待导航开始再发 0x5202/0x5201）")
+            } else {
+                send(replyId, body)
+                log("iap2 订阅应答 0x5200 → 0x5201（${body.size}B，导航引导已就绪）")
+                pushRouteGuidance()
+            }
+            return true
+        }
+        val body = Iap2SubscriptionReplies.idleBodyFor(replyId, requestBody = frame.body) ?: return false
         send(replyId, body)
         val detail =
-            if (replyId == Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE) {
-                "空态；无 maneuver 数据源，暂不主动推导航报文"
-            } else if (replyId == Iap2SubscriptionReplies.CALL_STATE_UPDATE) {
+            if (replyId == Iap2SubscriptionReplies.CALL_STATE_UPDATE) {
                 "空态；蓝牙链路无通话状态源，隧道侧订阅会给真实值"
             } else {
                 "空态"
@@ -1139,6 +1248,11 @@ class Iap2SenderSession(
             if (frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION) {
                 handleLateStartSession(frame)
             }
+            // 0x6800 StartHID：保活阶段晚到时同样就地应答 0x6801，确保不依赖 Phase 1 空等。
+            if (frame.messageId == Iap2MessageIds.START_HID) {
+                respondToStartHid(frame, "保活阶段")
+                continue
+            }
             // 0x5000 NowPlaying 订阅：蓝牙链路（测试台）在这里订阅，回一次 0x5001。
             // 真车（MIB3）的 NowPlaying 订阅走 WiFi 隧道（VirtualIap2Link），此处
             // provider 为 null 时静默忽略，不影响链路。
@@ -1147,6 +1261,11 @@ class Iap2SenderSession(
             }
             // 车机在蓝牙链路上订阅通讯/通话/列表/导航引导：就地回状态，别让它白等 10s
             if (answerSubscription(frame)) continue
+            if (frame.messageId == Iap2SubscriptionReplies.STOP_ROUTE_GUIDANCE_UPDATES) {
+                Iap2RouteGuidance.onUnsubscribe(Iap2RouteGuidance.Link.BT, frame.body)
+                log("iap2 0x5203 车机停止导航引导订阅")
+                continue
+            }
             if (frame.messageId == lastLoggedId) {
                 repeatCount++
                 if (repeatCount % 100 != 0) continue
@@ -1159,7 +1278,8 @@ class Iap2SenderSession(
             }
             log(
                 "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
-                    "(${Iap2MessageIds.nameOf(frame.messageId)}) keep-alive bytes=${frame.body.size}",
+                    "(${Iap2MessageIds.nameOf(frame.messageId)}) keep-alive bytes=${frame.body.size}" +
+                    " body=${hexOf(frame.body)}",
             )
         }
         log("SESSION 保活结束（链路断开）")
@@ -1427,6 +1547,7 @@ class Iap2SenderSession(
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
         log("iap2 重认证完成（tx=0xaa05）——重发设备状态问候与 0x4300")
         sendDeviceStateGreetings()
+        drainDeferredPostAuthFrames()
         sendAvailability()
         return expectOrNull(Iap2MessageIds.CARPLAY_START_SESSION, step())
     }
@@ -1607,6 +1728,32 @@ class Iap2SenderSession(
     }
 
     /**
+     * CarLife 导航诱导到达时主动推 0x5201/0x5202。
+     *
+     * 只有车机在**这条蓝牙链路**上发过 0x5200 时才发；`sendFireAndForget` 内部
+     * 已过 `AccessoryDeclaration.noteSend` 闸门并做线程同步，这里不重复加锁。
+     */
+    fun pushRouteGuidance() {
+        if (AccessoryDeclaration.acceptsRouteGuidance() == false) return
+        for ((messageId, body) in Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.BT)) {
+            sendFireAndForget(messageId, body)
+            log(
+                "iap2 主动推 0x${messageId.toString(16).padStart(4, '0')}" +
+                    "（${body.size}B，CarLife 导航引导）",
+            )
+        }
+    }
+
+    /** 导航心跳：只刷最近一帧 0x5201，避免 DiPlay 30s 陈旧超时清 HUD。 */
+    fun pushRouteGuidanceHeartbeat() {
+        if (AccessoryDeclaration.acceptsRouteGuidance() == false) return
+        for (frame in Iap2RouteGuidance.nextHeartbeatsFor(Iap2RouteGuidance.Link.BT)) {
+            sendFireAndForget(frame.first, frame.second)
+            log("iap2 心跳 0x5201（${frame.second.size}B，刷新 DiPlay 30s 导航超时）")
+        }
+    }
+
+    /**
      * 应答 0x5000 订阅（含重试）。
      *
      * **为什么必须重试**：接收端（WinPlay/DiPlay 测试台）只在 bring-up 后订阅一次
@@ -1757,6 +1904,10 @@ class Iap2SenderSession(
      * 顺序**以按车机持久化的记忆为准**（[MfiLengthMemory]，基线只作冷启动与兜底）：
      * 2026-10-19 奥迪 MMI 0000 实测 20B 静默 6 秒、32B 0.64 秒应答——只靠基线
      * 「真车都 20B 优先」每次连接都白等 6 秒。记忆命中后直接把上次成功的长度排第一。
+     *
+     * 2026-11-22 起，若 [mfiRecognizedLength] 已由证书识别得出（协议核 OID 规则），
+     * 它只**插到队首**，失败后仍按上面这套顺序逐档退路——识别是加速，不是硬指定。
+     *
      * 全部无应答时不抛异常直接返回——我们跳过签名校验，由后续 0x5702 是否获得应答
      * 判定对端是否放行（真车实测无应答后 0xaa05 仍可推进）。
      */
@@ -1765,91 +1916,266 @@ class Iap2SenderSession(
         prefer20First: Boolean = false,
         receiverKey: String,
     ) {
-        val baselineLengths =
+        val baseLengths =
             if (prefer20First) {
                 listOf(MFI_ATTEMPTS[1].first, MFI_ATTEMPTS[0].first, MFI_ATTEMPTS[2].first)
             } else {
                 MFI_ATTEMPTS.map { it.first }
             }
+        // BMW EntryEVO：走「干净单档」——证书已证实是 RSA-1024，challenge 就是 20B。
+        // 不再三档轮转 + 变体轰炸（那会把车机 5 帧窗口塞满，堵死后续 0x5702/0x4300）。
+        val breaksOn16B = breaksOn16BChallenge(receiverKey)
+        if (breaksOn16B) {
+            runEntryEvoCleanChallenge(receiverKey)
+            return
+        }
+        val baselineLengths = baseLengths
         val windowOf = MFI_ATTEMPTS.associate { it.first to it.second }
         val memory = MfiLengthMemory.load(context, receiverKey)
-        val order = MfiLengthMemory.orderAttempts(baselineLengths, memory)
-        if (!memory.isEmpty) {
+        val baselineOrder = MfiLengthMemory.orderAttempts(baselineLengths, memory)
+        // 证书识别只插队首，原顺序（记忆 + 基线）完整保留为失败后的退路。
+        val oidLength = mfiOidRecognizedLength
+        val order =
+            if (oidLength != null) {
+                listOf(oidLength) + baselineOrder.filter { it != oidLength }
+            } else {
+                MfiCertificateLength.prefer(baselineOrder, mfiRecognizedLength)
+            }
+        if (order != baselineOrder) {
+            log(
+                "iap2 MFi 证书识别 ${mfiRecognizedLength}B → 本轮顺序 ${order.joinToString("/")}B" +
+                    "（识别仅做首选，失败后照后续档位试探）",
+            )
+        } else if (!memory.isEmpty) {
             log(
                 "iap2 MFi 按车机记忆（$receiverKey）：${MfiLengthMemory.describe(memory)}" +
                     " → 本轮顺序 ${order.joinToString("/")}B",
             )
         }
-        for ((position, size) in order.withIndex()) {
-            // 已知「静默过」的档位缩短窗口：它已经失败过一次，没必要再等满。
-            val baseWindow = windowOf[size] ?: MFI_ATTEMPTS.last().second
-            val windowMillis =
-                if (size in memory.silent && size != memory.succeeded) {
-                    minOf(baseWindow, MFI_SILENT_RETRY_WINDOW_MS)
-                } else {
-                    baseWindow
+        val deferredDuringChallenge = ArrayList<Iap2Csm.Frame>()
+        try {
+            for ((position, size) in order.withIndex()) {
+                // 已知「静默过」的档位缩短窗口：它已经失败过一次，没必要再等满。
+                val baseWindow = windowOf[size] ?: MFI_ATTEMPTS.last().second
+                val windowMillis =
+                    if (size in memory.silent && size != memory.succeeded) {
+                        minOf(baseWindow, MFI_SILENT_RETRY_WINDOW_MS)
+                    } else {
+                        baseWindow
+                    }
+                val challenge = ByteArray(size).also(random::nextBytes)
+                send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
+                log("iap2 tx=0xaa02 challenge=${size}B（第 ${position + 1} 次，窗口 ${windowMillis}ms）")
+                val window = minOf(System.nanoTime() + windowMillis * 1_000_000L, deadline)
+                var gotResponse = false
+                var gotFailure = false
+                while (true) {
+                    val remaining = (window - System.nanoTime()) / 1_000_000L
+                    if (remaining <= 0) break
+                    val frame = recvFrame(remaining)
+                    if (frame == null) {
+                        if (!channel.isAlive) {
+                            if (size == mfiOidRecognizedLength) {
+                                log("iap2 MFi 挑战期间链路断开（${size}B 由证书 Apple OID 明确认证，不记硬拒绝，等待对端重连）")
+                                throw IOException("iAP2 链路在 MFi 挑战 ${size}B 期间被对端断开（OID 认证长度，未记硬拒绝）")
+                            }
+                            // 挑战期间被对端断开 = **强证据**，走硬拒绝：即使该长度曾被记成
+                            // 「成功」也要推翻（迟到应答的归属歧义，见 MfiLengthMemory.recordHardRejected）。
+                            log("iap2 MFi 挑战期间链路断开（${size}B，对端不接受该长度）——记入该车机断链档位（硬拒绝，可推翻旧的成功记忆并从基线剔除）")
+                            MfiLengthMemory.recordHardRejected(context, receiverKey, size)
+                            // 链路已死，绝不能返回让外层在死链路上发 0xaa05——那会抛
+                            // 「发送 0xaa05 时关闭」的误导性错误、掩盖真正的断链根因。
+                            // 断链由接收端自然重连流程接管（BT 监听仍在跑）。
+                            throw IOException("iAP2 链路在 MFi 挑战 ${size}B 期间被对端断开（该长度已记入断链档位）")
+                        }
+                        continue
+                    }
+                    when (frame.messageId) {
+                        Iap2MessageIds.MFI_RESPONSE -> {
+                            log("iap2 rx=0xaa03 signature bytes=${frame.body.size}（跳过校验）body=${hexOf(frame.body)}")
+                            gotResponse = true
+                        }
+
+                        Iap2MessageIds.MFI_AUTHENTICATION_FAILED -> {
+                            log("iap2 rx=0xaa04 挑战 ${size}B 被拒 body=${hexOf(frame.body)}")
+                            gotFailure = true
+                        }
+
+                        else -> {
+                            log(
+                                "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
+                                    "(${Iap2MessageIds.nameOf(frame.messageId)}) 认证前暂存 body=${hexOf(frame.body)}",
+                            )
+                            if (deferredDuringChallenge.size < maxPendingFrames) {
+                                deferredDuringChallenge += frame
+                            }
+                        }
+                    }
+                    if (gotResponse || gotFailure) break
                 }
-            val challenge = ByteArray(size).also(random::nextBytes)
-            send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
-            log("iap2 tx=0xaa02 challenge=${size}B（第 ${position + 1} 次，窗口 ${windowMillis}ms）")
-            val window = minOf(System.nanoTime() + windowMillis * 1_000_000L, deadline)
-            var gotResponse = false
-            var gotFailure = false
+                if (gotResponse) {
+                    MfiLengthMemory.recordSuccess(context, receiverKey, size)
+                    return
+                }
+                if (gotFailure) {
+                    MfiLengthMemory.recordRejected(context, receiverKey, size)
+                    // 审计留档：挑战长度被车机明确拒绝（0xAA04）。规范说「接受任意长度」
+                    // （SPEC §2.9），真车却各有偏好——这条是「为什么本轮要换档重试」的依据。
+                    ProtocolAudit.record(
+                        ProtocolAudit.Code.MFI_LENGTH_REJECTED,
+                        detail = "0xAA04 拒绝 ${size}B 挑战",
+                        evidence = "已试 $order，命中第 ${position + 1} 档",
+                    )
+                } else {
+                    MfiLengthMemory.recordSilent(context, receiverKey, size)
+                }
+                if (position < order.size - 1) {
+                    log("iap2 MFi ${size}B 无应答，改用 ${order[position + 1]}B 重试")
+                } else {
+                    log("iap2 MFi 标准三档全部无应答——跳过校验直接发 0xaa05（由 0x5702 判定车机是否放行）")
+                }
+            }
+        } finally {
+            for (frame in deferredDuringChallenge) {
+                if (pendingFrames.size < maxPendingFrames) pendingFrames += frame
+            }
+        }
+        // 注意：不再无条件进入变体扫描。诊断版曾在此连发 6 个 challenge 包，把车机 5 帧
+        // 接收窗口塞满，反而堵死后续 0x5702/0x4300（BMW EntryEVO 实车日志 L542/L595）。
+        // BMW EntryEVO 已在函数开头走 runEntryEvoCleanChallenge；其它车机保持原三档语义。
+    }
+
+    /**
+     * BMW EntryEVO 干净单档 MFi 挑战（避免诊断版的堆包塞窗）。
+     *
+     * 实车证据（2026-11-21 21:24 日志）：车机 0xaa01 回的是 **RSA-1024** Apple 配件证书
+     * （公钥 `02 81 81 00 a4 df...`，模数 128 字节），签名挑战按规范就是 **20B**；
+     * 16B 那次是被对端直接断链。所以这里只发一次 20B，并用有限重传（耗尽只丢帧不拆链），
+     * 让 0xaa05 / 0x5702 / 0x4300 拿到干净的发送窗口——那才是判定车机是否放行的关键。
+     *
+     * 收帧阶段把车机回的**每一帧 body 原样记录**（含未知 ID，如每秒一次的 0x0105），
+     * 便于这一轮就把「车机到底回没回 0xaa03 / 有没有其它握手」一次性看清。
+     */
+    private fun runEntryEvoCleanChallenge(receiverKey: String) {
+        log(
+            "iap2 MFi [EntryEVO 干净单档] 识别到 BMW EntryEVO/ALPINE（$receiverKey）——" +
+                "证书=RSA-1024，challenge=20B；单发一次、有限重传 $MFI_CLEAN_RETRANSMIT_LIMIT，" +
+                "不做变体扫描（避免塞满车机 5 帧窗口）",
+        )
+        val challenge = ByteArray(20).also(random::nextBytes)
+        // 有限重传 + 耗尽只丢帧不拆链：challenge 拿不到 0xaa03 也不该拆掉还活着的链路。
+        sendAwaitingWithBudget(
+            Iap2MessageIds.MFI_REQUEST_CHALLENGE,
+            Iap2Csm.param(0, challenge),
+            MFI_CLEAN_RETRANSMIT_LIMIT,
+        )
+        log("iap2 tx=0xaa02 challenge=20B（EntryEVO 干净单档）")
+
+        val deferredDuringChallenge = ArrayList<Iap2Csm.Frame>()
+        val end = System.nanoTime() + MFI_CLEAN_RESPONSE_WINDOW_MS * 1_000_000L
+        var gotResponse = false
+        try {
             while (true) {
-                val remaining = (window - System.nanoTime()) / 1_000_000L
-                if (remaining <= 0) break
-                val frame = recvFrame(remaining)
+                val remain = (end - System.nanoTime()) / 1_000_000L
+                if (remain <= 0) break
+                val frame = recvFrame(remain)
                 if (frame == null) {
                     if (!channel.isAlive) {
-                        // 挑战期间被对端断开 = **强证据**，走硬拒绝：即使该长度曾被记成
-                        // 「成功」也要推翻（迟到应答的归属歧义，见 MfiLengthMemory.recordHardRejected）。
-                        log("iap2 MFi 挑战期间链路断开（${size}B，对端不接受该长度）——记入该车机被拒档位（硬拒绝，可推翻旧的成功记忆）")
-                        MfiLengthMemory.recordHardRejected(context, receiverKey, size)
-                        return
+                        // 20B 若也断链，这是比 16B 更强的硬件级拒绝证据，如实抛出。
+                        throw IOException("iAP2 链路在 MFi 20B 干净单档挑战期间被对端断开")
                     }
                     continue
                 }
                 when (frame.messageId) {
                     Iap2MessageIds.MFI_RESPONSE -> {
-                        log("iap2 rx=0xaa03 signature bytes=${frame.body.size}（跳过校验）")
+                        log("iap2 rx=0xaa03 signature bytes=${frame.body.size}（跳过校验）body=${hexOf(frame.body)}")
                         gotResponse = true
+                        MfiLengthMemory.recordSuccess(context, receiverKey, 20)
                     }
-
                     Iap2MessageIds.MFI_AUTHENTICATION_FAILED -> {
-                        log("iap2 rx=0xaa04 挑战 ${size}B 被拒")
-                        gotFailure = true
+                        log("iap2 rx=0xaa04 挑战 20B 被拒 body=${hexOf(frame.body)}")
+                        MfiLengthMemory.recordRejected(context, receiverKey, 20)
                     }
-
-                    else ->
+                    else -> {
                         log(
                             "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
-                                "(${Iap2MessageIds.nameOf(frame.messageId)})",
+                                "(${Iap2MessageIds.nameOf(frame.messageId)}) 认证前暂存 body=${hexOf(frame.body)}",
                         )
+                        if (deferredDuringChallenge.size < maxPendingFrames) {
+                            deferredDuringChallenge += frame
+                        }
+                    }
                 }
-                if (gotResponse || gotFailure) break
+                if (gotResponse) break
             }
-            if (gotResponse) {
-                MfiLengthMemory.recordSuccess(context, receiverKey, size)
-                return
-            }
-            if (gotFailure) {
-                MfiLengthMemory.recordRejected(context, receiverKey, size)
-                // 审计留档：挑战长度被车机明确拒绝（0xAA04）。规范说「接受任意长度」
-                // （SPEC §2.9），真车却各有偏好——这条是「为什么本轮要换档重试」的依据。
-                ProtocolAudit.record(
-                    ProtocolAudit.Code.MFI_LENGTH_REJECTED,
-                    detail = "0xAA04 拒绝 ${size}B 挑战",
-                    evidence = "已试 $order，命中第 ${position + 1} 档",
-                )
-            } else {
-                MfiLengthMemory.recordSilent(context, receiverKey, size)
-            }
-            if (position < order.size - 1) {
-                log("iap2 MFi ${size}B 无应答，改用 ${order[position + 1]}B 重试")
-            } else {
-                log("iap2 MFi 挑战全部无应答——跳过校验直接发 0xaa05（由 0x5702 判定车机是否放行）")
+        } finally {
+            for (frame in deferredDuringChallenge) {
+                if (pendingFrames.size < maxPendingFrames) pendingFrames += frame
             }
         }
+        if (gotResponse) {
+            MfiLengthMemory.recordSuccess(context, receiverKey, 20)
+        } else {
+            MfiLengthMemory.recordSilent(context, receiverKey, 20)
+            log("iap2 MFi [EntryEVO 干净单档] 20B 窗口内无 0xaa03——跳过校验照常发 0xaa05，窗口未被堆包占用")
+        }
+    }
+
+    /**
+     * 诊断版：标准 `0xaa02` 三档全失败后，逐一试探其它封装变体。
+     *
+     * 目的不是「蒙对」，而是**采集证据**：车机对本车 Unknown 报文（如 0x7301）一直被旧代码
+     * 只记 ID 丢 body。这里把每个变体的 tx body 和车机回的每一帧 body 原样打进 main_debug.log，
+     * 一次实车就能看清车机到底认哪种 challenge 封装、拒绝时回什么。任一变体收到 0xaa03 立即
+     * 记录成功并返回。链路断开即停（不制造额外断链）。
+     */
+    private fun runDiagnosticChallengeSweep(receiverKey: String) {
+        log("iap2 DIAG ═══ MFi 封装诊断扫描开始（5 种变体，每种窗口 ${DIAG_VARIANT_WINDOW_MS}ms）═══")
+        for (variant in DiagChallengeVariant.values()) {
+            if (!channel.isAlive) {
+                log("iap2 DIAG 链路已断，停止扫描")
+                return
+            }
+            val challenge = ByteArray(20).also(random::nextBytes)
+            val body = buildDiagChallenge(variant, challenge)
+            send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, body)
+            log("iap2 DIAG tx=0xaa02 variant=${variant.label} body=${hexOf(body)}")
+            val end = System.nanoTime() + DIAG_VARIANT_WINDOW_MS * 1_000_000L
+            var anyRx = false
+            var gotSignature = false
+            while (true) {
+                val remain = (end - System.nanoTime()) / 1_000_000L
+                if (remain <= 0) break
+                val frame = recvFrame(remain)
+                if (frame == null) {
+                    if (!channel.isAlive) break
+                    continue
+                }
+                anyRx = true
+                log(
+                    "iap2 DIAG rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
+                        "(${Iap2MessageIds.nameOf(frame.messageId)}) body=${hexOf(frame.body)}",
+                )
+                if (frame.messageId == Iap2MessageIds.MFI_RESPONSE) {
+                    log("iap2 DIAG ★ 变体 ${variant.label} 触发 0xaa03 签名！body=${hexOf(frame.body)}")
+                    MfiLengthMemory.recordSuccess(context, receiverKey, 20)
+                    gotSignature = true
+                    break
+                }
+                if (frame.messageId == Iap2MessageIds.MFI_AUTHENTICATION_FAILED) {
+                    log("iap2 DIAG 变体 ${variant.label} 收到 0xaa04 拒绝 body=${hexOf(frame.body)}")
+                    break
+                }
+            }
+            if (!anyRx && channel.isAlive) {
+                log("iap2 DIAG 变体 ${variant.label} 静默（窗口内零应答）")
+            }
+            if (gotSignature) {
+                log("iap2 DIAG ═══ 命中变体 ${variant.label}，提前结束扫描 ═══")
+                return
+            }
+        }
+        log("iap2 DIAG ═══ 扫描完毕，无变体触发 0xaa03 ═══")
     }
 
     @Synchronized
@@ -1994,15 +2320,9 @@ class Iap2SenderSession(
                 }
                 continue
             }
-            // 0x6800 StartHID 晚到：新协议代不再空等它，但它真到了必须就地应答，
-            // 否则车机的 HID 通道永远停在「已请求未应答」，触摸/方控就没了。
+            // 0x6800 StartHID：纯事件驱动就地应答 0x6801，无需在 Phase 1 阻塞空等。
             if (frame.messageId == Iap2MessageIds.START_HID) {
-                log("iap2 rx=0x6800 start-hid bytes=${frame.body.size}（晚到——就地应答 0x6801）")
-                send(
-                    Iap2MessageIds.DEVICE_HID_REPORT,
-                    Iap2Csm.u16(0, 0),
-                    Iap2Csm.param(1, byteArrayOf(0)),
-                )
+                respondToStartHid(frame, "等待目标帧期间")
                 continue
             }
             // 等待目标帧期间到达的订阅：先回状态（否则车机 ~10s 后关控制通道），
@@ -2010,7 +2330,8 @@ class Iap2SenderSession(
             if (answerSubscription(frame)) continue
             log(
                 "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
-                    "(${Iap2MessageIds.nameOf(frame.messageId)})，非预期，暂存待后续消费",
+                    "(${Iap2MessageIds.nameOf(frame.messageId)})，非预期，暂存待后续消费" +
+                    " body=${hexOf(frame.body)}",
             )
             pendingFrames += frame
             if (pendingFrames.size > maxPendingFrames) {
@@ -2023,51 +2344,45 @@ class Iap2SenderSession(
         }
     }
 
-    private fun awaitOptionalHid(deadline: Long) {
-        // 声明清单里没有 StartHID 就不等（DiPlay/奥迪实测均不发，旧流程每轮白等 2s）。
-        if (accessoryDeclaresSend(Iap2MessageIds.START_HID) == false) {
-            log("iap2 车机未声明会发 0x6800 StartHID——跳过 2s 等待")
-            return
-        }
-        val hidWindowNanos = minOf(System.nanoTime() + HID_WAIT_NANOS, deadline)
-        while (true) {
-            val remaining = (hidWindowNanos - System.nanoTime()) / 1_000_000L
-            if (remaining <= 0) {
-                // 措辞要看声明：车机在 0x1D01 的发送清单里**有** 0x6800 时（别克 E2LB、
-                // 凯迪拉克 Cinemo 都有）它只是这一刻还没发——写成「该接收端不发 StartHID」
-                // 会让人以为清单没声明，和上面那行「StartHID=会发」自相矛盾。
-                log(
-                    "iap2 ${HID_WAIT_NANOS / 1_000_000_000}s 内未收到 0x6800 StartHID" +
-                        (if (accessoryDeclaresSend(Iap2MessageIds.START_HID) == true) {
-                            "（车机声明会发，可能等 0x4300 之后才开 HID）——继续"
-                        } else {
-                            "（车机未声明清单，按不发处理）——继续"
-                        }),
-                )
-                return
-            }
-            val frame = recvFrame(remaining)
-            if (frame == null) {
-                if (!channel.isAlive) return // 链路已死：交给后续 expect 报出明确错误
-                continue
-            }
-            when (frame.messageId) {
-                Iap2MessageIds.START_HID -> {
-                    log("iap2 rx=0x6800 start-hid bytes=${frame.body.size}")
-                    send(
-                        Iap2MessageIds.DEVICE_HID_REPORT,
-                        Iap2Csm.u16(0, 0),
-                        Iap2Csm.param(1, byteArrayOf(0)),
-                    )
-                    return
-                }
+    private fun respondToStartHid(
+        frame: Iap2Csm.Frame,
+        phase: String,
+    ) {
+        log("iap2 rx=0x6800 start-hid bytes=${frame.body.size}（$phase——就地应答 0x6801）")
+        send(
+            Iap2MessageIds.DEVICE_HID_REPORT,
+            Iap2Csm.u16(0, 0),
+            Iap2Csm.param(1, byteArrayOf(0)),
+        )
+    }
 
-                else ->
-                    log(
-                        "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
-                            "(${Iap2MessageIds.nameOf(frame.messageId)})",
-                    )
+    /**
+     * 认证（0xAA05）及设备问候完成后，派发认证期间早到并暂存的 `0x6800 StartHID` / 各类订阅帧；
+     * 若 `0xAE02 StopPowerUpdates` 已取消早到的 `0xAE00`，则不再补发 `0xAE01`。
+     * 非订阅业务帧保留在 [pendingFrames] 中供后续 `expectOrNull` 正常消费。
+     */
+    private fun drainDeferredPostAuthFrames() {
+        if (pendingFrames.isEmpty()) return
+        val snapshot = pendingFrames.toList()
+        pendingFrames.clear()
+        var powerSubRequested = false
+        for (frame in snapshot) {
+            when (frame.messageId) {
+                Iap2MessageIds.START_POWER_UPDATES -> powerSubRequested = true
+                Iap2SubscriptionReplies.STOP_POWER_UPDATES -> {
+                    powerSubRequested = false
+                    log("iap2 0xae02 取消认证前早到的电源订阅")
+                }
+                Iap2MessageIds.START_HID -> respondToStartHid(frame, "认证前早到")
+                else -> {
+                    if (!answerSubscription(frame)) {
+                        pendingFrames += frame
+                    }
+                }
             }
+        }
+        if (powerSubRequested) {
+            answerSubscription(Iap2Csm.Frame(Iap2MessageIds.START_POWER_UPDATES, ByteArray(0)))
         }
     }
 
@@ -2262,8 +2577,13 @@ class Iap2SenderSession(
             Iap2CapabilityReport.report(log, "iap2 0x1d01 ", "可收清单", receives, isReceiveList = true)
             if (AccessoryDeclaration.acceptsRouteGuidance() == true) {
                 log(
-                    "iap2 0x1d01 ★ 车机声明接受导航引导(0x52xx) → 收到 0x5200 订阅会回 " +
-                        "0x5201 空态保住控制通道；maneuver 数据源未接入，暂不主动推导航报文",
+                    "iap2 0x1d01 ★ 车机声明接受导航引导(0x52xx) → 0x5200 订阅回 0x5201" +
+                        "（CarLife 有诱导时为真载荷，否则空态），并按需补推 0x5202 + 心跳",
+                )
+            } else if (Iap2RouteGuidance.blockedByDeclaration()) {
+                log(
+                    "iap2 0x1d01 ★ 车机可收清单无导航引导(0x52xx)" +
+                        " → 明确不发送 0x5201/0x5202（含 0x5200 订阅应答与 10s 心跳）",
                 )
             }
             // 车机画像（信号收口点）：身份 + 双清单 + 组件声明 → era/wifiGen 一行判定，
@@ -2386,11 +2706,7 @@ class Iap2SenderSession(
         }
 
     /** 设备 UUID：由蓝牙 MAC 确定性派生，跨会话稳定（车机按它标识设备）。 */
-    private fun deviceUuid(): String =
-        java.util.UUID
-            .nameUUIDFromBytes(bluetoothMac.toByteArray())
-            .toString()
-            .uppercase()
+    private fun deviceUuid(): String = io.github.shaonialife.carptocar.util.DeviceIdentity.deviceUuid(bluetoothMac)
 
     /**
      * NUL 结尾的 CSM 字符串。**必须去掉全部尾部 NUL，不能只去一个**：

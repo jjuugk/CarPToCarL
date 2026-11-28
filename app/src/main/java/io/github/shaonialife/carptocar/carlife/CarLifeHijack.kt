@@ -2,10 +2,12 @@ package io.github.shaonialife.carptocar.carlife
 
 import android.content.Context
 import io.github.shaonialife.carptocar.audio.AudioRatePreference
-import io.github.shaonialife.carptocar.audio.AudioSource
+import io.github.shaonialife.carptocar.input.TouchDomainMapping
+import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.media.MediaSessionsState
+import io.github.shaonialife.carptocar.session.CarNightMode
 import io.github.shaonialife.carptocar.video.FirstFramePolicy
-import io.github.shaonialife.carptocar.video.VideoSender
+import io.github.shaonialife.carptocar.video.VideoSink
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -158,9 +160,19 @@ object CarLifeHijack {
     @Volatile
     private var client: CarLifeHuClient? = null
 
+    @Volatile
+    internal var navigationNowPlayingEnabled = false
+        set(value) {
+            field = value
+            if (!value) client?.navigationDisplay?.clear()
+        }
+
+    internal fun navigationDisplay() =
+        client?.takeIf { navigationNowPlayingEnabled && it.isRunning }?.navigationDisplay?.current()
+
     /** 当前会话的视频通道；为 null 时收到的帧只进 GOP 缓存。 */
     @Volatile
-    private var sender: VideoSender? = null
+    private var sender: VideoSink? = null
 
     /**
      * 「当期首帧已送达 → 需要补一次 RECORD」的一次性标记。
@@ -242,32 +254,42 @@ object CarLifeHijack {
         }
     }
 
-    /** 最近一条 CarLife 媒体信息（0x10035，歌名/歌手/封面）。供 iAP2 0x5001 转发。 */
-    @Volatile
-    var latestMediaInfo: CarLifeMediaInfo? = null
-        private set
-
     /**
-     * 最近一条**非歌词行**的媒体信息（真实歌名）。
+     * 最近一次 `0x10035` 的**同批快照**：当前行、真实曲目、到达时刻。
      *
-     * CarLife 把逐行歌词也当成一条媒体信息推（`artist == "<album>-<artist>"`，
-     * 见 [LyricLines]），[latestMediaInfo] 会很快被歌词行覆盖掉。歌名基线单独留一份，
-     * 用来判断「MediaSession 与 CarLife 是不是同一首歌」——见
-     * [io.github.shaonialife.carptocar.iap2.NowPlayingSourcePolicy]。
+     * 三者必须同源。此前是三个独立的 `@Volatile`，先写「真实曲目」再写「当前行」再写
+     * 时间戳——中间任何一个读点都能凑出「新歌词行 + 上一首的真实曲目 + 新的时间戳」
+     * 这种不存在的组合，于是歌词会挂到刚切的那首歌上（跨批次混用）。
      */
+    internal data class MediaInfoSnapshot(
+        /** 当前行，可能本身就是歌词行。 */
+        val latest: CarLifeMediaInfo,
+        /** 最近一条**非歌词行**（真实歌名）；从没有过则为 null。 */
+        val song: CarLifeMediaInfo?,
+        /** 这条信息的到达时刻（`SystemClock.uptimeMillis()`）。 */
+        val receivedAtMs: Long,
+    )
+
     @Volatile
-    var latestSongMediaInfo: CarLifeMediaInfo? = null
+    internal var mediaInfoSnapshot: MediaInfoSnapshot? = null
         private set
 
+    /** 最近一条 CarLife 媒体信息（0x10035，歌名/歌手/封面）。供 iAP2 0x5001 转发。 */
+    val latestMediaInfo: CarLifeMediaInfo?
+        get() = mediaInfoSnapshot?.latest
+
+    /** 最近一条**非歌词行**的媒体信息（真实歌名）。 */
+    val latestSongMediaInfo: CarLifeMediaInfo?
+        get() = mediaInfoSnapshot?.song
+
     /**
-     * 最近一条媒体信息的到达时刻（`SystemClock.uptimeMillis()`；0 = 本轮还没收到过）。
+     * 最近一条媒体信息的到达时刻（0 = 本轮还没收到过）。
      *
      * 歌词行只在「CarLife 还在推」时才有资格顶掉 MediaSession 的歌名，
      * 窗口长度见 [io.github.shaonialife.carptocar.iap2.NowPlayingSourcePolicy.LYRIC_WINDOW_MILLIS]。
      */
-    @Volatile
-    var latestMediaInfoAtMillis: Long = 0L
-        private set
+    val latestMediaInfoAtMillis: Long
+        get() = mediaInfoSnapshot?.receivedAtMs ?: 0L
 
     /**
      * 最近一次播放进度（ms）与采样时刻（`SystemClock.elapsedRealtime()`）。
@@ -311,6 +333,51 @@ object CarLifeHijack {
         mediaInfoListeners.remove(listener)
     }
 
+    /**
+     * 最近一条 CarLife 导航诱导（0x10030，转向/路名/距离）。
+     *
+     * 与媒体信息一样做成「状态 + 监听器」：状态供 iAP2 侧在收到 0x5200 订阅时
+     * 立即补一帧，监听器供上层在每条诱导到达时主动推 0x5201/0x5202。
+     */
+    @Volatile
+    var latestNaviNextTurn: CarLifeNaviNextTurn? = null
+        private set
+
+    @Volatile
+    var latestNaviNextTurnAtMs: Long = 0L
+        private set
+
+    /** 累计收到的诱导条数（含开始/结束），仅供日志与诊断。 */
+    @Volatile
+    var naviNextTurnCount: Int = 0
+        private set
+
+    /**
+     * CarLife+ 引擎控制通道意外断开（非本进程主动停止）。
+     *
+     * 上层收到后同步补发 iAP2 0x5201 清除帧，避免 HUD 等 DiPlay 30s 陈旧兜底才消失。
+     */
+    @Volatile
+    var onNaviSourceDisconnected: (() -> Unit)? = null
+
+    private val naviNextTurnListeners =
+        java.util.concurrent.CopyOnWriteArrayList<(CarLifeNaviNextTurn) -> Unit>()
+
+    fun addNaviNextTurnListener(listener: (CarLifeNaviNextTurn) -> Unit) {
+        naviNextTurnListeners.add(listener)
+    }
+
+    fun removeNaviNextTurnListener(listener: (CarLifeNaviNextTurn) -> Unit) {
+        naviNextTurnListeners.remove(listener)
+    }
+
+    private fun onNaviNextTurn(info: CarLifeNaviNextTurn) {
+        latestNaviNextTurn = info
+        latestNaviNextTurnAtMs = android.os.SystemClock.elapsedRealtime()
+        naviNextTurnCount++
+        naviNextTurnListeners.forEach { runCatching { it(info) } }
+    }
+
     private var worker: Thread? = null
 
     /**
@@ -325,6 +392,7 @@ object CarLifeHijack {
             audioSink?.setPlaybackPaused(
                 !mediaPlayback.canForwardPcm,
                 indefinite = mediaPlayback.pauseHeldByCar,
+                autoRelease = mediaPlayback.pauseAutoRelease,
             )
             updateAudioPlayback(media = mediaPlayback.playing)
         }
@@ -344,6 +412,7 @@ object CarLifeHijack {
             sink.setPlaybackPaused(
                 !mediaPlayback.canForwardPcm,
                 indefinite = mediaPlayback.pauseHeldByCar,
+                autoRelease = mediaPlayback.pauseAutoRelease,
             )
             updateAudioPlayback(media = mediaPlayback.playing, navigation = false)
             true
@@ -376,6 +445,29 @@ object CarLifeHijack {
 
     @Volatile
     private var viewH = 0
+
+    /**
+     * 「触摸域自适应」开关（设置项，**默认关**；见 `DisplayPrefs.adaptiveTouchDomain`）。
+     *
+     * 开启后，若车机 HID 上报的坐标域明显大于视图域（观测上限超出），
+     * 就按观测上限把上报域线性缩到视图域——专治「点右侧总落到右边缘」的漂移。
+     * 关闭时 `handleTouch` 完全保持原样透传，行为与历史版本一致。
+     */
+    @Volatile
+    var adaptiveTouchDomain: Boolean = false
+
+    /**
+     * 本次手势锁定的映射域（0 = 不映射）。
+     *
+     * 观测上限会随手指移动增长，逐帧重算会让一笔拖拽中途比例跳变、落点抖动，
+     * 所以在 DOWN 时算一次、整笔复用（见 `TouchDomainMapping`）。
+     */
+    private var gestureDomainW = 0
+    private var gestureDomainH = 0
+
+    /** 上一次因「映射域变化」打过日志的域值（-1 = 尚未打过），避免每笔手势刷屏。 */
+    private var loggedDomainW = -1
+    private var loggedDomainH = -1
 
     /**
      * 当前画布尺寸（触摸报文坐标系）；未接管时为 0。
@@ -458,6 +550,33 @@ object CarLifeHijack {
     /** 未开启音频通道时被丢弃的 PCM 累计字节（限频提示）。 */
     private var audioDroppedBytes = 0L
     private var lastAudioDropLog = 0L
+
+    /**
+     * 「引擎还在推 PCM，但这条音频通道**已经建成又停了**」的累计次数与最近时刻。
+     *
+     * 与上面 [audioDroppedBytes] 的区别是**成因**：这里是「本来有流、被 stop 掉了」
+     * （发包失败、拆链收尾没建回来），而不是「本次连接没要声音」。前者是可自愈的故障，
+     * 后者是用户的意图——两者混在一起自动重建就变成瞎折腾。
+     *
+     * 2026-11-21 现场：`Message too long` 之后音频流被 stop，此后 10 分钟里引擎每 10 秒
+     * 推一次 PCM、每 10 秒丢一次，日志喊了 60 遍「音频流已停」却没有任何人接手，
+     * 用户只能手动重启。这个计数器就是给 [io.github.shaonialife.carptocar.SessionController]
+     * 的音频自愈看门狗用的信号源。
+     */
+    @Volatile
+    var audioDeadDrops: Int = 0
+        private set
+
+    /** 最近一次「音频流已停但仍收到 PCM」的 uptimeMillis；0 = 从来没有过。 */
+    @Volatile
+    var audioDeadDropAtMillis: Long = 0L
+        private set
+
+    /** 自愈重建成功后清零（否则看门狗会拿着旧计数马上又触发一次）。 */
+    fun resetAudioDeadDrops() {
+        audioDeadDrops = 0
+        audioDeadDropAtMillis = 0L
+    }
 
     /** 最近一个 GOP 缓存（从关键帧起），供会话建立瞬间「补历史帧」。 */
     private val gop = ArrayDeque<Pair<ByteArray, Boolean>>()
@@ -544,15 +663,49 @@ object CarLifeHijack {
     fun sendCarGps(fix: CarGpsFix): Boolean = client?.sendCarGps(fix) ?: false
 
     /**
-     * 车机语音键 → CarLife 硬键（0x68008）。
+     * 把 CarPlay 车机的昼夜状态送进手机 CarLife+ 引擎（0x18078 主题切换）。
      *
-     * [keycode] 取 [CarLifeProtocol.HardKey.VR_START]（起识别）或
-     * [CarLifeProtocol.HardKey.VR_STOP]（长按松手时收尾）。CarLife+ 收到后用它
-     * **自己的麦克风**起语音识别，不需要我们回传车机麦克风，所以这里只是一条控制命令，
-     * 不牵扯音频通道。
+     * 未接管 / 引擎未连上时返回 false。注意命令必须经调用方的 CarLife 命令线程池
+     * 投递（[SessionController] 里是 `carLifeCommandSender`），不能占 iAP2 收帧线程。
+     */
+    fun sendThemeChange(night: Boolean): Boolean = client?.sendThemeChange(night) ?: false
+
+    /**
+     * 车机语音键 → CarLife 硬键 `0x68008`（AMcar 同款）。
+     *
+     * 按用户 2026-11-24 的「全盘照抄」决定，起识别退回 `keycode=33 (0x21)`，
+     * 收尾发 `keycode=34 (0x22)`；不再走 1.2.78 引入的 `0x10066`。
+     * 两条都只写控制通道：CarLife+ 用**手机自己的麦克风**识别，不牵扯音频通道。
      */
     fun sendVoiceKey(keycode: Int = CarLifeProtocol.HardKey.VR_START): Boolean =
         client?.sendHardKeyCode(keycode) ?: false
+
+    /**
+     * 旋钮硬键 → touch 通道（9340）。开源实证 0x68008 属 touch 类消息，
+     * 之前走 command 通道 socket 写成功但引擎不处理，见
+     * [CarLifeHuClient.sendKnobHardKeyOnTouch] 的定谳注释。仅旋钮 debug 用。
+     */
+    fun sendKnobHardKey(keycode: Int): Boolean =
+        client?.sendKnobHardKeyOnTouch(keycode) ?: false
+
+    /**
+     * 打开 9242 的麦克风写回器（AMcar 实验桥）。未接管 / 端口连不上时返回 null；
+     * 关闭时由 [closeSocket] 一并释放 9242 写通道。
+     */
+    internal fun openMicWriter(
+        closeSocket: () -> Unit,
+        failed: () -> Unit,
+    ): AmcarMicWriter? {
+        val out = client?.openMicOutput() ?: return null
+        return AmcarMicWriter(
+            output = out,
+            closeSocket = {
+                client?.closeMicOutput()
+                closeSocket()
+            },
+            failed = failed,
+        )
+    }
 
     /**
      * 车机媒体键 → CarLife 硬键（0x68008），供无通知监听授权或第三方播放器场景兜底。
@@ -598,13 +751,18 @@ object CarLifeHijack {
      * `HU_PAUSE_MEDIA (0x1800E)`（幂等暂停，非翻转键），保证未授予通知使用权时也能真正停住音乐。
      *
      * @return 调用前源侧确实处于播放态时返回 true（供上层记录「是否由本次车机静音暂停」）。
+     * @param autoRelease true = 临时借用（BORROWED_CONSTRAINED）：超时且主音频归还后自动放行 PCM；
+     *   永久接管（TAKEN_PERMANENTLY）保持 false，真让出、不自动放行，避免与车机原声双声。
      */
-    fun pauseMediaFromCar(reason: String): Boolean {
+    fun pauseMediaFromCar(
+        reason: String,
+        autoRelease: Boolean = false,
+    ): Boolean {
         val wasPlaying: Boolean
         synchronized(audioPlaybackLock) {
             wasPlaying = (knownMediaPlaying() ?: mediaPlayback.playing) || mediaAudioActive
-            mediaPlayback.onCarPause()
-            audioSink?.setPlaybackPaused(true, indefinite = true)
+            mediaPlayback.onCarPause(autoRelease = autoRelease)
+            audioSink?.setPlaybackPaused(true, indefinite = true, autoRelease = autoRelease)
             audioSink?.clearPendingPcm()
             updateAudioPlayback(media = false)
         }
@@ -687,6 +845,13 @@ object CarLifeHijack {
     var onVoiceSession: ((Boolean) -> Unit)? = null
 
     /**
+     * 引擎请求/结束使用车机麦克风（0x10024 / 0x10023）。
+     * AMcar 实验桥接线用；未接时引擎侧报文只记日志。
+     */
+    @Volatile
+    var onCarMicRequest: ((Boolean) -> Unit)? = null
+
+    /**
      * 语音会话期间收到一包 TTS PCM（9241）。上层据此区分「助手正在说话」与「正在收音」。
      *
      * 高频回调（每包一次）：实现里只许更新时间戳，不能做任何阻塞动作。
@@ -735,6 +900,20 @@ object CarLifeHijack {
         multiMoves = 0
         observedMaxX = 0
         observedMaxY = 0
+        gestureDomainW = 0
+        gestureDomainH = 0
+        loggedDomainW = -1
+        loggedDomainH = -1
+        // 设置项每次接管时重读：开关可能在 App 未重启的情况下被改过
+        adaptiveTouchDomain = DisplayPrefs.adaptiveTouchDomain(context)
+        log(
+            if (adaptiveTouchDomain) {
+                "CARLIFE: 触摸域自适应已开启——触摸超出画面时按实测上报域映射" +
+                    "（判定行：「触摸域自适应——上报域 … → 视图 …」）"
+            } else {
+                "CARLIFE: 触摸域自适应关闭——触摸坐标原样透传（与历史版本一致）"
+            },
+        )
         hasVideo = false
         lastSourceFrameAt = 0L
         stallSince = 0L
@@ -792,7 +971,7 @@ object CarLifeHijack {
      * 开关见 [io.github.shaonialife.carptocar.video.FirstFramePolicy]（可一键回退）。
      */
     fun attach(
-        videoSender: VideoSender,
+        videoSender: VideoSink,
         log: (String) -> Unit,
     ): Unit =
         synchronized(videoDeliveryLock) {
@@ -825,7 +1004,7 @@ object CarLifeHijack {
                 var pushed = 0
                 for ((frame, keyFrame) in pending) {
                     // 缓存帧本来就是旧的，不传 sourceTimestamp（避免被算成排队延迟）
-                    if (sender !== videoSender || !videoSender.submitH264(frame, keyFrame)) break
+                    if (sender !== videoSender || !videoSender.submitH264(frame, keyFrame, null)) break
                     pushed++
                 }
                 log("CARLIFE: 缓存回放已推送 $pushed/${pending.size} 帧——后续实时直通")
@@ -872,7 +1051,7 @@ object CarLifeHijack {
      * 接上通道后 3 秒仍一帧都送不出去，说明 VideoConfig 卡住了（SPS 缺失）。
      * 再补一次编码器重建；重建后引擎必然发「SPS+PPS+IDR」，链路自愈。
      */
-    private fun startFirstFrameWatchdog(videoSender: VideoSender) {
+    private fun startFirstFrameWatchdog(videoSender: VideoSink) {
         val base = framesDelivered
         Thread {
             try {
@@ -952,12 +1131,12 @@ object CarLifeHijack {
             }
             announcedWait = false
             val sink = CarLifeAudioSink(logSink ?: {})
-            // 导航播报走 TTS 通道（9241）：独立 sink、不参与暂停丢弃（见字段注释）
+            // 导航播报走 TTS 通道（9241）：独立 sink、不参与暂停丢弃，投给 101 AltAudio/default
             val naviSink =
                 CarLifeAudioSink(
                     logSink ?: {},
                     dropWhenPaused = false,
-                    source = AudioSource.NAV,
+                    isNavigation = true,
                 )
             if (!publishAudioSource(sink, naviSink)) return
             // 每次建立引擎会话都读最新画布，包括同一进程内的重连。
@@ -966,6 +1145,9 @@ object CarLifeHijack {
             logSink?.invoke(
                 "CARLIFE: 引擎首轮画布 ${initialWidth}×$initialHeight" +
                     if (cachedCanvas != null) "（接收端已通告）" else "（默认）",
+            )
+            logSink?.invoke(
+                "CARLIFE: 音频=直通（媒体 9240 → 协商档；导航 9241 → 101/default 独立流，不混音）",
             )
             val hu =
                 CarLifeHuClient(
@@ -976,12 +1158,18 @@ object CarLifeHijack {
                     // SPS 是码流的真相：确认后立刻告诉上层（界面显示、落盘快照都跟着它）。
                     onStreamSize = { w, h -> onActualStreamSize?.invoke(w, h) },
                     onAudioFormat = { rate, channels ->
+                        // 「跟随车机」策略的输入：这就是引擎（车机协商后）实际输出的采样率。
+                        // 本次建流发生在音乐开播之前，用不上它；但下一次建流会按它排序候选，
+                        // 让 AirPlay 侧的档位与引擎输出同率，省掉 44.1↔48 重采样。
+                        AudioRatePreference.noteAnnouncedMediaRate(rate, appContext)
                         synchronized(audioPlaybackLock) {
                             if (audioSink === sink) sink.configure(rate, channels)
                         }
                     },
                     onAudioPcm = { pcm, size -> routeAudio(sink, pcm, size) },
-                    // 导航播报：TTS 通道独立格式、独立 sink，喂给同一个音频发送端
+                    // 导航播报：TTS 通道独立格式、独立 sink，投给 101 AltAudio/default 那条流。
+                    // 混音器已经删掉（1.2.72），所以这里**必须**有独立流可投——流没建起来时
+                    // CarLifeAudioSink 会丢弃（日志另有说明「导航流未建立」）。
                     onTtsFormat = { rate, channels ->
                         synchronized(audioPlaybackLock) {
                             if (ttsSink === naviSink) naviSink.configure(rate, channels)
@@ -1014,6 +1202,20 @@ object CarLifeHijack {
                     },
                     onMediaInfo = { info -> onMediaInfo(info) },
                     onMediaProgress = { ms -> onMediaProgress(ms) },
+                    onNaviNextTurn = { info -> onNaviNextTurn(info) },
+                    navigationNowPlayingEnabled = { navigationNowPlayingEnabled },
+                    onEngineDisconnected = {
+                        // onEngineDisconnected 只在「非主动 stop」时触发，旧 socket 不会误报。
+                        logSink?.invoke("CARLIFE: 引擎控制通道断开——同步结束导航 HUD")
+                        val handler = onNaviSourceDisconnected
+                        if (handler == null) {
+                            // 2026-11-22 实装坑：回调被 retireSessionResources 置空后再无人重装，
+                            // 日志只留这行、上层没有 EVENT 行，clear 帧发不出去。留一条显式诊断。
+                            logSink?.invoke("CARLIFE! 引擎断开回调未装配（onNaviSourceDisconnected=null）——HUD 不会被同步清除")
+                        } else {
+                            runCatching { handler() }
+                        }
+                    },
                     requestedFps = requestedFps,
                     initialConnectType = connectType,
                     mediaSampleRate = AudioRatePreference.load(appContext).mediaSampleRateFeatureValue,
@@ -1038,6 +1240,7 @@ object CarLifeHijack {
                     initialHeight = initialHeight,
                     allowInitial720pFallback = android.os.Build.MANUFACTURER.equals("samsung", ignoreCase = true),
                 )
+            hu.onCarMicRequest = { active -> onCarMicRequest?.invoke(active) }
             // start() 在握手返回前就会拉起视频读线程：必须先用旧会话栅栏通知解码状态复位，
             // 避免新读线程先送出首帧 IDR 后再被复位冲掉。
             if (!restartArmed) {
@@ -1060,6 +1263,21 @@ object CarLifeHijack {
                 }
                 // 会话建立前缓存过 SPS：立刻用它校准触摸基准，别等下一帧关键帧。
                 spsPps?.let { hu.seedSps(it) }
+                // 车机日夜模式回放：CarPlay 会话（AirPlay/iAP2）先于本机 CarLife+ 引擎建链，
+                // 车机在会话刚建立时下发的 setNightMode 那一刻引擎还没连上、转发被丢弃
+                // （2026-11-21 实测：17.472 收到夜间，17.475 未送达，19.4 引擎才握手）。
+                // 引擎就绪后按已收权威状态补发一次，避免必须手动切一次主题才跟随车机。
+                // 必须在握手完成之后发（running=true 才有命令通道），且只在确实收到过
+                // 车机命令时补（hasValue），不用默认值误覆盖引擎当前主题。
+                if (CarNightMode.hasValue) {
+                    val replayNight = CarNightMode.isNight
+                    val replayOk = hu.sendThemeChange(replayNight)
+                    logSink?.invoke(
+                        "CARLIFE: 引擎就绪后回放车机日夜模式" +
+                            " ${if (replayNight) "夜间" else "日间"} → " +
+                            if (replayOk) "已送达" else "未送达",
+                    )
+                }
                 // CarPlay 会话仍在、CarLife 换了一轮（引擎掉线重连 / 用户重开「无线连接」）：
                 // 车机手里的 avcC 与参考帧都是上一轮的，必须让视频层重发 VideoConfig、
                 // 并等到新 IDR 再送帧，否则「CarPlay 不掉、CarLife 重连后永久没画面」
@@ -1117,6 +1335,7 @@ object CarLifeHijack {
             sink.setPlaybackPaused(
                 !mediaPlayback.canForwardPcm,
                 indefinite = mediaPlayback.pauseHeldByCar,
+                autoRelease = mediaPlayback.pauseAutoRelease,
             )
             val playing = mediaPlayback.playing
             updateAudioPlayback(
@@ -1386,6 +1605,16 @@ object CarLifeHijack {
         width: Int,
         height: Int,
     ) {
+        // 视图域变了（换车机/换分辨率），观测上限与已锁定的映射域全部作废：
+        // 拿旧域的观测值去缩新画面只会制造新的偏移。
+        if (width != viewW || height != viewH) {
+            observedMaxX = 0
+            observedMaxY = 0
+            gestureDomainW = 0
+            gestureDomainH = 0
+            loggedDomainW = -1
+            loggedDomainH = -1
+        }
         viewW = width
         viewH = height
     }
@@ -1456,10 +1685,23 @@ object CarLifeHijack {
                 // 这里不再放任何门禁；播报路本来就不参与暂停（dropWhenPaused = false）。
                 forwardingAllowed = true,
             )
-            val sender = io.github.shaonialife.carptocar.SessionController.audioSender
+            val navigation = sink === ttsSink
+            val sender =
+                if (navigation) {
+                    io.github.shaonialife.carptocar.SessionController.navAudioSender
+                } else {
+                    io.github.shaonialife.carptocar.SessionController.audioSender
+                }
             if (sender?.isRunning == true) return
-            audioDroppedBytes += size
             val now = android.os.SystemClock.uptimeMillis()
+            // 「流建成过、现在停了」（发包失败被 stop / 收尾没建回来）——这才是可自愈的故障，
+            // 计数交给 SessionController 的音频自愈看门狗。sender == null 是「本轮没要声音」，
+            // 属于用户意图，不计数。
+            if (sender != null) {
+                audioDeadDrops++
+                audioDeadDropAtMillis = now
+            }
+            audioDroppedBytes += size
             if (now - lastAudioDropLog >= AUDIO_DROP_LOG_MS) {
                 lastAudioDropLog = now
                 // 文案要点：这里只说明「没有可用的 AirPlay 音频流」，**不是**「用户没勾声音」。
@@ -1468,6 +1710,8 @@ object CarLifeHijack {
                 // 都出现过用户被这句话带偏（车机上明明勾了声音）。两种情况分开写。
                 val why =
                     when {
+                        sender == null && navigation ->
+                            "导航流（101 AltAudio/default）没建起来（车机没声明该档或 SETUP 被拒）"
                         sender == null -> "本轮还没有音频流（AirPlay 音频通路没协商出来）"
                         !sender.isRunning -> "音频流已停（拆链/收尾后仍在推的残留 PCM）"
                         else -> "音频流存在但未就绪"
@@ -1483,18 +1727,26 @@ object CarLifeHijack {
 
     /** 收到 CarLife 媒体信息（歌名/歌手/封面，或逐行歌词）：记录并广播，供 iAP2 0x5001 转发。 */
     private fun onMediaInfo(info: CarLifeMediaInfo) {
+        // 前台服务保活用的假 MediaSession（歌名「车机音频直通」/ 歌手 CarPToCarL）会被
+        // 引擎读回来当媒体源，污染歌名/歌词基线与时间戳。在管线最前端挡掉，一处覆盖全部下游。
+        // 判据是歌名+歌手双条件，不会误伤真实歌曲（见 KeepAliveMediaFilter）。
+        if (KeepAliveMediaFilter.isKeepAliveInfo(info)) {
+            logSink?.invoke("CARLIFE: 丢弃保活会话的假媒体信息（song=${info.song} artist=${info.artist}）")
+            return
+        }
         // 歌词行不覆盖「真实歌名」基线：它是判断「MediaSession 与 CarLife 是否同一首歌」
         // 的唯一凭据（见 NowPlayingSourcePolicy），被歌词顶掉就再也判不出来了。
-        if (!LyricLines.isLyricLine(info)) latestSongMediaInfo = info
-        latestMediaInfo = info
-        latestMediaInfoAtMillis = android.os.SystemClock.uptimeMillis()
+        // 先用**旧基线**判歌词，再更新基线：新形状 artist="<歌名>-<画家>" 必须靠它识别。
+        val previousSong = mediaInfoSnapshot?.song
+        val song = if (LyricLines.isLyricLine(info, previousSong)) previousSong else info
+        mediaInfoSnapshot = MediaInfoSnapshot(info, song, android.os.SystemClock.uptimeMillis())
         mediaInfoListeners.forEach { runCatching { it(info) } }
     }
 
     // ---- 触控回传（车机 → 手机）----
 
     /**
-     * 处理一次车机触摸报文。返回 true = 已被劫持链路消费（调用方不要再走虚拟屏注入）。
+     * 处理一次车机触摸报文。返回 true = 已被劫持链路消费（调用方无需再做其它触摸处理）。
      *
      * **坐标一律原样透传**（车机 display 坐标，即 viewW×viewH 域）。
      *
@@ -1518,10 +1770,16 @@ object CarLifeHijack {
         if (viewW <= 0 || viewH <= 0) return true
 
         val now = android.os.SystemClock.uptimeMillis()
-        val tx = x.coerceIn(0, viewW - 1)
-        val ty = y.coerceIn(0, viewH - 1)
+        // 顺序不能变：先记**原始**观测值（钳制前，才能发现「上报域 > 视图域」），
+        // 再按它锁本次手势的映射域，最后才换算——DOWN 那一笔自己也要用刚观测到的域，
+        // 否则第一下「点右边缘」还是会被钳到最右缘，用户得点第二次才准。
         if (x > observedMaxX) observedMaxX = x
         if (y > observedMaxY) observedMaxY = y
+        // 新手势的两种情形都要重锁：①本来就没按住；②上一笔漏了 UP 且超时（下方补 UP 后
+        // 仍然算新的一笔）——用与下面完全相同的判定，避免域停留在上一笔。
+        if (down && (!touchPressed || now - lastTouchAt > NEW_GESTURE_GAP_MS)) lockGestureDomain()
+        val tx = TouchDomainMapping.map(x, viewW, gestureDomainW).coerceIn(0, viewW - 1)
+        val ty = TouchDomainMapping.map(y, viewH, gestureDomainH).coerceIn(0, viewH - 1)
 
         // 槽 1 单独处理：它只会让整笔手势切换到复合动作通道，不参与单点状态机。
         if (slot == 1) {
@@ -1562,7 +1820,7 @@ object CarLifeHijack {
                 lastMoveY = ty
                 hu.touchDown(tx, ty)
                 logSink?.invoke(
-                    "CARLIFE: 触控 ↓ ($x,$y)→($tx,$ty)（视图 ${viewW}x$viewH）",
+                    "CARLIFE: 触控 ↓ ($x,$y)→($tx,$ty)（视图 ${viewW}x$viewH${touchDomainNote()}）",
                 )
             }
 
@@ -1607,10 +1865,54 @@ object CarLifeHijack {
         if (touchCount % 200 == 0) {
             logSink?.invoke(
                 "CARLIFE: 触控累计 $touchCount 条（已写入通道 ${hu.sentTouchCount} 条，" +
-                    "坐标观测上限 ${observedMaxX}x${observedMaxY}，视图 ${viewW}x$viewH）",
+                    "坐标观测上限 ${observedMaxX}x${observedMaxY}，视图 ${viewW}x$viewH${touchDomainNote()}）",
             )
         }
         return true
+    }
+
+    /**
+     * 按当前观测上限锁定本次手势的映射域（0 = 不映射，原样透传）。
+     *
+     * 只在「触摸域自适应」开关打开、且上报域确实大于视图域时才启用；
+     * 域发生变化打一行日志（每笔手势都打会刷屏，只在变化时打），上车验证看这行。
+     */
+    private fun lockGestureDomain() {
+        if (!adaptiveTouchDomain) {
+            gestureDomainW = 0
+            gestureDomainH = 0
+            // 开关关掉后重新打开要能重新打日志：复位成「未打过」
+            loggedDomainW = -1
+            loggedDomainH = -1
+            return
+        }
+        val dw = TouchDomainMapping.domainFor(viewW, observedMaxX, enabled = true)
+        val dh = TouchDomainMapping.domainFor(viewH, observedMaxY, enabled = true)
+        gestureDomainW = if (dw == viewW) 0 else dw
+        gestureDomainH = if (dh == viewH) 0 else dh
+        if (gestureDomainW == loggedDomainW && gestureDomainH == loggedDomainH) return
+        loggedDomainW = gestureDomainW
+        loggedDomainH = gestureDomainH
+        if (gestureDomainW == 0 && gestureDomainH == 0) {
+            logSink?.invoke(
+                "CARLIFE: 触摸域自适应已开——上报域未超出视图 ${viewW}x$viewH" +
+                    "（观测上限 ${observedMaxX}x${observedMaxY}），仍原样透传",
+            )
+            return
+        }
+        logSink?.invoke(
+            "CARLIFE: 触摸域自适应——上报域 " +
+                "${if (gestureDomainW > 0) gestureDomainW else viewW}x" +
+                "${if (gestureDomainH > 0) gestureDomainH else viewH}" +
+                " → 视图 ${viewW}x$viewH（观测上限 ${observedMaxX}x${observedMaxY}）",
+        )
+    }
+
+    /** 触摸日志里附带当前映射状态（未映射时返回空串，保持旧日志格式）。 */
+    private fun touchDomainNote(): String {
+        if (gestureDomainW == 0 && gestureDomainH == 0) return ""
+        return "，上报域 ${if (gestureDomainW > 0) gestureDomainW else viewW}" +
+            "x${if (gestureDomainH > 0) gestureDomainH else viewH}"
     }
 
     /**

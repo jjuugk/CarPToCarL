@@ -15,6 +15,7 @@ import io.github.shaonialife.carptocar.transport.Iap2LinkChannel
 import io.github.shaonialife.carptocar.transport.StreamDuplexStream
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -166,6 +167,16 @@ class Iap2BluetoothClient(
         senderSession?.pushNowPlaying()
     }
 
+    /** CarLife 导航诱导到达时主动补推 0x5201/0x5202（转发给当前保活会话）。 */
+    fun pushRouteGuidance() {
+        senderSession?.pushRouteGuidance()
+    }
+
+    /** 导航心跳：只刷 0x5201（转发给当前保活会话）。 */
+    fun pushRouteGuidanceHeartbeat() {
+        senderSession?.pushRouteGuidanceHeartbeat()
+    }
+
     /**
      * 车机 AirPlay 端口一直不开时，让 iAP2 会话重发一次 `0x4e0e + 0x4300` 叫醒它。
      *
@@ -182,6 +193,16 @@ class Iap2BluetoothClient(
 
     /** 「是否提供 iAP2 服务」结论缓存（地址→结论）：SDP 查询不便宜，勿每 3s 重查。 */
     private val iap2ServiceCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * 「SDP 问不出结论」的地址（本轮连接内不再重问）。
+     *
+     * 2026-11-26 起显式目标也要过 SDP 闸门，而 [awaitIap2Service] 一次最多等
+     * 2×2.5 秒。对 SDP 广播根本不来的机型（凯迪拉克那类），若不记住这个结论，
+     * 每一轮出站都要白等 5 秒才去直连——比原来直接放行慢得多。记下来之后
+     * 同一次连接里只付一次代价，之后按 UNKNOWN 走原有直连路径。
+     */
+    private val sdpNoAnswer = java.util.Collections.synchronizedSet(HashSet<String>())
 
     /**
      * 最近一次 …caff 连接失败的原始原因（IOException 摘要）。
@@ -229,6 +250,8 @@ class Iap2BluetoothClient(
     @SuppressLint("MissingPermission")
     private fun awaitIap2Service(device: BluetoothDevice): Iap2Service {
         iap2ServiceCache[device.address]?.let { return if (it) Iap2Service.HAS else Iap2Service.MISSING }
+        // 本轮连接里已经确认「广播不来」：直接按 UNKNOWN 走原直连路径，别再等 5 秒。
+        if (sdpNoAnswer.contains(device.address)) return Iap2Service.UNKNOWN
 
         fun cachedHas(): Boolean =
             runCatching {
@@ -283,6 +306,8 @@ class Iap2BluetoothClient(
                 return if (has) Iap2Service.HAS else Iap2Service.MISSING
             }
         }
+        // 记下「问不出结论」：本轮连接不再为同一台设备重复等 SDP 超时。
+        sdpNoAnswer.add(device.address)
         return Iap2Service.UNKNOWN
     }
 
@@ -362,6 +387,7 @@ class Iap2BluetoothClient(
         // 每轮启动重置 SDP 结论与跳过日志（新配对/换固件后重新探测）
         iap2ServiceCache.clear()
         skippedNoService.clear()
+        sdpNoAnswer.clear()
         BtSessionGate.targetSoftFallback = false
         BtSessionGate.clearRemoteDisconnectGrace()
         // 用户主动「启动连接」= 给车机端健康判定一次干净的重来机会（可能刚重启过车机）。
@@ -486,6 +512,8 @@ class Iap2BluetoothClient(
             // 本轮有几台设备是「SDP 层就没连上」（不是被拒、不是超时）。累计到
             // [PASSIVE_FALLBACK_ROUNDS] 轮就切被动方向（车机主动连入）。
             var sdpLookupFailures = 0
+            // 显式目标「SDP 明确不含 …caff，直连也失败」：本轮不再拨，转被动等车机连入。
+            var explicitTargetSdpMissing = false
             for (device in candidates) {
                 if (!running || generation.get() != myGeneration) return
                 val name =
@@ -495,20 +523,42 @@ class Iap2BluetoothClient(
                         null
                     } ?: device.address
                 runCatching { adapter.cancelDiscovery() }
-                // 自动模式（未选目标）先过 SDP 闸门：候选=全部已配对设备，耳机/手表
-                // 没有 iAP2 服务，连不上还白白被断 HFP/A2DP（设备级断开兜底更会波及
-                // 其它在线设备）——确认提供 …caff 才进入「断开+连接」流程。选定目标
-                // 的设备不过闸（用户显式指定，保持原路径与时序）。
-                val gate =
-                    if (targetProvider() == null || BtSessionGate.targetSoftFallback) {
-                        // 软回退（目标连不上、放开限制）也过闸：否则会把已配对的耳机、
-                        // 蓝牙键盘（AB Shutter3）、音箱全试一遍，既断别人的音频又拖慢
-                        // 重试节奏（2026-10-26 雪铁龙日志实测）。
-                        awaitIap2Service(device)
-                    } else {
-                        Iap2Service.HAS
-                    }
+                // 所有模式都先过 SDP 闸门。
+                //
+                // 原来「选定目标」是直接放行（= HAS），2026-11-26 的 MBUX issue 证明这条
+                // 代价很大：MBUX 的 SDP 只报 `2a60e3b2`、明确没有 `…caff`，但因为不过闸，
+                // 拿不到「明确没有」的结论，只能每轮 tryConnect 失败 → 断一次音频配置文件
+                // → 再试，靠 IOException 摘要猜原因。出站循环每 3~20 秒拨一次，把控制器
+                // 打到 CONTROLLER_BUSY(0x3a)，正好撞上车机主动连入 `…cafe` 的窗口。
+                //
+                // 凯迪拉克（2026-10-26）的教训仍然保留：SDP **问不出结论**（UNKNOWN）时
+                // 照旧直接拨，只有「回了答案且不含 …caff」（MISSING）才改判。
+                val explicitTarget = targetProvider() != null && !BtSessionGate.targetSoftFallback
+                val gate = awaitIap2Service(device)
                 if (gate == Iap2Service.MISSING) {
+                    if (explicitTarget) {
+                        // 显式目标仍给**一次**直连机会（PC 测试台 xcertplay/DiPlay 这类
+                        // 不一定在 SDP 里广播 …caff，但照样接 RFCOMM）。失败就收手：
+                        // 不再断音频配置文件重试，直接转「等车机主动连入」，把控制器让出来。
+                        val probe = tryConnect(device)
+                        if (probe != null) {
+                            log("BT-C: 「$name」SDP 不含 …caff 但直连成功——按测试台/车机处理")
+                            log("BT-C: ✓ 已连入 $name 的无线 iAP2 服务（RFCOMM 建立）")
+                            BtSessionGate.clearLinkLost()
+                            connected = probe
+                            break
+                        }
+                        if (skippedNoService.add(device.address)) {
+                            log(
+                                "BT-C: 「$name」SDP 明确不含 …caff、直连也失败" +
+                                    "——停止出站重试，改为等车机主动连入",
+                            )
+                        }
+                        // 耳机/音箱被误选成目标时不要转被动（它永远不会主动连 …cafe），
+                        // 让它照原路走失败计数 → 放开目标限制，好让车机进来。
+                        if (!looksLikePersonalAudio(device)) explicitTargetSdpMissing = true
+                        continue
+                    }
                     if (skippedNoService.add(device.address)) {
                         log("BT-C: 跳过「$name」（SDP 明确不含 iAP2 服务——非 CarPlay 设备，保持其音频连接）")
                     }
@@ -520,12 +570,14 @@ class Iap2BluetoothClient(
                     // 探不通再看是不是「蓝牙已连接时不开放服务窗口」的机型（奥迪实测），
                     // 此时才断开配置文件重试一次——耳机类设备永远不会被我们断掉音频。
                     var probe = tryConnect(device)
-                    if (probe == null && !looksLikePersonalAudio(device)) {
+                    if (probe == null && !looksLikePersonalAudio(device) && !BtAudioHoldOption.enabled) {
                         val dropped = BtProfiles.disconnect(context, device)
                         if (dropped.isNotEmpty()) {
                             log("BT-C: $name SDP 未给结论、直连失败——已断开 ${dropped.joinToString("/")} 再试一次")
                         }
                         probe = tryConnect(device)
+                    } else if (probe == null && BtAudioHoldOption.enabled) {
+                        log("BT-C: $name SDP 未给结论、直连失败——开关要求保持配置文件，不再断开重试")
                     }
                     if (probe == null) {
                         iap2ServiceCache[device.address] = false
@@ -556,12 +608,18 @@ class Iap2BluetoothClient(
                     //
                     // 耳机/音箱例外：哪怕被显式选成目标，也不为探 iAP2 断它的音频——
                     // 正在放的歌会被掐掉，而且它本来就不可能提供 …caff。
+                    //
+                    // 用户开关 [BtAudioHoldOption] 例外：打开后建链期完全不动车机的
+                    // 音频配置文件（MBUX 那类「一断就把 ACL 拽掉」的车机）。
                     val dropped =
-                        if (looksLikePersonalAudio(device)) {
+                        if (looksLikePersonalAudio(device) || BtAudioHoldOption.enabled) {
                             emptyList<String>()
                         } else {
                             BtProfiles.disconnect(context, device)
                         }
+                    if (dropped.isEmpty() && BtAudioHoldOption.enabled) {
+                        log("BT-C: $name 直连失败——「建链期不断开音频配置文件」已打开，不再断配置文件重试")
+                    }
                     if (dropped.isNotEmpty()) {
                         val now = android.os.SystemClock.uptimeMillis()
                         if (now - lastProfileLogAt > PROFILE_LOG_THROTTLE_MILLIS) {
@@ -602,6 +660,19 @@ class Iap2BluetoothClient(
                 }
             }
             if (connected == null) {
+                // 显式目标被 SDP 判死（明确不含 …caff）：停止出站，直接把通道让给车机。
+                //
+                // 2026-11-26 MBUX：出站每 3~20 秒拨一次 …caff，每次都失败并把控制器
+                // 打到 CONTROLLER_BUSY(0x3a)，而车机偏偏在那一刻主动连入 …cafe——
+                // 一次都没成功过。这类车机只会「自己发起」，主动拨是纯负收益。
+                if (explicitTargetSdpMissing && recoveryPeers == null) {
+                    awaitCarInitiated(
+                        myGeneration,
+                        "BT-C: 目标 SDP 里没有 …caff（车机只走自己发起）——" +
+                            "停止出站重试，改为等车机主动连入",
+                    )
+                    continue
+                }
                 // 目标连续连不上 → 放开目标限制（见 BtSessionGate.targetSoftFallback）。
                 // 只在「用户指定了目标」时计数，且只降级一次。
                 // 补连控制链路期间（recoveryPeers != null）不计数：那不是「这次坐的是另一台车」，
@@ -691,11 +762,18 @@ class Iap2BluetoothClient(
      *
      * 窗口内一旦车机连入（`BtSessionGate.inboundActive`）或会话已建立就立刻返回，
      * 由主循环接管；超时则回主动方向再来一轮，并给出「该车型可能仅支持有线」的结论性提示。
+     *
+     * @param leadIn 自定义开场日志（显式目标被 SDP 判死时用它说清原因）；为空走默认文案。
      */
-    private fun awaitCarInitiated(myGeneration: Long) {
+    private fun awaitCarInitiated(
+        myGeneration: Long,
+        leadIn: String? = null,
+    ) {
         log(
-            "BT-C: 主动连 …caff 连续 $PASSIVE_FALLBACK_ROUNDS 轮在 SDP 层就失败（车机没广播配件端服务）" +
-                "——切换为等车机主动连入，最长 ${PASSIVE_WAIT_MILLIS / 1000} 秒（本机 …cafe 监听仍在运行）",
+            leadIn ?: (
+                "BT-C: 主动连 …caff 连续 $PASSIVE_FALLBACK_ROUNDS 轮在 SDP 层就失败（车机没广播配件端服务）" +
+                    "——切换为等车机主动连入，最长 ${PASSIVE_WAIT_MILLIS / 1000} 秒（本机 …cafe 监听仍在运行）"
+            ),
         )
         val deadline = android.os.SystemClock.uptimeMillis() + PASSIVE_WAIT_MILLIS
         while (running && generation.get() == myGeneration) {
@@ -902,6 +980,7 @@ class Iap2BluetoothClient(
             if (owned &&
                 remoteLoss &&
                 !gotStartSession &&
+                !BtSessionGate.bluetoothHandedOff &&
                 running &&
                 generation.get() == myGeneration &&
                 CarPlayUplinkHealth.finishRound(gotStartSession = false)
@@ -914,16 +993,19 @@ class Iap2BluetoothClient(
                         "请**重启车机**（或熄火重上电）后再试；车机恢复后本机会自动接上。",
                 )
             }
-            // CarPlay 还在跑、又不是我们主动拆的 → 这不是「本轮结束」，是控制链路掉线。
-            // 主循环的静音闸门（sessionActive）会把重连一起挡掉，所以必须显式登记，
-            // 让出站循环对**这一台**单独补连（2026-11-04 奥迪 MIB3 实车：
-            // 三轮会话全在 `packet 115 not acknowledged` 后再也没人重连，车机控制数据全丢）。
+            // CarPlay 还在跑、又不是我们主动拆的：
+            //  - 若已通过 disableBluetooth 完成蓝牙→Wi-Fi 交接（在 BtSessionGate 锁内串行判定），
+            //    对端断开 RFCOMM 属于预期退场，绝不能反向补拨蓝牙与交接打架；
+            //  - 否则按既有逻辑对这一台车单独补连控制链路。
             if (owned && running && remoteLoss && BtSessionGate.sessionActive) {
-                BtSessionGate.noteLinkLost(peerAddress)
-                log(
-                    "BT-C: CarPlay 会话仍在，但 iAP2 控制链路已断（${peerAddress ?: "地址未知"}）" +
-                        "——只对它单独补连，最长 ${BtSessionGate.LINK_RECOVERY_WINDOW_MILLIS / 1000} 秒",
-                )
+                if (BtSessionGate.noteLinkLost(peerAddress)) {
+                    log(
+                        "BT-C: CarPlay 会话仍在，但 iAP2 控制链路已断（${peerAddress ?: "地址未知"}）" +
+                            "——只对它单独补连，最长 ${BtSessionGate.LINK_RECOVERY_WINDOW_MILLIS / 1000} 秒",
+                    )
+                } else if (BtSessionGate.bluetoothHandedOff) {
+                    log("BT-C: 蓝牙 RFCOMM 在 disableBluetooth 交接后正常退场（iAP2 已交接至 Wi-Fi，不反向补拨蓝牙）")
+                }
             }
         }
     }
@@ -1010,6 +1092,18 @@ object BtSessionGate {
     @Volatile
     private var controlOwner: Iap2LinkChannel? = null
 
+    /**
+     * RFCOMM 控制通道成功连入的累计次数（每次 [claimControl] +1）。
+     *
+     * 音频配置守卫用它区分「**本轮**车机连进来了」和「上一轮残留的已连接状态」：
+     * 守卫启动时记下当前值，之后一旦变大就立即收工——bmw134 的收敛结论是
+     * 「车机一连入 `…cafecafe` 守卫就没有存在意义」，我们此前等的是更晚的
+     * `iap2Ready`（完整 bring-up），卡在 `0x4300` ACK 时就会白踢几十秒。
+     */
+    private val controlConnectCounter = AtomicLong(0)
+
+    val controlConnectCount: Long get() = controlConnectCounter.get()
+
     /** 入站与出站共享同一车机控制上下文，后建立的通道接管所有权并返回旧通道供调用方退役。 */
     @Synchronized
     fun claimControl(
@@ -1017,6 +1111,7 @@ object BtSessionGate {
         inbound: Boolean,
     ): Iap2LinkChannel? {
         val previous = controlOwner
+        controlConnectCounter.incrementAndGet()
         iap2Ready = false
         inboundActive = inbound
         controlOwner = channel
@@ -1075,6 +1170,30 @@ object BtSessionGate {
      */
     @Volatile
     var sessionActive: Boolean = false
+
+    /**
+     * 本轮 AirPlay 会话已通过 `POST /command disableBluetooth` 通知车机退场经典蓝牙
+     * （Apple CarPlay 规范 Table 23-26，将 iAP2 交接到 Wi-Fi 控制通道）。
+     *
+     * 置位后对端断开蓝牙 RFCOMM 属于预期交接，出站客户端不登记 [noteLinkLost] 反向重拨。
+     * 会话退役或断开时随 [sessionActive] 一并清零。
+     */
+    @Volatile
+    var bluetoothHandedOff: Boolean = false
+        private set
+
+    /** 与 [noteLinkLost] / [linkRecoveryTarget] 共享锁，避免交接与蓝牙断链登记发生 TOCTOU 竞态。 */
+    @Synchronized
+    fun markBluetoothHandedOff() {
+        bluetoothHandedOff = true
+        linkLostPeerAddress = null
+        linkLostAt = 0L
+    }
+
+    @Synchronized
+    fun clearBluetoothHandedOff() {
+        bluetoothHandedOff = false
+    }
 
     /**
      * 目标设备软回退：指定了目标车机但连续多轮连不上时置位。
@@ -1182,30 +1301,34 @@ object BtSessionGate {
      */
     fun outboundPassiveWaitMillis(): Long = if (inboundActive || sessionActive) 0L else passiveGraceRemainingMillis()
 
-    /** 记一次「控制链路掉线」，交给出站循环单独重连。 */
-    fun noteLinkLost(address: String?) {
-        if (address == null) return
+    /** 记一次「控制链路掉线」，交给出站循环单独重连；已交接至 Wi-Fi 时原子拒绝并返回 false。 */
+    @Synchronized
+    fun noteLinkLost(address: String?): Boolean {
+        if (address == null || bluetoothHandedOff) return false
         linkLostPeerAddress = address
-        linkLostAt = android.os.SystemClock.uptimeMillis()
+        linkLostAt = nowMillis()
+        return true
     }
 
     /** 链路已恢复（或用户已停止）——清掉恢复任务。 */
+    @Synchronized
     fun clearLinkLost() {
         linkLostPeerAddress = null
         linkLostAt = 0L
     }
 
     /**
-     * 当前需要恢复的目标地址；null = 不需要（没有掉线 / CarPlay 已结束 / 已超窗）。
+     * 当前需要恢复的目标地址；null = 不需要（没有掉线 / 已交接蓝牙 / CarPlay 已结束 / 已超窗）。
      *
      * CarPlay 会话结束时 [sessionActive] 会被 SessionController 清掉，这里跟着失效。
      */
+    @Synchronized
     fun linkRecoveryTarget(): String? {
-        if (!sessionActive) return null
+        if (!sessionActive || bluetoothHandedOff) return null
         val address = linkLostPeerAddress ?: return null
         val at = linkLostAt
         if (at == 0L) return null
-        if (android.os.SystemClock.uptimeMillis() - at > LINK_RECOVERY_WINDOW_MILLIS) return null
+        if (nowMillis() - at > LINK_RECOVERY_WINDOW_MILLIS) return null
         return address
     }
 }

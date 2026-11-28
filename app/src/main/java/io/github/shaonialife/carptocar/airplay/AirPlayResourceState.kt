@@ -79,6 +79,10 @@ class AirPlayResourceState {
 
         fun copy() = Resource(permanentEntity, takeConstraint, borrowers.toMutableList(), borrowConstraint, phoneBorrowing)
 
+        /** 车机是否还借着（实验开关据此决定不去抢）。 */
+        val hasBorrowers: Boolean
+            get() = borrowers.isNotEmpty()
+
         fun reset() {
             permanentEntity = ENTITY_PHONE
             takeConstraint = null
@@ -114,6 +118,12 @@ class AirPlayResourceState {
     private val lock = Any()
 
     private val resources = linkedMapOf(RESOURCE_SCREEN to Resource(), RESOURCE_AUDIO to Resource())
+
+    /** 是否豁免过一次「RECORD 后立刻 Restoring LUM」的初始接管（诊断用）。 */
+    private var initialScreenTakeoverIgnored = false
+
+    /** 上面那个豁免是否发生过；只对当前会话有意义。 */
+    val didIgnoreInitialScreenTakeover: Boolean get() = synchronized(lock) { initialScreenTakeoverIgnored }
 
     /** 车机侧每次改判 +1：手机申请在发布期间若遇到车机改判，就不再提交（以车机最新决定为准）。 */
     private var carRevision = 0L
@@ -184,11 +194,24 @@ class AirPlayResourceState {
         }
     }
 
-    /** 申请主屏；[fromRequestUi] = 车机 `requestUI` 主动请回手机画面，可收回车机的临时借屏。 */
+    /**
+     * 申请主屏。
+     *
+     * @param fromRequestUi 车机 `requestUI` 主动请回手机画面，可收回车机的临时借屏
+     * @param respectBorrow 车机还借着屏就**不申请**（实验开关）：link_plus 的做法——
+     *   借用未结束时 requestUI 不改变归属，等车机自己发 `transferType=4` 结束借用
+     */
     fun acquireScreen(
         fromRequestUi: Boolean,
+        respectBorrow: Boolean = false,
         publish: (Map<String, Any?>) -> Boolean,
-    ): Boolean = claimAndPublish(RESOURCE_SCREEN, publish) { it.claim(PRIORITY_USER, overrideBorrow = fromRequestUi) }
+    ): Boolean =
+        claimAndPublish(RESOURCE_SCREEN, publish) { screen ->
+            when {
+                respectBorrow && screen.hasBorrowers -> false
+                else -> screen.claim(PRIORITY_USER, overrideBorrow = fromRequestUi)
+            }
+        }
 
     /**
      * 申请主音频：媒体按用户优先级永久取得；导航按后台优先级 [temporary] 借用，
@@ -251,7 +274,19 @@ class AirPlayResourceState {
      *
      * 未知 `transferType` 一律忽略：宁可维持旧归属，也不要猜错方向。
      */
-    fun applyCarChange(params: Map<*, *>?): CarAudioTransfer? = synchronized(lock) { applyCarChangeLocked(params) }
+    fun applyCarChange(
+        params: Map<*, *>?,
+        /**
+         * 车机在 RECORD 后几毫秒发来的「恢复上次界面状态」不是用户让屏（宝马 MGU-81
+         * 的 `reasonStr="Restoring LUM"`）：它只是把资源归属同步回自己，我们若照单拆屏流，
+         * 车机会把整条会话判废并重开。此标志只对**主屏的 transferType=1**生效，音频照常处理。
+         */
+        ignoreInitialScreenTakeover: Boolean = false,
+    ): CarAudioTransfer? =
+        synchronized(lock) {
+            if (ignoreInitialScreenTakeover && isInitialRestoreReason(params)) initialScreenTakeoverIgnored = true
+            applyCarChangeLocked(params, ignoreInitialScreenTakeover)
+        }
 
     /**
      * 报告**本机**语音态（`Speech` / `speechMode`）。
@@ -349,12 +384,22 @@ class AirPlayResourceState {
 
     private fun ownerName(resource: Resource): String {
         val base = if (resource.entity == ENTITY_PHONE) "手机" else "车机"
-        val borrow = if (resource.borrowers.isEmpty()) "" else "（借用 ${resource.borrowers.size} 个）"
+        // 借用者要带 **borrowID 与解借约束**：车机借屏/借音频时只在这里露身份
+        // （真车取值见过 `phoneCall`、倒车/PDC 一类），只说「借用 1 个」等于没说。
+        val borrow =
+            if (resource.borrowers.isEmpty()) {
+                ""
+            } else {
+                "（借用 " + resource.borrowers.joinToString("+") { "${it.first ?: "<无ID>"}@解借${it.second}" } + "）"
+            }
         val permanent = if (resource.permanentEntity == ENTITY_PHONE) "永久=手机" else "永久=车机"
         return "$base$borrow/$permanent"
     }
 
-    private fun applyCarChangeLocked(params: Map<*, *>?): CarAudioTransfer? {
+    private fun applyCarChangeLocked(
+        params: Map<*, *>?,
+        ignoreInitialScreenTakeover: Boolean = false,
+    ): CarAudioTransfer? {
         carRevision++
         var audioTransfer: CarAudioTransfer? = null
         (params?.get("resources") as? List<*>)?.forEach { raw ->
@@ -367,6 +412,12 @@ class AirPlayResourceState {
             when (transfer) {
                 // 1 接管：车机成为永久归属方，并可能带一个接管约束
                 1 -> {
+                    if (ignoreInitialScreenTakeover && isInitialRestoreReason(params) && id == RESOURCE_SCREEN) {
+                        // 会话刚 RECORD 完的「恢复上次界面」不是让屏。保持手机持屏，
+                        // 回给车机的 modesChanged 也说手机持屏——不拆流，会话才能活。
+                        // 只豁免首次；之后车机真要接管（倒车/来电）仍按正常仲裁处理。
+                        return@forEach
+                    }
                     resource.permanentEntity = ENTITY_CAR
                     resource.takeConstraint = (item["takeConstraint"] as? Number)?.toInt()
                     resource.borrowConstraint = (item["borrowConstraint"] as? Number)?.toInt()
@@ -456,6 +507,62 @@ class AirPlayResourceState {
         /** transferPriority：100 = 后台（导航播报），500 = 用户发起（主屏、媒体播放）。 */
         const val PRIORITY_BACKGROUND = 100
         const val PRIORITY_USER = 500
+
+        /**
+         * `changeModes.params.reasonStr` 的可读文本——车机唯一说明「为什么动资源」的人话字段。
+         *
+         * 真车取值见过 `screen native`（原生屏切换）、`PHONE`（来电/微信语音借走音频）。
+         * 此前日志只打 params 的**键名**（`reasonStr,resources`），于是「这次抢屏是倒车、
+         * 来电还是车机切回原生屏」事后无法回答——只能靠猜。
+         *
+         * 缺省与空串分开报：`(-)` = 车机压根没给这个字段，`("")` = 给了但为空。
+         */
+        /**
+         * 车机在会话刚建立时发来的「恢复上次用户界态」（宝马 MGU-81 实测
+         * `reasonStr="Restoring LUM"`，RECORD 后 1~15ms 到达，transferType=1）。
+         *
+         * 这不是用户把画面让给车机，而是车机在同步自己的初始归属。忽略大小写与词序，
+         * 只认同时含 restoring / lum 的文本——倒车影像（PDC / turn）不会命中。
+         */
+        fun isInitialRestoreReason(params: Map<*, *>?): Boolean {
+            val text = params?.get("reasonStr")?.toString()?.lowercase() ?: return false
+            return text.contains("restoring") && text.contains("lum")
+        }
+
+        fun reasonText(params: Map<*, *>?): String {
+            val raw = params?.get("reasonStr") ?: return "(-)"
+            val text = raw.toString()
+            return if (text.isEmpty()) "(\"\")" else "\"$text\""
+        }
+
+        /**
+         * 把 `changeModes` / `requestUI` / `/info.modes` 的 `params` **原样摊平**成一行文本。
+         *
+         * 为什么不用定点解析：`reasonStr` 在别克 6369 上恒为空串（2026-11-21 12:10 实测 14/14），
+         * 定点解析等于把「报文里还有什么」这件事一次性丢掉。这里把所有键（含没见过的新键）
+         * 全部打出来，嵌套的 map / list / data 也逐层展开——一次抓包就够定位，不用再补日志。
+         */
+        fun paramsText(
+            value: Any?,
+            limit: Int = 700,
+        ): String {
+            val text = dumpValue(value)
+            return if (text.length <= limit) text else text.take(limit) + "…(共 ${text.length} 字)"
+        }
+
+        private fun dumpValue(value: Any?): String =
+            when (value) {
+                null -> "null"
+                is Map<*, *> -> value.entries.joinToString(", ", "{", "}") { "${it.key}=${dumpValue(it.value)}" }
+                is List<*> -> value.joinToString(", ", "[", "]") { dumpValue(it) }
+                is ByteArray ->
+                    "hex(${value.size}B)=" +
+                        value.take(24).joinToString(" ") { "%02x".format(it) } +
+                        if (value.size > 24) "…" else ""
+                // 车机给的字符串原样带引号：空串（`""`）与缺字段（`null`）要能一眼分开
+                is String -> "\"" + value.take(120) + "\""
+                else -> value.toString().take(120)
+            }
 
         /** 约束 100 = 随时可拿；500 = 只让用户发起的申请；其余（如 1000）= 不让。 */
         private fun allows(

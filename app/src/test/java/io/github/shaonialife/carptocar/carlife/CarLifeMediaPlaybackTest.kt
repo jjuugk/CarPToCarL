@@ -57,12 +57,21 @@ class CarLifeMediaPlaybackTest {
     }
 
     @Test
-    fun `explicit media session pause vetoes car resume`() {
+    fun `media session pause no longer vetoes pcm forwarding`() {
         val playback = CarLifeMediaPlayback()
+
+        // 手机媒体会话报暂停：切歌（旧会话结束、新会话建立）和「监听器未绑定时的
+        // 会话轮询兜底」都会这样报，与引擎是否在推 PCM 无关。
+        // 2026-11-23 BMW MGU-81 现场：85 秒的音频流里约 50 秒被这道门禁吃掉，
+        // 车机只收到 37.5 秒音频（44%），听感就是全程无声。
         playback.onSessionPlayback(false)
-        playback.onCarResume()
+        assertTrue("媒体会话暂停不得拦引擎 PCM", playback.canForwardPcm)
+        // 界面仍然如实反映手机播放器状态（媒体键也按它决定发 PLAY 还是 PAUSE）。
         assertFalse(playback.playing)
-        assertFalse(playback.canForwardPcm)
+
+        // 车机把音频还回来（解除静音）→ 立即放行，不再被媒体会话的 false 否决。
+        playback.onCarResume()
+        assertTrue(playback.canForwardPcm)
     }
 
     @Test
@@ -183,9 +192,10 @@ class CarLifeMediaPlaybackTest {
         playback.onCarResume()
         assertFalse(playback.pauseHeldByCar)
 
-        // 音乐焦点被车机切走（切到 FM 收音机）→ 同样只能等焦点回来。
+        // 引擎放开音乐焦点（切歌必然发生）不是车机接管：走 15 秒窗口自恢复，
+        // 不能把 PCM 门禁挂成无限期——否则用户在手机上切歌后就永久静音。
         playback.onActivity(CarLifeMediaActivity.FOCUS_RELEASED)
-        assertTrue(playback.pauseHeldByCar)
+        assertFalse(playback.pauseHeldByCar)
         playback.onActivity(CarLifeMediaActivity.FOCUS_GAINED)
         assertFalse(playback.pauseHeldByCar)
 
@@ -393,5 +403,76 @@ class CarLifeMediaPlaybackTest {
                 }
             }
         }
+    }
+
+    @Test
+    fun `focus release uses timed window while real car takeover stays indefinite`() {
+        val playback = CarLifeMediaPlayback()
+        playback.onActivity(CarLifeMediaActivity.FOCUS_GAINED)
+        playback.onActivity(CarLifeMediaActivity.INITIALIZED)
+        playback.onActivity(CarLifeMediaActivity.PCM)
+
+        // 切歌：引擎放焦点，不是车机抢音源 —— 15 秒窗口会自己放行。
+        playback.onActivity(CarLifeMediaActivity.FOCUS_RELEASED)
+        assertFalse("FOCUS_RELEASED 不能挂成无限期门禁", playback.pauseHeldByCar)
+
+        // 真正的车机接管（资源层 transfer / 静音键）仍必须等它还回来。
+        playback.onCarPause()
+        assertTrue("onCarPause 仍是无限期门禁", playback.pauseHeldByCar)
+    }
+
+    @Test
+    fun `car borrow pause suppresses stale sessionPlaying and preserves unmute resume command`() {
+        val playback = CarLifeMediaPlayback()
+        val intent = io.github.shaonialife.carptocar.airplay.CarPlayAudioIntent()
+
+        playback.onSessionPlayback(true)
+        playback.onActivity(CarLifeMediaActivity.FOCUS_GAINED)
+        playback.onActivity(CarLifeMediaActivity.INITIALIZED)
+        playback.onActivity(CarLifeMediaActivity.PCM)
+        intent.setPlayback(media = playback.playing, navigation = false)
+        assertTrue(playback.playing)
+
+        // 1. 车机静音借用主音频（BORROWED_CONSTRAINED）：发出暂停并记住车机借用。
+        val pauseCmd =
+            intent.onCarAudioTransfer(
+                io.github.shaonialife.carptocar.airplay.AirPlayResourceState.CarAudioTransfer.BORROWED_CONSTRAINED,
+                currentlyPlaying = playback.playing,
+            )
+        assertEquals(io.github.shaonialife.carptocar.airplay.CarPlayAudioIntent.MediaCommand.PAUSE, pauseCmd)
+        playback.onCarPause(autoRelease = true)
+        assertFalse(playback.playing)
+        assertTrue(playback.pauseHeldByCar)
+        assertTrue(playback.pauseAutoRelease)
+
+        // 2. 10ms 后音乐 App 尚未消化暂停键，残留 PCM + 过时的 sessionPlaying=true 到达：
+        //    playing 必须保持 false，不得反抢主音频或抹掉 pausedByCarAudioBorrow，也不得抹掉 autoRelease。
+        playback.onSessionPlayback(true)
+        playback.onActivity(CarLifeMediaActivity.PCM)
+        intent.setPlayback(media = playback.playing, navigation = false)
+        assertFalse("车机暂停期间过时 sessionPlaying=true 不得反抢播放态", playback.playing)
+        assertTrue(playback.pauseHeldByCar)
+        assertTrue("残留回调不得把 autoRelease 覆盖回 false", playback.pauseAutoRelease)
+
+        // 3. 音乐 App 真正停播并伴随 0x30003 PAUSE / FOCUS_RELEASED：仍维持车机暂停态。
+        playback.onSessionPlayback(false)
+        playback.onActivity(CarLifeMediaActivity.PAUSE)
+        playback.onActivity(CarLifeMediaActivity.FOCUS_RELEASED)
+        assertFalse(playback.playing)
+        assertTrue(playback.pauseHeldByCar)
+        assertTrue(playback.pauseAutoRelease)
+
+        // 4. 用户按音量键解除静音（UNBORROWED_TO_PHONE）：必须触发 RESUME，且 onCarResume 立即把 playing 翻回 true。
+        val resumeCmd =
+            intent.onCarAudioTransfer(
+                io.github.shaonialife.carptocar.airplay.AirPlayResourceState.CarAudioTransfer.UNBORROWED_TO_PHONE,
+                currentlyPlaying = playback.playing,
+            )
+        assertEquals(io.github.shaonialife.carptocar.airplay.CarPlayAudioIntent.MediaCommand.RESUME, resumeCmd)
+        playback.onCarResume()
+        assertTrue("解除静音后即使媒体会话尚未刷新，playing 也必须立刻恢复为 true", playback.playing)
+        assertTrue(playback.canForwardPcm)
+        assertFalse(playback.pauseHeldByCar)
+        assertFalse(playback.pauseAutoRelease)
     }
 }

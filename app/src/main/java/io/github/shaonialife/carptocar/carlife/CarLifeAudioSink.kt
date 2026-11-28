@@ -1,7 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
-import io.github.shaonialife.carptocar.audio.AudioSender
-import io.github.shaonialife.carptocar.audio.AudioSource
+import io.github.shaonialife.carptocar.audio.AudioSink
 
 /**
  * CarLife 音频桥接（手机 → 车机方向的**直通落地点**）。
@@ -13,13 +12,13 @@ import io.github.shaonialife.carptocar.audio.AudioSource
  * 现在改为**直通**：直接把引擎的裸 PCM 喂给 [AudioSender.feedPcm]，由其内部完成
  * 采样率/声道对齐 + RTP/ChaCha20 封包发送。不依赖录屏授权、少一次中转。
  *
- * 唯一的例外是 [io.github.shaonialife.carptocar.audio.NavAudioRoute] 选了
- * speechRecognition 的实验分支：那时 9241 改投**第二条独立音频流**（见 [write] 末尾），
- * 不再进主混音器。默认仍是混音——AirPlay 的 audioType 枚举里没有 navigation，
- * 手机侧混音才是 CarPlay 的标准做法。
+ * 两条音源各有一个实例、各绑一条 AirPlay 流：
+ *  - 媒体（9240）→ [isNavigation] = false → `SessionController.audioSender`（协商档位）；
+ *  - 导航播报（9241）→ [isNavigation] = true → `SessionController.navAudioSender`
+ *    （固定 **101 AltAudio / default**，车机自己当提示音处理，不混音）。
  *
- * 前提：AirPlay 音频通道已协商成功（[SessionController.audioSender] 正在直通模式运行），
- * 否则直接丢弃（与旧实现的「未开启声音则丢弃」语义一致，由 [CarLifeHijack.routeAudio] 判断）。
+ * 前提：对应的 AirPlay 音频流已协商成功，否则直接丢弃（与旧实现的「未开启声音则丢弃」
+ * 语义一致，由 [CarLifeHijack.routeAudio] 判断）。
  */
 internal class CarLifeAudioSink(
     private val log: (String) -> Unit,
@@ -27,18 +26,30 @@ internal class CarLifeAudioSink(
      * 是否参与「音乐会话暂停 → 丢弃残留 PCM」的联动。
      *
      * 媒体通道（9240）用 true：音乐 App 暂停后引擎仍会把排队 PCM 推完，不丢会重复播放。
-     * **TTS 通道（9241）必须用 false**：导航播报恰恰多发生在没放音乐 / 音乐被暂停的时候，
+     * **导航通道（9241）必须用 false**：导航播报恰恰多发生在没放音乐 / 音乐被暂停的时候，
      * 一旦套用这条联动，整段播报会被当成「残留」吃掉——这是「开导航没声音」的另一半原因
      * （2026-10-27 日志：10:35:04 刚触发暂停丢弃，10:35:14 的导航 TTS 就来了）。
      */
     private val dropWhenPaused: Boolean = true,
     /**
-     * 这条 sink 对应哪一路：媒体（9240）还是播报（9241）。
+     * 这条 sink 是导航播报（9241）还是媒体（9240）。
      *
-     * 发送端按它把 PCM 写进各自的环形缓冲、各自重采样，再定拍混音。**必须区分**：
-     * 两路混成一堆字节首尾相接（旧实现）就是「导航与音乐一起放时卡顿」的根因。
+     * 只用来决定投给哪条 AirPlay 流：导航走独立的 101 AltAudio/default，媒体走协商档。
+     * 发送端本身不知道这件事——混音器删掉之后，它只需要「谁给的 PCM 就发出去」。
      */
-    private val source: AudioSource = AudioSource.MEDIA,
+    private val isNavigation: Boolean = false,
+    /**
+     * 注入时钟，供单测推进「自动放行」窗口；生产用 [android.os.SystemClock.uptimeMillis]。
+     */
+    private val nowMs: () -> Long = { android.os.SystemClock.uptimeMillis() },
+    /**
+     * 本轮车机侧暂停是否允许「超时自恢复」：仅 BORROWED_CONSTRAINED（临时借用）为 true，
+     * TAKEN_PERMANENTLY（切到原车 FM，永久接管）必须为 false——否则放行 PCM 会与车机
+     * 原生音源双声。默认读资源层当前是否持有主音频；单测可注入。
+     */
+    private val carAudioAcquired: () -> Boolean = {
+        io.github.shaonialife.carptocar.SessionController.currentClient?.phoneOwnsAudio == true
+    },
 ) {
     /** CarLife 引擎宣告的源采样率（CarlifeMusicInit；<=0 表示尚未宣告，按 48k 处理）。 */
     @Volatile
@@ -111,6 +122,19 @@ internal class CarLifeAudioSink(
     @Volatile
     private var pauseIndefinite = false
 
+    /**
+     * 本次车机侧暂停是否允许「超时自恢复」（只有 BORROWED_CONSTRAINED 临时借用为 true）。
+     *
+     * 2026-11-20 修：车机静音键/原车通话借用主音频后，85ms 就把主音频还了回来
+     * （`AUDIO-INTENT acquired=true 主音频=手机`），但**没有**发 `UNBORROWED_TO_PHONE`，
+     * [resumeMediaFromCar] 那条解除路径永远等不到 → [pauseIndefinite] 永久为 true →
+     * 引擎 PCM 被永久丢弃，表现为「暂停后再播一直没声」。这里给临时借用开一个
+     * 自恢复出口：超过 [CAR_BORROW_RELEASE_MS] 且资源层确认已重新持有主音频时自动放行。
+     * 永久接管（切原车 FM）保持 indefinite 语义不变，绝不自动放行，避免双声。
+     */
+    @Volatile
+    private var pauseAutoRelease = false
+
     /** 「超时放行」只记一次，避免每秒刷屏。 */
     private var pauseWindowExpiredLogged = false
 
@@ -119,15 +143,19 @@ internal class CarLifeAudioSink(
      *
      * @param indefinite true = 车机侧暂停，一直拦到它主动还回来；false = 引擎/应用侧暂停，
      *   只拦 [PAUSE_DROP_WINDOW_MS]，之后自动放行（宁可重复播放几秒，也不要永久没声音）。
+     * @param autoRelease true = 这是「临时借用」导致的 indefinite 暂停，超时且主音频归还后
+     *   允许自恢复；对 TAKEN_PERMANENTLY 必须为 false。只在 [indefinite] 为 true 时有意义。
      */
     fun setPlaybackPaused(
         paused: Boolean,
         indefinite: Boolean = false,
+        autoRelease: Boolean = false,
     ) {
         val changed = playbackPaused != paused
         if (changed && paused && dropWhenPaused) clearPendingPcm()
         playbackPaused = paused
         pauseIndefinite = paused && indefinite
+        pauseAutoRelease = paused && indefinite && autoRelease
         if (!paused) {
             pausedSince = 0L
             pauseWindowExpiredLogged = false
@@ -135,10 +163,12 @@ internal class CarLifeAudioSink(
             return
         }
         if (changed || pausedSince == 0L) {
-            pausedSince = android.os.SystemClock.uptimeMillis()
+            pausedSince = nowMs()
             pauseWindowExpiredLogged = false
             val suffix =
-                if (pauseIndefinite) {
+                if (pauseAutoRelease) {
+                    "车机侧临时借用，${CAR_BORROW_RELEASE_MS / 1000} 秒后主音频归还即自动恢复"
+                } else if (pauseIndefinite) {
                     "车机侧暂停，等它归还音频后才恢复"
                 } else {
                     "${PAUSE_DROP_WINDOW_MS / 1000} 秒窗口，之后到达的 PCM 即放行"
@@ -147,10 +177,31 @@ internal class CarLifeAudioSink(
         }
     }
 
-    /** 当前这包 PCM 是否该按「暂停残留」丢掉（车机侧暂停永久拦，其余只在窗口内）。 */
-    private fun shouldDropPaused(now: Long): Boolean {
+    /**
+     * 当前这包 PCM 是否该按「暂停残留」丢掉。
+     *
+     * 车机侧永久暂停默认无限拦；仅当本次暂停被标记为「临时借用」（[pauseAutoRelease]）时，
+     * 超时且资源层确认主音频已归还才自动解除——给一个永远不来的归还通知留自恢复出口。
+     */
+    internal fun shouldDropPaused(now: Long): Boolean {
         if (!playbackPaused) return false
-        if (pauseIndefinite) return true
+        if (pauseIndefinite) {
+            if (pauseAutoRelease) {
+                val since = pausedSince
+                if (since > 0L && now - since >= CAR_BORROW_RELEASE_MS && carAudioAcquired()) {
+                    playbackPaused = false
+                    pauseIndefinite = false
+                    pauseAutoRelease = false
+                    pausedSince = 0L
+                    log(
+                        "CARLIFE: 车机临时借用超时且主音频已归还——自动解除暂停门禁，恢复放行 PCM" +
+                            "（此前一直在丢弃，若此时有声即为自恢复生效）",
+                    )
+                    return false
+                }
+            }
+            return true
+        }
         val since = pausedSince
         if (since == 0L) return true
         if (now - since < PAUSE_DROP_WINDOW_MS) return true
@@ -196,7 +247,7 @@ internal class CarLifeAudioSink(
             return
         }
         // 音乐会话暂停后的一小段窗口内：丢弃引擎仍在推的残留 PCM（避免重复播放）
-        val now = android.os.SystemClock.uptimeMillis()
+        val now = nowMs()
         if (dropWhenPaused && shouldDropPaused(now)) {
             countDroppedWhenPaused(
                 if (pauseIndefinite) "车机侧暂停（无限期，等它归还音频）" else "引擎侧暂停（15 秒窗口内）",
@@ -209,23 +260,17 @@ internal class CarLifeAudioSink(
                 if (channels > 0) channels else 2,
             )
         }
-        // 导航播报独立流（实验，设置项 NavAudioRoute）：那条流真的在跑时，9241 的 PCM 不
-        // 再进主混音器，直接投给独立发送端。按 MEDIA 喂是刻意的——它的混音器只有这一路
-        // 在跑，NAV 路没人喂；喂 MEDIA 也顺带避开了「自己 duck 自己」。
-        val navSender =
-            if (source == AudioSource.NAV) {
+        // 导航播报走独立的 101 AltAudio/default（见 CarLifeAudioSink 类注释）：
+        // 那条流真的在跑时，9241 的 PCM 直接投给它；不在跑就丢掉——绝不回落到媒体流，
+        // 否则导航声音会和音乐混在同一条 RTP 里，又变回被删掉的那套混音。
+        val target: AudioSink? =
+            if (isNavigation) {
                 io.github.shaonialife.carptocar.SessionController.navAudioSender?.takeIf { it.isRunning }
             } else {
-                null
+                io.github.shaonialife.carptocar.SessionController.audioSender?.takeIf { it.isRunning }
             }
-        if (navSender != null) {
-            navSender.feedPcm(pcm, size, srcRate, srcChannels, AudioSource.MEDIA)
-            return
-        }
-        val sender = io.github.shaonialife.carptocar.SessionController.audioSender
-        if (sender == null || !sender.isRunning) return
-        // 直通：交给 AudioSender 重采样 + 写入该源的环形缓冲（混音与发送在泵线程）
-        sender.feedPcm(pcm, size, srcRate, srcChannels, source)
+        if (target == null) return
+        target.feedPcm(pcm, size, srcRate, srcChannels)
     }
 
     /** 抽样统计电平（每 16 个采样点取 1 个，开销可忽略）。 */
@@ -244,10 +289,15 @@ internal class CarLifeAudioSink(
         }
     }
 
-    /** 暂停或 STOP 时仅清空本路音源的排队样本，不影响另一路与输出时钟。 */
+    /** 暂停或 STOP 时仅清空本路尚未发出的 PCM（两条流各自独立，互不影响）。 */
     fun clearPendingPcm() {
-        io.github.shaonialife.carptocar.SessionController.audioSender
-            ?.clearPcm(source)
+        val sender =
+            if (isNavigation) {
+                io.github.shaonialife.carptocar.SessionController.navAudioSender
+            } else {
+                io.github.shaonialife.carptocar.SessionController.audioSender
+            }
+        sender?.clearPcm()
     }
 
     @Synchronized
@@ -262,6 +312,7 @@ internal class CarLifeAudioSink(
         lastDropReason = ""
         pauseWindowExpiredLogged = false
         pauseIndefinite = false
+        pauseAutoRelease = false
         pausedSince = 0L
         // 必须一起复位：只清 pausedSince 而留着 playbackPaused = true，会让
         // shouldDropPaused() 命中「since == 0 → 丢弃」那条早返回——永久丢包，
@@ -332,10 +383,19 @@ internal class CarLifeAudioSink(
         /**
          * 暂停后**只在这段窗口内**丢弃 PCM。
          *
-         * 引擎暂停后残留的排队 PCM 只够排几秒；窗口设成 15 秒既能把重复播放彻底压住，
-         * 又不会因为「手机里常驻一条暂停的音乐会话」把导航播报/提示音长期吃掉。
+         * 引擎暂停后残留的排队 PCM 只够排几百毫秒到一秒；旧值 15 秒是在吃掉真实音频
+         * （2026-11-23 BMW MGU-81：两次暂停窗口累计丢 1577 包，85 秒的流只发出 37.5 秒）。
+         * 现在降到 1.5 秒——足够清掉残留，又不会在「暂停后马上又恢复」时把恢复后的
+         * 真实音频一起丢掉。真正的车机侧暂停不套这个窗口（[pauseIndefinite] 无限期）。
          */
-        const val PAUSE_DROP_WINDOW_MS = 15_000L
+        const val PAUSE_DROP_WINDOW_MS = 1_500L
+
+        /**
+         * 车机「临时借用」自恢复窗口（2 秒）：超过它且资源层确认主音频已归还即可自动解除暂停。
+         * 2 秒足够覆盖「静音键 → 85ms 就还回来」的实测场景，又不会短到在车机还在借用时
+         * 就把 PCM 放出去（那样会与车机原生音源双声）。
+         */
+        const val CAR_BORROW_RELEASE_MS = 2_000L
 
         /** 电平统计的「非零」门限（约 -66dBFS，低于它的样本算静音底噪）。 */
         const val SILENCE_FLOOR = 16
