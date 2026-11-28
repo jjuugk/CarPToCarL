@@ -618,6 +618,31 @@ class Iap2LinkEngine(
         return true
     }
 
+    /**
+     * 车机在文件传输会话上回 CANCEL 后，撤掉这条传输尚未发出的全部分块。
+     *
+     * 不能只清上层状态：START 之后 11 块封面数据已经按窗口分批排队，若还留在
+     * [sendBacklog] / [unacknowledged] 里就会继续发给已经取消传输的车机，车上
+     * 每收到一块就再回一次 CANCEL（2026-11-28 HYDRA 封面 id=6 连回 8 次）。
+     * 序号与 ACK 账本不动——这些帧已经发出，后面的 ACK 会正常回收，链路不受影响。
+     */
+    fun dropArtworkTransfer(transferId: Int) {
+        val session = artworkSessionId
+        val idByte = transferId.toByte()
+        val belongsToTransfer = { packet: Packet ->
+            packet.sessionId == session &&
+                packet.payload.size >= 2 &&
+                packet.payload[0] == idByte
+        }
+        val dropped = sendBacklog.count(belongsToTransfer) + unacknowledged.count(belongsToTransfer)
+        sendBacklog.removeAll(belongsToTransfer)
+        unacknowledged.removeAll(belongsToTransfer)
+        retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
+        if (dropped > 0) {
+            onFrameAbandoned?.invoke("封面 id=$transferId 已被车机 CANCEL——撤回 $dropped 个排队/待确认分块")
+        }
+    }
+
     // ---- 接收解析 ----
 
     private fun parseAvailable(nowMillis: Long): Boolean {

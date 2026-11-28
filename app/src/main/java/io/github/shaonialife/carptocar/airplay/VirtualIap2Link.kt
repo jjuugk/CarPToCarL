@@ -164,6 +164,13 @@ class VirtualIap2Link(
     private var artworkDeliveredId = 0
 
     /**
+     * 车机主动 CANCEL 过的封面 id：此后的 0x5001 不再宣告该编号。
+     *
+     * 按 id 记账而不是全局关掉封面：这一张车机不要了，下一首的新 id 照常可传。
+     */
+    private val cancelledArtworkIds = mutableSetOf<Int>()
+
+    /**
      * `SETUP` 发出的时刻（[nowMillis] 时钟）；0 = 当前没有待确认的传输。
      *
      * 用途：车机**既不 START 也不 FAILURE** 时（奥迪 MIB3 就是这样），必须有个兜底判断，
@@ -619,6 +626,7 @@ class VirtualIap2Link(
             artworkPendingId = 0
             artworkPendingBytes = null
             artworkDeliveredId = 0
+            cancelledArtworkIds.clear()
             artworkSetupAtMs = 0L
             nowPlayingSubscribed = false
             nowPlayingOverrideSubscribed = false
@@ -1558,7 +1566,14 @@ class VirtualIap2Link(
         np: CarPlayNowPlaying,
         onlyIfChanged: Boolean = false,
     ): Boolean {
-        val (display, stage) = stagedNowPlaying(np, nowMillis())
+        // 车机 CANCEL 过的封面不能再宣告：否则它按编号等一张永远不会来的图。
+        val source =
+            if (np.artworkId != null && np.artworkId in cancelledArtworkIds) {
+                np.copy(artworkId = null)
+            } else {
+                np
+            }
+        val (display, stage) = stagedNowPlaying(source, nowMillis())
         val key = nowPlayingKey(display)
         if (onlyIfChanged && key == lastPushedNowPlayingKey) {
             if (stage != null) lyricStage = stage
@@ -1567,7 +1582,7 @@ class VirtualIap2Link(
         sendRawCsmLocked(buildNowPlayingUpdate(display))
         if (stage != null) lyricStage = stage
         lastPushedNowPlayingKey = key
-        val id = np.artworkId ?: return true
+        val id = display.artworkId ?: return true
         if (id == artworkDeliveredId || id == artworkPendingId) return true
         startArtworkTransferLocked(id, np.navigationArtwork)
         return true
@@ -1641,6 +1656,25 @@ class VirtualIap2Link(
     /** 处理车机在文件传输会话上的应答：START → 发块；SUCCESS/FAILURE → 收尾。 */
     private fun handleFileTransferLocked(datagram: ByteArray) {
         val response = Iap2ArtworkTransfer.parseResponse(datagram) ?: return
+        // CANCEL 是双向命令：车机在 START 之后反悔时，必须立刻停发这一张的分块，
+        // 否则它每收到一块就再回一次 CANCEL（HYDRA 封面连回 8 次的根因）。
+        // 先于 id 校验处理：迟到的重复 CANCEL 也只记一行，不会误报「未知 id」。
+        if (response.isCancel) {
+            val id = response.transferId
+            val firstCancel = cancelledArtworkIds.add(id)
+            if (firstCancel) {
+                log("IAPLINK: 封面传输 id=$id 被车机 CANCEL——撤回剩余分块，本轮不再宣告该封面")
+            }
+            engine.dropArtworkTransfer(id)
+            if (artworkPendingId == id) {
+                artworkPendingId = 0
+                artworkPendingBytes = null
+                artworkSetupAtMs = 0L
+                artworkWaitLogged = false
+                lastPushedNowPlayingKey = null
+            }
+            return
+        }
         if (response.transferId != artworkPendingId) {
             log(
                 "IAPLINK: 封面传输收到未知 id=${response.transferId}" +

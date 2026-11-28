@@ -157,6 +157,7 @@ object Iap2ArtworkTransfer {
         val isStart: Boolean get() = command == CMD_START
         val isSuccess: Boolean get() = command == CMD_SUCCESS
         val isFailure: Boolean get() = command == CMD_FAILURE
+        val isCancel: Boolean get() = command == CMD_CANCEL
 
         /** 日志用：把命令字翻成人话，免得现场对着十六进制猜。 */
         fun describe(): String =

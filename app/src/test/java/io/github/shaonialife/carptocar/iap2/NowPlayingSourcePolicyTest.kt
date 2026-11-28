@@ -77,6 +77,29 @@ class NowPlayingSourcePolicyTest {
     }
 
     @Test
+    fun `HYDRA 现场——带空格的歌词行加带后缀的会话标题仍认同一首歌`() {
+        val album = "TVアニメ「オーバーロードⅡ」エンディングテーマ「HYDRA」"
+        val hydraBase = track("HYDRA", "MYTH & ROID", album, 290_000)
+        val hydraLyric = track("破滅さえ 厭わないで", "HYDRA - MYTH & ROID", album, 290_000)
+        assertTrue(
+            decide(
+                latest = hydraLyric,
+                baseInfo = hydraBase,
+                title = "HYDRA (TV动画《OVERLORD》第二季片尾曲:TVアニメ「オーバーロードII」EDテーマ)",
+                artist = "MYTH & ROID",
+            ),
+        )
+    }
+
+    @Test
+    fun `歌名只是同一前缀但没有词边界时不认——防止不同歌被当同一首`() {
+        val album = "专辑"
+        val baseTrack = track("HYDRA", "MYTH & ROID", album, 290_000)
+        val line = track("某句歌词", "HYDRA - MYTH & ROID", album, 290_000)
+        assertFalse(decide(latest = line, baseInfo = baseTrack, title = "HYDRAX", artist = "MYTH & ROID"))
+    }
+
+    @Test
     fun `超出新鲜期就让位回歌名——暂停后标题不许停在最后一句`() {
         assertFalse(decide(now = 9_500L + NowPlayingSourcePolicy.LYRIC_WINDOW_MILLIS + 1))
     }

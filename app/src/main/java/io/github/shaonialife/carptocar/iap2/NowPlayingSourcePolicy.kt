@@ -23,7 +23,8 @@ import io.github.shaonialife.carptocar.carlife.LyricLines
  *    暂停/换到第三方播放器后 CarLife 就不再推，窗口一过立刻让位回 MediaSession，
  *    不会把上一首的歌词挂在新歌上。
  * 3. **两边还是同一首歌**——MediaSession 的 title 与「CarLife 最近一条**非歌词行**」
- *    的歌名一致（artist 两边都有值时要一致）。用户用第三方播放器切歌时这条会先失败，
+ *    的歌名一致（允许播放器给歌名追加 `(Live)` / `(TV动画…)` 之类后缀），
+ *    artist 两边都有值时要一致。用户用第三方播放器切歌时这条会先失败，
  *    哪怕 CarLife 那边还在推旧歌的歌词。
  *
  * MediaSession 压根没有标题时也放行：那种情况 [io.github.shaonialife.carptocar.SessionController]
@@ -67,11 +68,40 @@ object NowPlayingSourcePolicy {
         if (sessionTitle.isNullOrBlank()) return true
         // 没见过「真实歌名」的基线，无法证明是同一首歌——保守起见不抢。
         if (base == null) return false
-        if (sessionTitle.trim() != base.song.trim()) return false
+        if (!sameTrackTitle(sessionTitle.trim(), base.song.trim())) return false
         val baseArtist = base.artist.trim()
         val artist = sessionArtist?.trim()
         if (baseArtist.isNotEmpty() && !artist.isNullOrEmpty() && baseArtist != artist) return false
         return true
+    }
+
+    /**
+     * 歌名相同，或 MediaSession 在 CarLife 歌名后面追加了带边界的后缀。
+     *
+     * 现场形状：`HYDRA` → `HYDRA (TV动画《OVERLORD》第二季片尾曲:…)`。
+     * 必须要求下一个字符是空白/括号/破折号这类边界，`齐藤` 不能因为前缀是 `齐` 就放行。
+     */
+    private fun sameTrackTitle(
+        sessionTitle: String,
+        baseTitle: String,
+    ): Boolean {
+        if (baseTitle.isEmpty()) return false
+        if (sessionTitle == baseTitle) return true
+        if (!sessionTitle.startsWith(baseTitle)) return false
+        val next = sessionTitle[baseTitle.length]
+        return next.isWhitespace() ||
+            next == '(' ||
+            next == ')' ||
+            next == '[' ||
+            next == ']' ||
+            next == '【' ||
+            next == '】' ||
+            next == '（' ||
+            next == '）' ||
+            next == '-' ||
+            next == '—' ||
+            next == ':' ||
+            next == '：'
     }
 
     /**

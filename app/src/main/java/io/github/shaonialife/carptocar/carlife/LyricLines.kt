@@ -26,6 +26,29 @@ package io.github.shaonialife.carptocar.carlife
  */
 object LyricLines {
     /**
+     * 歌词行画家字段里的连字符两侧可能带空格（BMW/NBT Evo + QQ 音乐实测
+     * `HYDRA - MYTH & ROID`），判据统一把「空白 + 连字符 + 空白」归一成 `-`，
+     * 但歌手/专辑本身内部的连字符不动——只放宽连接词，不放宽内容。
+     */
+    private val JOIN_SEPARATOR = Regex("\\s*-\\s*")
+
+    private fun normalizeJoined(value: String): String = value.replace(JOIN_SEPARATOR, "-")
+
+    private fun isJoined(
+        value: String,
+        prefix: String,
+        suffix: String,
+    ): Boolean = normalizeJoined(value) == "${normalizeJoined(prefix)}-${normalizeJoined(suffix)}"
+
+    private fun stripJoinedPrefix(
+        value: String,
+        prefix: String,
+    ): String? {
+        val matcher = Regex("^${Regex.escape(prefix)}\\s*-\\s*").find(value) ?: return null
+        return value.substring(matcher.range.last + 1).trim().takeIf { it.isNotEmpty() }
+    }
+
+    /**
      * 这条媒体信息是不是「歌词行」。
      *
      * [base] = 最近一条**非歌词行**媒体信息（真实歌曲），用于识别新形状；
@@ -40,7 +63,7 @@ object LyricLines {
         if (album.isEmpty() || artist.isEmpty()) return false
 
         // 老形状：artist = "<album>-<artist>"
-        if (artist.startsWith("$album-")) return true
+        if (normalizeJoined(artist).startsWith("${normalizeJoined(album)}-")) return true
 
         // 新形状：artist = "<base.song>-<base.artist>"，album 仍与真实歌曲一致
         if (base == null) return false
@@ -49,10 +72,8 @@ object LyricLines {
         val baseArtist = base.artist.trim()
         if (baseSong.isEmpty() || baseSong == album) return false
         if (baseAlbum.isNotEmpty() && album != baseAlbum) return false
-        val prefix = "$baseSong-"
-        if (!artist.startsWith(prefix)) return false
-        val tail = artist.removePrefix(prefix).trim()
-        return tail.isNotEmpty() && (baseArtist.isEmpty() || tail == baseArtist)
+        val tail = stripJoinedPrefix(artist, baseSong) ?: return false
+        return baseArtist.isEmpty() || tail == normalizeJoined(baseArtist)
     }
 
     /**
@@ -76,7 +97,7 @@ object LyricLines {
         val artist = base.artist.trim()
         if (title.isEmpty() || album != base.album.trim()) return false
         val lineArtist = info.artist.trim()
-        if (lineArtist != "$title-$artist" && lineArtist != "$album-$artist") return false
+        if (!isJoined(lineArtist, title, artist) && !isJoined(lineArtist, album, artist)) return false
         if (info.duration > 0 && base.duration > 0 && info.duration != base.duration) return false
         return true
     }
@@ -91,14 +112,9 @@ object LyricLines {
     ): String {
         val artist = info.artist.trim()
         val album = info.album.trim()
-        if (album.isNotEmpty() && artist.startsWith("$album-")) {
-            return artist.removePrefix("$album-").trim()
-        }
+        stripJoinedPrefix(artist, album)?.let { return it }
         if (base != null) {
-            val prefix = "${base.song.trim()}-"
-            if (prefix.length > 1 && artist.startsWith(prefix)) {
-                return artist.removePrefix(prefix).trim()
-            }
+            stripJoinedPrefix(artist, base.song.trim())?.let { return it }
         }
         return info.artist
     }

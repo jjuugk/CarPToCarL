@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.airplay
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
+import io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer
 import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2LinkEngine
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
@@ -53,6 +54,7 @@ class VirtualIap2LinkTest {
         val controlSent = ArrayList<ByteArray>()
         val allControl = ArrayList<ByteArray>()
         val eventSent = ArrayList<ByteArray>()
+        val logs = ArrayList<String>()
         val car = Iap2LinkEngine()
         /** 可变歌名源：测试「订阅先于歌名」「内容变化」两条路径。 */
         var nowPlaying: CarPlayNowPlaying? = null
@@ -60,7 +62,7 @@ class VirtualIap2LinkTest {
         var artwork: Map<Int, ByteArray> = emptyMap()
         val link =
             VirtualIap2Link(
-                log = { },
+                log = { logs.add(it) },
                 sendEventIap = {
                     eventSent.add(it)
                     true
@@ -147,6 +149,34 @@ class VirtualIap2LinkTest {
             exchange()
             val ids = controlFrames().drop(before).map { it.second }
             return ids
+        }
+
+        /** 车机→手机：在文件传输会话上送一条数据报（START / SUCCESS / CANCEL）。 */
+        fun carSendsFileTransfer(datagram: ByteArray) {
+            assertTrue(car.sendOnSession(datagram, Iap2LinkEngine.SESSION_FILE_TRANSFER, now))
+            exchange()
+        }
+
+        /** 手机→车机的文件传输会话载荷（含 SETUP / 数据块）。 */
+        fun fileTransferPayloads(): List<ByteArray> {
+            val out = ArrayList<ByteArray>()
+            for (chunk in allControl) {
+                var off = 0
+                while (off + 9 <= chunk.size) {
+                    if (chunk[off] != 0xFF.toByte() || chunk[off + 1] != 0x5A.toByte()) {
+                        off++
+                        continue
+                    }
+                    val len = ((chunk[off + 2].toInt() and 0xFF) shl 8) or (chunk[off + 3].toInt() and 0xFF)
+                    if (len < 10 || off + len > chunk.size) break
+                    val sid = chunk[off + 7].toInt() and 0xFF
+                    if (sid == Iap2LinkEngine.SESSION_FILE_TRANSFER) {
+                        out.add(chunk.copyOfRange(off + 9, off + len - 1))
+                    }
+                    off += len
+                }
+            }
+            return out
         }
 
         /** 控制通道出站 →（链路帧拆分）→ 完整 CSM 帧字节与其消息号。
@@ -998,6 +1028,52 @@ class VirtualIap2LinkTest {
                     ftPayloads[0][1] == io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer.CMD_CANCEL.toByte() &&
                     ftPayloads[1][0] == 2.toByte() &&
                     ftPayloads[1][1] == io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer.CMD_SETUP.toByte(),
+            )
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun carCancelStopsPendingArtworkChunksAndRemovesArtworkId() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(6 to ByteArray(4_500) { (it % 251).toByte() })
+            h.nowPlaying = song("HYDRA").copy(artworkId = 6)
+            h.carSends(0x5000)
+            h.settle()
+
+            h.carSendsFileTransfer(byteArrayOf(6, Iap2ArtworkTransfer.CMD_START.toByte()))
+            h.settle()
+            val beforeCancel = h.fileTransferPayloads().count { payload ->
+                payload.size >= 2 &&
+                    payload[0] == 6.toByte() &&
+                    payload[1] != Iap2ArtworkTransfer.CMD_SETUP.toByte()
+            }
+            assertTrue("车机 START 后应已排队封面数据块", beforeCancel > 0)
+
+            val payloadCount = h.fileTransferPayloads().size
+            h.carSendsFileTransfer(byteArrayOf(6, Iap2ArtworkTransfer.CMD_CANCEL.toByte()))
+            h.settle()
+            assertTrue(
+                "车机 CANCEL 必须进到文件传输回调：actual=${h.logs.filter { "CANCEL" in it }}",
+                h.logs.any { "封面传输 id=6 被车机 CANCEL" in it },
+            )
+            assertEquals(
+                "车机 CANCEL 后不得再发这张封面的剩余分块或重发 SETUP",
+                payloadCount,
+                h.fileTransferPayloads().size,
+            )
+
+            // 同一张图也不再在 0x5001 里宣告编号：去掉 5B 的 media_item_artwork_file_transfer_identifier。
+            h.nowPlaying = song("HYDRA", elapsedMs = 1_234).copy(artworkId = 6)
+            assertTrue(h.link.pushNowPlaying())
+            repeat(4) { h.exchange() }
+            assertTrue(
+                "CANCEL 后的 0x5001 必须已去掉封面编号字段：actual=${h.logs.filter { "隧道 tx 0x5001" in it }}",
+                h.logs.any { it.startsWith("IAPLINK: 隧道 tx 0x5001") && " 90B raw ok=true" in it },
             )
         } finally {
             Iap2ArtworkSupport.reset()
