@@ -3,6 +3,8 @@ package io.github.shaonialife.carptocar.airplay
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.video.VideoSender
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
 
 /**
  * 资源归属 → 屏幕/音频流启停，全部串行在一条工作线程上：事件读线程要立即应答车机的
@@ -40,6 +42,20 @@ internal class CarPlayResourceStreams(
             Thread(runnable, "carplay-resource-streams").apply { isDaemon = true }
         }
 
+    /**
+     * 屏幕申请的重试定时器。车机「还屏 → 几十毫秒内又借走」时，SETUP 期间归属会再翻一次，
+     * 恢复挂载被拒；旧代码把这次请求彻底丢掉，只能等车机下一次 requestUI，概率性再也不来。
+     * 这里让请求带次数地活一小会儿，等车机抖动过去再试一次。
+     */
+    private val retryScheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "carplay-resource-retry").apply { isDaemon = true }
+        }
+
+    /** 每次新请求或放弃请求都 +1，让已经排队的旧重试自动失效。 */
+    @Volatile
+    private var retryGeneration = 0
+
     @Volatile
     private var closed = false
 
@@ -52,6 +68,8 @@ internal class CarPlayResourceStreams(
     private var audioActive = false
     private var screenRequested = initialSender == null
     private var screenRequestFromCarUi = false
+    /** 只在工作线程上读写；申请未被接受/恢复被拒后的剩余重试次数。 */
+    private var screenRequestAttempts = 0
 
     /**
      * 实验开关下的「软挂起」：归属已不是手机，但视频流没拆、编码器还在跑。
@@ -96,6 +114,8 @@ internal class CarPlayResourceStreams(
     /** 申请主屏；[fromRequestUi] = 车机 `requestUI` 主动请回手机画面。 */
     fun requestScreen(fromRequestUi: Boolean = false) =
         post {
+            retryGeneration++
+            screenRequestAttempts = 0
             screenRequested = true
             if (fromRequestUi) screenRequestFromCarUi = true
         }
@@ -106,7 +126,9 @@ internal class CarPlayResourceStreams(
     fun close() {
         closed = true
         screenPaused = true
+        retryGeneration++
         worker.shutdownNow()
+        retryScheduler.shutdownNow()
     }
 
     private fun alive(): Boolean = !closed && !client.cancelled && client.controlSessionAlive
@@ -136,14 +158,39 @@ internal class CarPlayResourceStreams(
             // 实验开关打开时「尊重借用」：车机说有人在借（转向影像/倒车）就不去抢。
             // 旧行为 overrideBorrow=true 会在借用期间直接冲掉借用，车机随即把它夺回去，
             // 我们白付一轮 SETUP/RECORD。
-            published = client.acquireScreenResource(screenRequestFromCarUi, respectBorrow = keepScreenStreamOnTake)
-            log("MODE: 申请主屏 fromRequestUi=$screenRequestFromCarUi acquired=$published")
+            when {
+                // 只有实验开关打开时才尊重「车机还借着屏」；常规模式保留原有
+                // overrideBorrow 行为（requestUI 能越过借用拿回画面），不能在这里改掉。
+                (keepScreenStreamOnTake && client.screenBorrowedByCar) || client.screenTakeBlocked -> {
+                    log(
+                        "MODE: 屏幕申请被车机约束挡住——放弃本次请求" +
+                            "（尊重借屏开关=$keepScreenStreamOnTake 车机借屏=${client.screenBorrowedByCar}" +
+                            " 接管禁抢=${client.screenTakeBlocked}）· ${client.resourceDescription}",
+                    )
+                    clearScreenRequest()
+                }
+                else -> {
+                    published = client.acquireScreenResource(screenRequestFromCarUi, respectBorrow = keepScreenStreamOnTake)
+                    log("MODE: 申请主屏 fromRequestUi=$screenRequestFromCarUi acquired=$published")
+                    if (published) {
+                        clearScreenRequest()
+                    } else if (screenRequestAttempts < MAX_SCREEN_REQUEST_RETRIES) {
+                        // 发布期间车机改判（carRevision 变化）或车机回了 status≠0：
+                        // 旧代码把 screenRequested 无条件清掉，这一轮请求就永久丢了。
+                        screenRequestAttempts++
+                        scheduleScreenRetry("申请未被接受")
+                        return
+                    } else {
+                        log("MODE: 屏幕申请连续 ${screenRequestAttempts + 1} 次未被接受——放弃")
+                        clearScreenRequest()
+                    }
+                }
+            }
         }
-        screenRequested = false
-        screenRequestFromCarUi = false
         val owned = client.phoneOwnsScreen
         if (owned && screenStreaming) {
             screenPaused = false
+            clearScreenRequest()
             return
         }
         if (!owned && !screenNegotiated) return
@@ -151,7 +198,48 @@ internal class CarPlayResourceStreams(
         if (!published) client.republishModes()
         if (softHoldScreen(owned)) return
         if (screenNegotiated && !retireScreen(if (owned) "屏幕未挂载" else "让出主屏")) return
-        if (owned) resumeScreen()
+        if (owned) {
+            resumeScreen()
+            if (screenStreaming) clearScreenRequest()
+        }
+    }
+
+    /** 请求已达成，作废可能还排着的重试；`fromRequestUi` 保留到本轮会话结束，供恢复失败时复用。 */
+    private fun clearScreenRequest() {
+        retryGeneration++
+        screenRequested = false
+        screenRequestAttempts = 0
+    }
+
+    private fun scheduleScreenRetry(reason: String) {
+        val generation = ++retryGeneration
+        retryScheduler.schedule(
+            {
+                worker.execute {
+                    if (generation == retryGeneration && alive() && screenRequested) {
+                        log(
+                            "MODE: 屏幕请求重试（$reason）第 $screenRequestAttempts 次" +
+                                " · ${client.resourceDescription}",
+                        )
+                        applyScreen()
+                    }
+                }
+            },
+            SCREEN_REQUEST_RETRY_DELAY_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    /** SETUP 期间车机又改判导致恢复被拒时，把请求留下来等它抖动过去。 */
+    private fun rearmScreenRequest(reason: String) {
+        if (screenRequestAttempts >= MAX_SCREEN_REQUEST_RETRIES) {
+            log("MODE: $reason 且重试已用尽——放弃本次请求")
+            clearScreenRequest()
+            return
+        }
+        screenRequestAttempts++
+        screenRequested = true
+        scheduleScreenRetry(reason)
     }
 
     /**
@@ -243,7 +331,11 @@ internal class CarPlayResourceStreams(
             return fail("主屏资源归还后视频通道未能恢复")
         }
         if (!onScreenResumed(replacement, false)) {
+            // SETUP/RECORD 期间车机又改判（日志里的 RVC_END → POPUP 只隔 20ms）：
+            // 回调因为 !phoneOwnsScreen 拒绝挂载。旧代码拆完流就结束，只能等下一轮
+            // requestUI；车机不来就一直黑屏。这里保留请求，抖动过去后再试一次。
             retireScreen("屏幕恢复挂载被拒")
+            rearmScreenRequest("恢复挂载被拒")
             return
         }
         val waited = if (waitStartedAtMs == 0L) -1L else nowMs() - waitStartedAtMs
@@ -312,6 +404,12 @@ internal class CarPlayResourceStreams(
 
     companion object {
         const val TYPE_SCREEN = 110L
+
+        /** 车机「还屏 → 立刻又借走」的抖动窗口：300ms 后重试，不连续抢。 */
+        private const val SCREEN_REQUEST_RETRY_DELAY_MS = 300L
+
+        /** 最多重试两次：真被车机约束挡住时到此为止，不跟它打乒乓。 */
+        private const val MAX_SCREEN_REQUEST_RETRIES = 2
 
         /**
          * 纯状态转移决策：根据播放意图、导航流可用性与当前归属决定是否借用/申请/归还主音频。

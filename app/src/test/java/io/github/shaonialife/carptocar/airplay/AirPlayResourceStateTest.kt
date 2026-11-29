@@ -341,6 +341,27 @@ class AirPlayResourceStateTest {
     }
 
     @Test
+    fun `车机归还时清掉未结束的借用，主屏真的回到手机`() {
+        val state = AirPlayResourceState()
+        state.initialize(null)
+        // 车机弹出 POPUP / 倒车影像借屏后只发「归还」，不再补一条「结束借用」
+        state.applyCarChange(resource(1, 3, "borrowID" to "uiNotification", "unborrowConstraint" to 500))
+        assertFalse(state.phoneOwnsScreen)
+        assertTrue(state.screenBorrowedByCar)
+        state.applyCarChange(resource(1, 2))
+        assertTrue("归还必须让 entity 回到手机，否则 reconcile 会直接 return", state.phoneOwnsScreen)
+        assertFalse(state.screenBorrowedByCar)
+    }
+
+    @Test
+    fun `车机永久接管且禁抢时门控挡住自动重试`() {
+        val state = AirPlayResourceState()
+        state.initialize(resource(1, 1, "takeConstraint" to 1000))
+        assertFalse(state.acquireScreen(fromRequestUi = true) { true })
+        assertTrue(state.screenTakeBlocked)
+    }
+
+    @Test
     fun `实验开关不影响无借用时的正常申请`() {
         val state = AirPlayResourceState()
         state.initialize(resource(1, 1, "takeConstraint" to 500))

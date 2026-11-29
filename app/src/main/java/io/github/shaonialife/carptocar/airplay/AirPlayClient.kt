@@ -1357,6 +1357,9 @@ class AirPlayClient(
     val phoneOwnsScreen: Boolean get() = resourceState.phoneOwnsScreen
     val phoneOwnsAudio: Boolean get() = resourceState.phoneOwnsAudio
     val phoneBorrowsAudio: Boolean get() = resourceState.phoneBorrowsAudio
+    /** 屏幕申请重试的门控：车机还借着屏 / takeConstraint 不允许时不要再抢。 */
+    val screenBorrowedByCar: Boolean get() = resourceState.screenBorrowedByCar
+    val screenTakeBlocked: Boolean get() = resourceState.screenTakeBlocked
     val resourceDescription: String get() = resourceState.describe()
 
     /** 车机在 `changeModes` 中完成主音频永久接管、受限借用（如静音）或归还时回调。 */

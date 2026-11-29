@@ -171,6 +171,16 @@ class AirPlayResourceState {
     /** 手机是否只是临时借用着车机的主音频（导航播报结束后要归还）。 */
     val phoneBorrowsAudio: Boolean get() = synchronized(lock) { resources.getValue(RESOURCE_AUDIO).phoneBorrowing }
 
+    /** 车机是否还借着主屏：借用未结束时不该自动重试申请（约束由车机说了算）。 */
+    val screenBorrowedByCar: Boolean get() = synchronized(lock) { resources.getValue(RESOURCE_SCREEN).hasBorrowers }
+
+    /** 车机永久持屏且 `takeConstraint` 连用户级申请都挡住：重试到此为止。 */
+    val screenTakeBlocked: Boolean get() =
+        synchronized(lock) {
+            val screen = resources.getValue(RESOURCE_SCREEN)
+            screen.permanentEntity != ENTITY_PHONE && !allows(PRIORITY_USER, screen.takeConstraint)
+        }
+
     /**
      * 每条控制连接独立初始化：先把状态复位成「手机持有」，再采纳 `/info` 的初始归属。
      *
@@ -423,10 +433,15 @@ class AirPlayResourceState {
                     resource.borrowConstraint = (item["borrowConstraint"] as? Number)?.toInt()
                     resource.phoneBorrowing = false
                 }
-                // 2 归还：永久归属还给手机
+                // 2 归还：永久归属还给手机，并且这次资源上所有借用同时结束。
+                // 只改 permanentEntity 不够：entity 只要还有 borrowers 就一直返回车机，
+                // 「还屏」被整个吞掉——后面 reconcile 看到 owned=false 直接 return，
+                // 车机再也不发 requestUI 时我们就永远拿不回来（概率性复现的根源之一）。
                 2 -> {
                     resource.permanentEntity = ENTITY_PHONE
                     resource.takeConstraint = null
+                    resource.borrowers.clear()
+                    resource.phoneBorrowing = false
                 }
                 // 3 开始借用：只是临时占用，永久归属不变
                 3 -> {
