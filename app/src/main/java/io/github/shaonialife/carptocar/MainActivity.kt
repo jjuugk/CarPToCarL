@@ -33,6 +33,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
 import io.github.shaonialife.carptocar.audio.AudioRatePreference
@@ -2031,6 +2032,20 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.btnAmapDiagnose).setOnClickListener {
             showAmapDiagnoseDialog(ctx)
+        }
+
+        // AirPlay 通道增强（实验，默认关）：下次建链生效
+        val transportEnhanced = findViewById<SwitchCompat>(R.id.switchAirplayTransportEnhanced)
+        transportEnhanced.isChecked = AirPlayTransportOption.enhanced
+        transportEnhanced.setOnCheckedChangeListener { _, checked ->
+            AirPlayTransportOption.setEnhanced(ctx, checked)
+            snack("AirPlay 通道增强已${if (checked) "开启" else "关闭"}，下次连接生效")
+        }
+        val tunnelKeepAlive = findViewById<SwitchCompat>(R.id.switchAirplayTunnelKeepAlive)
+        tunnelKeepAlive.isChecked = AirPlayTransportOption.keepAlive
+        tunnelKeepAlive.setOnCheckedChangeListener { _, checked ->
+            AirPlayTransportOption.setKeepAlive(ctx, checked)
+            snack("隧道 KeepAlive 已${if (checked) "开启" else "关闭"}，下次连接生效")
         }
 
         // 封面协议增强（实验，默认关）：开/关即时生效，不需要重连

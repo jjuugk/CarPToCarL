@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.airplay
 
+import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
@@ -1288,6 +1289,29 @@ class VirtualIap2LinkTest {
         val last = h.lastRawFrameOf(0x5001)!!
         assertEquals("普通歌名", nowPlayingText(last, 0, 0x0001))
         assertEquals("歌手", nowPlayingText(last, 0, 0x000C))
+    }
+
+    @Test
+    fun bareCsmBypassesLinkAndClosesArtwork() {
+        Iap2ArtworkSupport.reset()
+        AirPlayTransportOption.setForTest(enhanced = true)
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(9 to byteArrayOf(1, 2, 3))
+            h.nowPlaying = song("裸 CSM 测试").copy(artworkId = 9)
+            h.carSends(0x5000)
+            h.settle()
+
+            // 裸 0x4040 CSM 帧不经过 FF5A 链路层，直接喂 CSM 解析器
+            h.link.onCarBytes(Iap2Csm.encode(0x5000, ByteArray(0)))
+            assertTrue("必须识别裸 CSM 形态", h.snapshotLogs().any { "裸 0x4040 CSM" in it })
+            assertTrue("裸 CSM 没有文件会话，必须关封面", Iap2ArtworkSupport.unsupported)
+            assertTrue("旁路后仍要能应答 0x5000", h.controlFrames().any { it.second == 0x5001 })
+        } finally {
+            AirPlayTransportOption.setForTest(enhanced = false)
+            Iap2ArtworkSupport.reset()
+        }
     }
 
     @Test

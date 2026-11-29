@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.airplay
 import android.content.Context
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
+import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer
 import io.github.shaonialife.carptocar.iap2.Iap2CapabilityReport
@@ -718,6 +719,29 @@ class VirtualIap2Link(
             ensurePacerLocked()
             if (!started && bytes.isNotEmpty() && tunnelWriter() == null && controlChannelEnabled()) {
                 begin()
+            }
+            // A5（增强开关）：裸 0x4040 CSM 隧道形态——链路引擎只认 FF5A/FF55，
+            // 喂进去会被逐字节丢弃。旁路到 CSM 解析器，同时关闭封面传输：
+            // 这种形态没有协商出 File Transfer Session，宣告编号只会让车机一直等图。
+            if (AirPlayTransportOption.enhanced &&
+                bytes.size >= 2 &&
+                bytes[0] == 0x40.toByte() &&
+                bytes[1] == 0x40.toByte()
+            ) {
+                Iap2ArtworkSupport.markUnsupported("裸 0x4040 CSM 隧道形态，无文件传输会话")
+                val pending = artworkPendingId
+                if (pending != 0) {
+                    engine.dropArtworkTransfer(pending)
+                    cancelArtworkPumpLocked()
+                    artworkPendingId = 0
+                    artworkPendingBytes = null
+                    artworkSetupAtMs = 0L
+                    artworkTotalStartedAtMs = 0L
+                }
+                log("IAPLINK: 检测到裸 0x4040 CSM 隧道——旁路链路层，封面传输已关闭")
+                handleFrameLocked(bytes)
+                drainLocked()
+                return
             }
             // type-130 隧道存在时切换「回显先行」协商语义（对端引擎硬性期望）
             engine.echoFirst = tunnelWriter() != null

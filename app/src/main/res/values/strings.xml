@@ -13,4 +13,8 @@
     <string name="arrow_dark_tile_note">官方箭头是纯白透明底，在浅色“正在播放”卡片上会看不见。打开后发「深底白箭头」（JPEG）；关着则原样发送官方 PNG。</string>
     <string name="artwork_protocol_v2_label">封面协议增强（实验）</string>
     <string name="artwork_protocol_v2_note">打开后启用封面 SUCCESS 回发、暂停续传、15ms 分片泵、450ms 进度心跳与按车机能力分片。尚未逐车型实车验证；默认关，关着时已通车型报文逐字节不变。</string>
+    <string name="airplay_transport_enhanced_label">AirPlay 通道增强（实验）</string>
+    <string name="airplay_transport_enhanced_note">打开后补全 type-130 SETUP 字段、独立收发密钥、sync/rply 保活、裸 CSM 旁路、feedback 5s 超时与 iAPChannel 门控。默认关；关着时通道行为不变。</string>
+    <string name="airplay_tunnel_keepalive_label">隧道 TCP KeepAlive（实验）</string>
+    <string name="airplay_tunnel_keepalive_note">只给 type-130 隧道 socket 开 KeepAlive；控制/事件通道保持原样。默认关。</string>
 </resources>

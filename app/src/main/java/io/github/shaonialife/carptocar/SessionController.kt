@@ -47,6 +47,7 @@ import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.ArtworkDedupe
+import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
@@ -523,6 +524,8 @@ object SessionController {
         // 封面协议 v2：默认关；打开才启用 SUCCESS 回发 / 15ms 分片泵 / 450ms 心跳等
         // 尚未实车逐项验证的行为，关闭时已通车型报文逐字节不变。
         ArtworkProtocolOption.load(context.applicationContext)
+        // AirPlay 通道增强：两个独立开关都默认关（KeepAlive 单独可回退）
+        AirPlayTransportOption.load(context.applicationContext)
         // 高德数据源：开关打开才绑定（不打开就不碰高德的私有服务，连包都懒得查）。
         AmapNaviSource.configure(context.applicationContext, ::appendLog)
         AmapNaviSource.setEnabled(context.applicationContext, DisplayPrefs.amapNaviSource(context))
@@ -7813,7 +7816,7 @@ object SessionController {
                                 client.startFeedbackLoop()
                                 // iAP 隧道（type-130）：车机→手机的 iAP2 数据（触摸 HID 载体）。
                                 // 建立失败不阻塞会话（触摸不可用但视频照常）。
-                                val tunnel = client.runIapTunnel(sessionKey)
+                                val tunnel = client.runIapTunnel(sessionKey, setup.enabledFeatures)
                                 requireAttempt(attempt)
                                 tunnel?.onIapMessage = { frame ->
                                     // 触摸证据采集：先全量记录，格式确认后接 TouchRouter
