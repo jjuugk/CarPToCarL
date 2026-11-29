@@ -2540,6 +2540,13 @@ class AirPlayClient(
     var artworkSource: ((Int) -> ByteArray?)? = null
 
     /**
+     * 车机 CANCEL 封面传输的回调（入参 = transferId）。由 SessionController 注入，
+     * 用于清掉那一侧的封面状态，让同一张图换新 id 重传。见
+     * [VirtualIap2Link.onArtworkCancelled]。
+     */
+    var onArtworkCancelled: ((Int) -> Unit)? = null
+
+    /**
      * 通话状态提供者（iAP2 `CallState`：0=无通话、1=来电、2=拨出、3=通话中），
      * 供虚拟 iAP2 链路的 0x4155 CallStateUpdate 使用。
      *
@@ -2569,6 +2576,7 @@ class AirPlayClient(
                     it.onMediaKey = { keyCode -> onMediaKey?.invoke(keyCode) }
                     it.onHidKeysReleased = { usages -> onHidKeysReleased?.invoke(usages) }
                     it.onLocationSamples = { sentences -> onLocationSamples?.invoke(sentences) }
+                    it.onArtworkCancelled = { id -> onArtworkCancelled?.invoke(id) }
                     it.begin()
                     iapLink = it
                 }

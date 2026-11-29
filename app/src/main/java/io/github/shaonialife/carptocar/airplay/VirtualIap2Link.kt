@@ -1903,6 +1903,10 @@ class VirtualIap2Link(
             val firstCancel = cancelledArtworkIds.add(id)
             if (firstCancel) {
                 log("IAPLINK: 封面传输 id=$id 被车机 CANCEL——撤回剩余分块，本轮不再宣告该封面")
+                // 通知宿主清掉 artworkKey/artworkBytes/artworkId：否则同一张图会因为
+                // key/字节相同继续拿到这个已作废的 id，车机永久等一张不会再来的图。
+                // D1：入队锁外派发，避免持 lock 回调宿主再拿 SessionController 的锁。
+                pendingHostActions.add { onArtworkCancelled?.invoke(id) }
             }
             engine.dropArtworkTransfer(id)
             cancelArtworkPumpLocked()
@@ -2131,6 +2135,20 @@ class VirtualIap2Link(
      * 这里只负责「把句子捞出来交出去」并做低频日志，不猜任何语义。
      */
     var onLocationSamples: ((List<String>) -> Unit)? = null
+
+    /**
+     * 封面传输被车机 CANCEL 时回调（入参 = 被取消的 transferId）。
+     *
+     * CANCEL 之后本链路会把该 id 记进 [cancelledArtworkIds]，后续 0x5001 不再宣告它；
+     * 但 **SessionController 侧的 `artworkKey/artworkBytes/artworkId` 不会变**，于是
+     * `ensureArtwork()` 因「key 相同 / 字节相同」继续返回这个已作废的旧 id，宿主去重
+     * 又把它当同一首歌不重推——车机就永久停在一张永远不会再来的封面上（2026-11-29
+     * 宝马 G38 实车日志：CANCEL id=7/9/1 后封面都不再显示）。
+     *
+     * 宿主收到本回调后应清掉那一侧的封面状态，让**同一张图分到新 id 重传**。
+     * 回调经 [pendingHostActions] 在锁外派发，不在持 [lock] 时回调宿主。
+     */
+    var onArtworkCancelled: ((Int) -> Unit)? = null
 
     /** 已收到的定位报文数（日志抽样用）。 */
     private var locationFrames = 0

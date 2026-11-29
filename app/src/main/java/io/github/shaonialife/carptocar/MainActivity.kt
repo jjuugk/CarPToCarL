@@ -3018,7 +3018,24 @@ class MainActivity : AppCompatActivity() {
     private fun setupDevUnlock() {
         val row = findViewById<android.view.View>(R.id.rowMockSink) ?: return
         val title = findViewById<android.view.View>(R.id.titleBrand) ?: return
-        row.visibility = if (DevModePrefs.enabled(this)) android.view.View.VISIBLE else android.view.View.GONE
+        // 2026-11-29：三个实验开关默认开后，入口按测试台方式隐藏，共用同一套解锁态。
+        // 用反射-free 的显式列表，省得新增一项忘了加。
+        val hiddenRows =
+            listOf(
+                R.id.rowMockSink,
+                R.id.rowArtworkProtocolV2,
+                R.id.divArtworkProtocolV2,
+                R.id.rowAirplayTransportEnhanced,
+                R.id.divAirplayTransportEnhanced,
+                R.id.rowAirplayTunnelKeepAlive,
+                R.id.divAirplayTunnelKeepAlive,
+            ).mapNotNull { findViewById<android.view.View>(it) }
+        fun setVisible(show: Boolean) {
+            val visibility = if (show) android.view.View.VISIBLE else android.view.View.GONE
+            hiddenRows.forEach { it.visibility = visibility }
+            DevModePrefs.setEnabled(this, show)
+        }
+        setVisible(DevModePrefs.enabled(this))
         val requiredTaps = 10
         val tapWindowMillis = 1_500L
         var taps = 0
@@ -3030,9 +3047,8 @@ class MainActivity : AppCompatActivity() {
             if (taps < requiredTaps) return@setOnClickListener
             taps = 0
             val show = row.visibility != android.view.View.VISIBLE
-            row.visibility = if (show) android.view.View.VISIBLE else android.view.View.GONE
-            DevModePrefs.setEnabled(this, show)
-            log("DEV: 测试台接收端已${if (show) "显示" else "隐藏"}（连点标题 $requiredTaps 次切换）")
+            setVisible(show)
+            log("DEV: 开发者入口已${if (show) "显示" else "隐藏"}（连点标题 $requiredTaps 次切换）")
         }
     }
 

@@ -147,6 +147,15 @@ private const val ARTWORK_V2_MAX_BYTES = 256 * 1024
 private val ARTWORK_V2_QUALITY_STEPS = listOf(82, 70, 58, 46)
 
 /**
+ * 车机 CANCEL 封面后，同一张图最多换 id 重传几次。
+ *
+ * 车机拒收有可能是「这张图它压根不认」（格式/尺寸/缓存问题），无限重试只会形成
+ * CANCEL↔SETUP 循环（HYDRA 曾连回 8 次 CANCEL）。超过上限就放弃这张图的封面，
+ * 歌名/歌词照常；下一首歌会重新计数。
+ */
+private const val ART_CANCEL_MAX_RETRIES = 2
+
+/**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
  *
  * 背景（2026-10-11 用户实测发现三个连带问题）：投屏管线运行在 MainActivity 派生线程里，
@@ -1177,6 +1186,14 @@ object SessionController {
     /** 标识符分配序号，1..255 循环 —— **换了 id 车机才会重新要图**（同 id 走它的缓存）。 */
     private var artworkSeq: Int = 0
 
+    /**
+     * 当前这张图被车机 CANCEL 后已换 id 重传的次数。
+     *
+     * `ensureArtwork` 真换了图（key 变化）时归零。目的：拒收不是偶发的时序问题而是
+     * 车机不认这张图时，别陷入「CANCEL → 换新 id 重传 → 又 CANCEL」的无限循环。
+     */
+    private var artworkCancelRetries = 0
+
     private data class NavigationArtwork(
         val id: Int,
         /** 实际发给车机的字节（原样 PNG 或深底白箭头 JPEG，见 [NavigationIcon.toCardJpeg]）。 */
@@ -1284,6 +1301,9 @@ object SessionController {
             }
         if (effectiveKey == artworkKey) return artworkId.takeIf { it != 0 && artworkBytes != null }
         artworkKey = effectiveKey
+        // 真换了图（key 变化）：CANCEL 重传计数归零，新车有完整的重试额度。
+        // 注意「字节相同沿用旧 id」那条路径在上面已提前 return，不会走到这里。
+        artworkCancelRetries = 0
         if (bytes == null || bytes.isEmpty()) {
             artworkBytes = null
             artworkId = 0
@@ -1299,6 +1319,65 @@ object SessionController {
         artworkBytes = bytes
         appendLog("ART: 封面就绪 id=$artworkId ${bytes.size}B（$key）")
         return artworkId
+    }
+
+    /**
+     * 车机在文件传输会话上 CANCEL 了封面 id（由 [VirtualIap2Link] 经 [AirPlayClient]
+     * 转发，D1 锁外派发）。
+     *
+     * 链路层只把 id 记进 `cancelledArtworkIds`（后续 0x5001 不再宣告它），但**这一侧**
+     * 的 `artworkKey/artworkBytes/artworkId` 不变的话，`ensureArtwork()` 会因为
+     * key 相同 / 字节相同继续返回这个已作废的 id —— 车机就永久停在一张再也不会来的
+     * 封面上（2026-11-29 宝马 G38 实车：CANCEL id=7/9/1 后封面都不再显示）。
+     *
+     * 做法：清掉封面状态，让同一张图下次 `ensureArtwork()` 重新编码、分配**新 id**；
+     * 然后主动补推一次 0x5001，车机看到新编号才会重新来要图。重试有上限，避免
+     * 车机不认这张图时陷入 CANCEL↔重传 死循环。
+     *
+     * 来源是导航封面 id 时不碰音乐封面状态，只清导航槽，由导航自身的 1Hz 复查重发。
+     */
+    private fun onArtworkCancelled(id: Int) {
+        if (id <= 0) return
+        val retry =
+            synchronized(this) {
+                if (navigationArtwork?.id == id) {
+                    navigationArtwork = null
+                    appendLog("ART: 导航封面 id=$id 被车机 CANCEL——清缓存，下轮复查重发")
+                    null
+                } else if (id != artworkId || artworkId == 0) {
+                    // 迟到应答（上一张图的 CANCEL）或非当前音乐封面：忽略，别误清新图状态。
+                    appendLog("ART: 封面 id=$id 被 CANCEL——非当前封面 id=$artworkId，忽略")
+                    null
+                } else if (artworkCancelRetries >= ART_CANCEL_MAX_RETRIES) {
+                    // 已重试到上限：彻底放弃这张图，避免无限循环。歌名/歌词照常。
+                    appendLog(
+                        "ART: 封面 id=$id 被车机 CANCEL 已 $artworkCancelRetries 次" +
+                            "——放弃这张图封面（歌名照常，下一首重来）",
+                    )
+                    artworkKey = null
+                    artworkBytes = null
+                    artworkId = 0
+                    null
+                } else {
+                    artworkCancelRetries++
+                    // 关键：清 artworkBytes + artworkKey，让 shouldReuseId 失效，
+                    // 下次 ensureArtwork 必走 allocateArtworkId 拿到新编号。
+                    artworkKey = null
+                    artworkBytes = null
+                    artworkId = 0
+                    appendLog(
+                        "ART: 封面 id=$id 被车机 CANCEL——清状态，同一张图换新 id 重传" +
+                            "（第 $artworkCancelRetries/$ART_CANCEL_MAX_RETRIES 次）",
+                    )
+                    true
+                }
+            }
+        // 锁外补推：让 0x5001 带新 id 出去，车机才会重新要图。
+        if (retry == true) {
+            currentClient?.pushNowPlaying()
+            bluetoothServer?.pushNowPlaying()
+            bluetoothClient?.pushNowPlaying()
+        }
     }
 
     /**
@@ -7067,6 +7146,10 @@ object SessionController {
                                 navigationArtwork?.takeIf { it.id == id }?.bytes
                                     ?: artworkBytes?.takeIf { id == artworkId }
                             }
+                            // 车机 CANCEL 封面 → 清掉这一侧的封面状态，让同一张图换新 id 重传。
+                            // 不清的话 ensureArtwork 因 key/字节相同继续返回已作废的旧 id，
+                            // 而链路层又不再宣告它 → 车机永久等图（2026-11-29 宝马实车日志）。
+                            created.onArtworkCancelled = { id -> onArtworkCancelled(id) }
                             // 0x4155 CallStateUpdate 的数据源：车机订阅通话状态时按真实值应答，
                             // 否则它认定这台手机永远不打电话，通话时不切音频通路。
                             created.callStateSource = { callStateOf() }

@@ -15,6 +15,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 
 /**
@@ -50,6 +51,17 @@ private fun splitLinkFrames(chunk: ByteArray): List<ByteArray> {
 }
 
 class VirtualIap2LinkTest {
+    /**
+     * 生产默认值 2026-11-29 起改为开，但这些快照用例断言的是**旧字节路径**。
+     * 统一在每个用例前重置为关；需要 v2 的专项用例自己再显式打开。
+     */
+    @Before
+    fun resetFeatureOptions() {
+        ArtworkProtocolOption.setEnabledForTest(false)
+        AirPlayTransportOption.setForTest(enhanced = false, keepAlive = false)
+        NowPlayingFireAndForgetOption.setEnabledForTest(false)
+    }
+
     private class Harness(
         controlChannelEnabled: Boolean = true,
         deviceUuid: String? = null,
@@ -66,6 +78,8 @@ class VirtualIap2LinkTest {
         var nowPlaying: CarPlayNowPlaying? = null
         var nowPlayingOverride: CarPlayNowPlaying? = null
         var artwork: Map<Int, ByteArray> = emptyMap()
+        /** 宿主侧收到的 CANCEL 通知（经 D1 锁外队列派发）。 */
+        val cancelledArtworkIds = java.util.Collections.synchronizedList(ArrayList<Int>())
         val link =
             VirtualIap2Link(
                 log = { logs.add(it) },
@@ -88,7 +102,9 @@ class VirtualIap2LinkTest {
                 nowPlayingOverride = { nowPlayingOverride },
                 controlChannelEnabled = { controlChannelEnabled },
                 deviceUuidProvider = deviceUuid?.let { fixed -> { fixed } },
-            )
+            ).also { link ->
+                link.onArtworkCancelled = { id -> cancelledArtworkIds += id }
+            }
         var clock = 0L
         var now = 1L
 
@@ -1079,6 +1095,19 @@ class VirtualIap2LinkTest {
                 "车机 CANCEL 后不得再发这张封面的剩余分块或重发 SETUP",
                 payloadCount,
                 h.fileTransferPayloads().size,
+            )
+            assertEquals(
+                "CANCEL 必须回调宿主清封面状态（否则同一张图会沿用旧 id 永久等图）",
+                listOf(6),
+                h.cancelledArtworkIds,
+            )
+            // 迟到的重复 CANCEL 不应重复通知宿主，避免新一轮重传循环。
+            h.carSendsFileTransfer(byteArrayOf(6, Iap2ArtworkTransfer.CMD_CANCEL.toByte()))
+            h.settle()
+            assertEquals(
+                "同一 id 的重复 CANCEL 只能通知宿主一次",
+                listOf(6),
+                h.cancelledArtworkIds,
             )
 
             // 同一张图也不再在 0x5001 里宣告编号：去掉 5B 的 media_item_artwork_file_transfer_identifier。
