@@ -42,6 +42,7 @@ import io.github.shaonialife.carptocar.audio.AudioQueueOption
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.iap2.NowPlayingFireAndForgetOption
 import io.github.shaonialife.carptocar.session.VideoReadyGateOption
 import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
@@ -2046,6 +2047,14 @@ class MainActivity : AppCompatActivity() {
         tunnelKeepAlive.setOnCheckedChangeListener { _, checked ->
             AirPlayTransportOption.setKeepAlive(ctx, checked)
             snack("隧道 KeepAlive 已${if (checked) "开启" else "关闭"}，下次连接生效")
+        }
+
+        // 0x5001 发后不管（实验，默认关）：下次 0x5001 起效
+        val npFireForget = findViewById<SwitchCompat>(R.id.switchNowPlayingFireAndForget)
+        npFireForget.isChecked = NowPlayingFireAndForgetOption.enabled
+        npFireForget.setOnCheckedChangeListener { _, checked ->
+            NowPlayingFireAndForgetOption.setEnabled(ctx, checked)
+            snack("媒体更新已${if (checked) "改为发后不管" else "恢复等 ACK"}（下次推送起效）")
         }
 
         // 封面协议增强（实验，默认关）：开/关即时生效，不需要重连

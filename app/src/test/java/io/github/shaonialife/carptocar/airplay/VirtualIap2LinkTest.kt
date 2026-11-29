@@ -10,6 +10,7 @@ import io.github.shaonialife.carptocar.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.iap2.Iap2LinkEngine
 import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
+import io.github.shaonialife.carptocar.iap2.NowPlayingFireAndForgetOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -1289,6 +1290,91 @@ class VirtualIap2LinkTest {
         val last = h.lastRawFrameOf(0x5001)!!
         assertEquals("普通歌名", nowPlayingText(last, 0, 0x0001))
         assertEquals("歌手", nowPlayingText(last, 0, 0x000C))
+    }
+
+    @Test
+    fun inboundAndOutboundThreadsDoNotDeadlock() {
+        Iap2ArtworkSupport.reset()
+        ArtworkProtocolOption.setEnabledForTest(true)
+        NowPlayingFireAndForgetOption.setEnabledForTest(true)
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.artwork = mapOf(81 to ByteArray(6_000) { (it % 251).toByte() })
+            h.nowPlaying = song("并发起点").copy(artworkId = 81)
+            h.carSends(0x5000)
+
+            val deadline = System.nanoTime() + 5_000L * 1_000_000L
+            val start = java.util.concurrent.CountDownLatch(1)
+            val errors = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+            val outbound =
+                Thread({
+                    start.await()
+                    var n = 0
+                    while (System.nanoTime() < deadline) {
+                        try {
+                            h.nowPlaying = song("并发 $n").copy(artworkId = 81)
+                            h.link.pushNowPlaying()
+                            n++
+                            Thread.sleep(2)
+                        } catch (t: Throwable) {
+                            errors.add(t)
+                            break
+                        }
+                    }
+                }, "test-outbound").apply { isDaemon = true }
+            val inbound =
+                Thread({
+                    start.await()
+                    while (System.nanoTime() < deadline) {
+                        try {
+                            // 只驱动链路层入站；harness 里的裸 car 引擎不是并发安全的，
+                            // 压测目标是 VirtualIap2Link 的锁边界，不是测试夹具本身。
+                            h.link.onCarBytes(ByteArray(0))
+                        } catch (t: Throwable) {
+                            errors.add(t)
+                            break
+                        }
+                    }
+                }, "test-inbound").apply { isDaemon = true }
+            outbound.start()
+            inbound.start()
+            start.countDown()
+            outbound.join(6_000)
+            inbound.join(6_000)
+            assertTrue("出站线程超时/死锁", !outbound.isAlive)
+            assertTrue("入站线程超时/死锁", !inbound.isAlive)
+            assertTrue("并发期间不应抛异常：${errors.map { it.toString() }}", errors.isEmpty())
+            h.link.close()
+        } finally {
+            ArtworkProtocolOption.setEnabledForTest(false)
+            NowPlayingFireAndForgetOption.setEnabledForTest(false)
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
+    fun nowPlayingFireAndForgetSwitchChangesAckBehavior() {
+        Iap2ArtworkSupport.reset()
+        NowPlayingFireAndForgetOption.setEnabledForTest(true)
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            h.nowPlaying = song("ACK 开关").copy(artworkId = 71)
+            h.artwork = mapOf(71 to byteArrayOf(1, 2, 3))
+            h.carSends(0x5000)
+            val before = h.snapshotLogs().size
+            assertTrue(h.link.pushNowPlaying())
+            h.tick()
+            val fresh = h.snapshotLogs().drop(before)
+            assertTrue(
+                "开关打开后 0x5001 必须标记为发后不管：actual=$fresh",
+                fresh.any { "隧道 tx 0x5001" in it && "发后不管" in it },
+            )
+        } finally {
+            NowPlayingFireAndForgetOption.setEnabledForTest(false)
+            Iap2ArtworkSupport.reset()
+        }
     }
 
     @Test

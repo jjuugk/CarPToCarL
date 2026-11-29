@@ -17,4 +17,6 @@
     <string name="airplay_transport_enhanced_note">打开后补全 type-130 SETUP 字段、独立收发密钥、sync/rply 保活、裸 CSM 旁路、feedback 5s 超时与 iAPChannel 门控。默认关；关着时通道行为不变。</string>
     <string name="airplay_tunnel_keepalive_label">隧道 TCP KeepAlive（实验）</string>
     <string name="airplay_tunnel_keepalive_note">只给 type-130 隧道 socket 开 KeepAlive；控制/事件通道保持原样。默认关。</string>
+    <string name="nowplaying_fire_and_forget_label">媒体更新不占发送窗口（实验）</string>
+    <string name="nowplaying_fire_and_forget_note">打开后 0x5001 走发后不管，不再等 ACK、不占 iAP2 发送窗口，可能减少切歌时封面分片被顶住。默认关。</string>
 </resources>

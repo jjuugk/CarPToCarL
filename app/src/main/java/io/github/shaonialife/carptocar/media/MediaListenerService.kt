@@ -254,7 +254,7 @@ class MediaListenerService : NotificationListenerService() {
             if (cachedArt != null) return cachedArt
             // 键没变但封面为空：2 秒内不重试（getBitmap 有成本），超后重提取——
             // app 在切歌后补封面（bitmap 键从无到有）靠这条路兜住
-            if (now - artEmptyAt < 2_000) return null
+            if (now - artEmptyAt < ArtworkDownloader.FAILURE_COOLDOWN_MILLIS) return null
         }
         lastArtKey = key
         cachedArt = null

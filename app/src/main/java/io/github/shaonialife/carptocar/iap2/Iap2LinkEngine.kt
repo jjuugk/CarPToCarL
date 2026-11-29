@@ -1316,6 +1316,9 @@ class Iap2LinkEngine(
         output.clear()
         pendingEvents.clear()
         sendBacklog.clear()
+        // RST / 链路终止后旧帧不能再被重传或占用窗口账本；上层收到 Event.Dead 会清封面槽。
+        unacknowledged.clear()
+        lastSentAcknowledged = null
         pendingEvents += Event.Dead(reason)
     }
 

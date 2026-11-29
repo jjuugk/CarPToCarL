@@ -56,6 +56,7 @@ import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.iap2.NowPlayingFireAndForgetOption
 import io.github.shaonialife.carptocar.iap2.NavRefreshGate
 import io.github.shaonialife.carptocar.iap2.NmeaAssembler
 import io.github.shaonialife.carptocar.iap2.NmeaLocation
@@ -524,6 +525,7 @@ object SessionController {
         // 封面协议 v2：默认关；打开才启用 SUCCESS 回发 / 15ms 分片泵 / 450ms 心跳等
         // 尚未实车逐项验证的行为，关闭时已通车型报文逐字节不变。
         ArtworkProtocolOption.load(context.applicationContext)
+        NowPlayingFireAndForgetOption.load(context.applicationContext)
         // AirPlay 通道增强：两个独立开关都默认关（KeepAlive 单独可回退）
         AirPlayTransportOption.load(context.applicationContext)
         // 高德数据源：开关打开才绑定（不打开就不碰高德的私有服务，连包都懒得查）。
