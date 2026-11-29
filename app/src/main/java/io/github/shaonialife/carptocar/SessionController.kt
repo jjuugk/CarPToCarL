@@ -73,6 +73,7 @@ import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.media.MediaSessionFallback
 import io.github.shaonialife.carptocar.media.MediaSessionsState
+import io.github.shaonialife.carptocar.media.NavArtworkIdCache
 import io.github.shaonialife.carptocar.media.NavigationDisplay
 import io.github.shaonialife.carptocar.media.NavigationIcon
 import io.github.shaonialife.carptocar.media.NavigationNowPlaying
@@ -1207,17 +1208,11 @@ object SessionController {
     @Volatile
     private var navigationArtwork: NavigationArtwork? = null
 
-    /** 箭头图「内容指纹 → 已分配编号」的对照表（同一张图永远同一个编号）。 */
-    private class CachedNavArtwork(
-        val id: Int,
-        val bytes: ByteArray,
-    )
-
     /** 12 种箭头 × 深色底开关两种状态 = 24，留一倍余量；真超了整表清空重来。 */
     private val navArtworkCacheMax = 32
 
-    /** 只在 [ensureNavigationArtwork] 的锁内访问。 */
-    private val navigationArtworks = LinkedHashMap<String, CachedNavArtwork>()
+    /** 只在 [ensureNavigationArtwork] / [onArtworkCancelled] 的 this 锁内访问。 */
+    private val navigationArtworks = NavArtworkIdCache(navArtworkCacheMax)
 
     @Synchronized
     private fun ensureNavigationArtwork(png: ByteArray): Int {
@@ -1233,9 +1228,9 @@ object SessionController {
         // 代价是图片被反复传输。
         val fingerprint = "${if (dark) 1 else 0}#${png.size}#${png.contentHashCode()}"
         if (reuse) {
-            navigationArtworks[fingerprint]?.let { hit ->
-                navigationArtwork = NavigationArtwork(hit.id, hit.bytes, png, dark)
-                return hit.id
+            navigationArtworks.get(fingerprint)?.let { (id, bytes) ->
+                navigationArtwork = NavigationArtwork(id, bytes, png, dark)
+                return id
             }
         }
         val previous = navigationArtwork
@@ -1246,10 +1241,7 @@ object SessionController {
         val bytes = if (converted.isEmpty()) png else converted
         val id = allocateArtworkId(exclude = artworkId)
         navigationArtwork = NavigationArtwork(id, bytes, png, dark)
-        if (reuse) {
-            if (navigationArtworks.size >= navArtworkCacheMax) navigationArtworks.clear()
-            navigationArtworks[fingerprint] = CachedNavArtwork(id, bytes)
-        }
+        if (reuse) navigationArtworks.put(fingerprint, id, bytes)
         return id
     }
 
@@ -1342,8 +1334,12 @@ object SessionController {
             synchronized(this) {
                 if (navigationArtwork?.id == id) {
                     navigationArtwork = null
-                    appendLog("ART: 导航封面 id=$id 被车机 CANCEL——清缓存，下轮复查重发")
-                    null
+                    // 关键：指纹表也必须按编号剔掉。只清当前槽的话，「相同箭头图不重复发送」
+                    // 会按旧指纹取回同一个已作废编号，车机认为收过不再来要图，
+                    // 屏幕上就一直挂着上一张成功收下的箭头（真车：文字左转、箭头右转）。
+                    navigationArtworks.removeId(id)
+                    appendLog("ART: 导航封面 id=$id 被车机 CANCEL——清指纹表，下一帧换新编号重发")
+                    true
                 } else if (id != artworkId || artworkId == 0) {
                     // 迟到应答（上一张图的 CANCEL）或非当前音乐封面：忽略，别误清新图状态。
                     appendLog("ART: 封面 id=$id 被 CANCEL——非当前封面 id=$artworkId，忽略")
