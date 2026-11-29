@@ -144,7 +144,7 @@
 
 ---
 
-## 6. 文档索引（现行真源 15 篇 + 历史归档 40 篇）
+## 6. 文档索引（现行真源 15 篇 + 历史归档 41 篇）
 
 > 定现行行为**只读 `current/`**。历史排障按 [`../archive/README.md`](../archive/README.md) 的分组取证，
 > 引用前先核对 §7 冲突红线。图例：✅ 实车验证 · 🧩 已实现 · 📐 规范 / 调研 · ⚠️ 含更正 / 待验证。
@@ -168,13 +168,14 @@
 | `WIRED-CARPLAY-FEASIBILITY.md` | 📐 | 有线路线否决结论（现行：只走无线） |
 | `LEGAL-NOTES.md` | 📐 | 收费风险、商业化三件套、脱敏与守卫脚本 |
 
-### 6.2 历史排障归档（`docs/archive/`，40 篇）
+### 6.2 历史排障归档（`docs/archive/`，41 篇）
 
 按组列在 [`../archive/README.md`](../archive/README.md)：
 
 - **A 已失效功能 / 外部存档（5 篇）**：MIB3 EA / VIWI / 车控三连篇、画面停摆分级干预、外部 AuDiCar 存档。
-- **B 历史排障 / 复盘（22 篇）**：带日期的诊断与自我更正，如 `carplay-black-screen-20261106.md`、
-  `carlife-voice-siri-20261104.md`、`audio-call-issues.md`、`connect-recovery.md` 等。
+- **B 历史排障 / 复盘（23 篇）**：带日期的诊断与自我更正，如 `carplay-black-screen-20261106.md`、
+  `carlife-voice-siri-20261104.md`、`audio-call-issues.md`、`connect-recovery.md`、
+  `封面延时诊断-20261129.md`（歌词/封面信息修改前取证）等。
 - **C 调研 / 可行性 / 对照 / 变更总账（13 篇）**：如 `CARLIFE-GATEWAY-FEASIBILITY.md`、
   `wireless-diplay-comparison.md`、`changes-20261104.md` 等。
 

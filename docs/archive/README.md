@@ -5,7 +5,7 @@
 > [`../current/PROJECT-STATUS.md`](../current/PROJECT-STATUS.md)（体检报告）；
 > 目录地图见 [`../README.md`](../README.md)。
 >
-> 共 40 篇归档文档 + 本索引。2026-11-19 首批 5 篇，2026-11-23 按「现行真源 / 历史归档」分区再移入 33 篇，
+> 共 41 篇归档文档 + 本索引。2026-11-19 首批 5 篇，2026-11-23 按「现行真源 / 历史归档」分区再移入 33 篇，
 > 另新增 2 篇未实施方案提案。
 > 移动一律用 `git mv`，历史与 blame 完整保留。
 
@@ -19,7 +19,7 @@
 | [`video-stall-recovery-20261108.md`](video-stall-recovery-20261108.md) | 1.2.34 后**分级干预全删**（看门狗退回只观测） | 「最后一帧距今」判据仍有效，已并入 `PROJECT-GUIDE.md` §4 |
 | [`connect-protocol-and-models.md`](connect-protocol-and-models.md) | **外部存档**：来源是另一项目 AuDiCar 1.0.51，9 台奥迪机型；文档自述「不要当作现状引用」 | 车型参数与端口时序**不可**直接套用到本仓库 |
 
-## B. 历史排障 / 复盘（22 篇）
+## B. 历史排障 / 复盘（23 篇）
 
 > 这些文档记录的是**当时的现场与推断**，多数含「更正」章节或已被后续版本推翻。
 > 引用前先读文首结论与更正，再到 [`PROJECT-GUIDE.md` §7](../current/PROJECT-GUIDE.md) 核冲突红线。
@@ -48,6 +48,7 @@
 | [`stream-order-audio-first-20261109.md`](stream-order-audio-first-20261109.md) | 按型号记忆的流序方案，后续由 `RecordBudget` / `StreamOrderMemory` 实现 | 奥迪需重复 RECORD、JYBOX 音频优先 |
 | [`wechat-notify-audio-stall-20261109.md`](wechat-notify-audio-stall-20261109.md) | 单次提示音卡死的现场复盘 | 静音阈值 300→0ms 的判据 |
 | [`wifi-link-watchdog.md`](wifi-link-watchdog.md) | 入网实现已改，旧判据只用于取证 | 断链时刻附近无 `WIFI:` 行即可排除 wlan0 |
+| [`封面延时诊断-20261129.md`](封面延时诊断-20261129.md) | 切歌封面延时的代码路径梳理，未实车逐条确认，留作歌词/封面信息修改前的取证 | 歌词分阶段不动 `artworkId` 的证据；`0x5001` 实际 `awaitAck=true` 的不一致 |
 
 ## C. 调研 / 可行性 / 对照 / 变更总账（13 篇）
 
