@@ -16,6 +16,45 @@
 
 ---
 
+### 1.2.94 —— 2026-11-29（封面协议对齐 + 承载通道增强，正式版）
+
+> 本版按外部《无线 CarPlay 专辑封面全链路设计规范》逐节核对，落地 P0 封面修复、
+> 两套默认开的实验增强，并修掉实车日志里「CANCEL 后封面永久不显示」的卡死。
+> 感谢群友反馈与提供规范/实车日志，让这些问题得以定位。
+
+**一、封面 P0 修复（直接生效，与开关无关）**
+
+- 切歌时先把旧 id 的排队/待确认分块从链路队列撤回，再排 CANCEL——旧分片不再排在 CANCEL 前继续发。
+- `0x5002` 退订：清 `nowPlayingSubscribed`、取消在途封面，停掉 1.5s 轮询的无效上报。
+- 封面超时改按 id 记账：空闲 5s / 总 30s，START 后重置总超时；去掉 `markUnsupported()`
+  的进程级全局拉黑，下一首新 id 照常传。
+- 车机 CANCEL 封面 → 回调 SessionController 清 `artworkKey/artworkBytes/artworkId`，
+  同一张图换新 id 重传；带 `ART_CANCEL_MAX_RETRIES=2` 防 CANCEL↔重传死循环。
+  修复 2026-11-29 宝马 G38 实车日志里 CANCEL id=7/9/1 后封面永久不显示的问题。
+- http(s) 封面下载走 `INTERNET+VALIDATED` 网络，2MB 上限、5s 超时、失败 2s 冷却。
+- `chunkLimit<=0` 立即中止回 FT_CANCEL；RST/Dead 清封面状态与 `unacknowledged`。
+
+**二、封面协议增强（默认开，设置页入口隐藏，连点标题 10 次解锁）**
+
+- `FT_SUCCESS` 手机侧回发、`FT_PAUSE/START` 续传、15ms 分片泵 + 背压、450ms playback-only
+  心跳、按车机 `maxLength` 动态分片（封顶 1800B）、SHA-256 去重。
+- 4 级黏性选台、中心正方形裁剪、≤600×600、JPEG 质量阶梯 82→70→58→46、≤256KB。
+
+**三、AirPlay 承载通道增强（默认开，同上隐藏；KeepAlive 可单独关）**
+
+- A1 type-130 SETUP 补 5 字段；A2 隧道 socket 独立 KeepAlive；A3 INPUT/OUTPUT 双密钥；
+  A4 数据帧写序号 + `sync/rply`；A5 裸 `0x4040` CSM 旁路并关封面；A6 `/feedback` 5s
+  超时 + 非 200 关 socket；A7 `iAPChannel` 能力门控（只在明确否定时拒绝）。
+
+**四、并发与工程**
+
+- D1：宿主 provider 回调挪到 `VirtualIap2Link.lock` 外（锁外快照 + 派发队列），消掉锁序反转。
+- D3：新增 5s 双线程并发压测；0x5001 ACK 开关（默认关，隐藏项之外单独可见）。
+
+全量单测 1158 项通过；合规脚本通过。外部规范原文已归档 `docs/archive/carplay-artwork-protocol-spec-20261128.md`。
+
+---
+
 ### 1.2.93 —— 2026-11-28（车机旋钮原生硬键支持，正式版）
 
 > 本版打通 CarLife `0x68008` 原生硬键链路。**默认行为不变**（旋钮仍把转动翻译成滑动、
