@@ -17,7 +17,6 @@ import org.junit.Test
  * drivingSide=2、0x5201 的 0x0d 是 4 字节 `00 00 00 02`。
  */
 class CarLifeNaviGuideTest {
-
     private fun varint(value: Int): ByteArray {
         val out = ArrayList<Byte>()
         var v = value
@@ -33,10 +32,15 @@ class CarLifeNaviGuideTest {
         return out.toByteArray()
     }
 
-    private fun varintField(field: Int, value: Int): ByteArray =
-        byteArrayOf((field shl 3).toByte()) + varint(value)
+    private fun varintField(
+        field: Int,
+        value: Int,
+    ): ByteArray = byteArrayOf((field shl 3).toByte()) + varint(value)
 
-    private fun strField(field: Int, value: String): ByteArray {
+    private fun strField(
+        field: Int,
+        value: String,
+    ): ByteArray {
         val bytes = value.toByteArray(Charsets.UTF_8)
         return byteArrayOf(((field shl 3) or 2).toByte(), bytes.size.toByte()) + bytes
     }
@@ -145,6 +149,63 @@ class CarLifeNaviGuideTest {
 
         // 同一条诱导不重复推
         assertTrue(Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.TUNNEL).isEmpty())
+    }
+
+    @Test
+    fun `轮换开关打开后换转向会换 maneuver 索引且 0x5201 同步引用`() {
+        Iap2RouteGuidance.reset()
+        Iap2RouteGuidance.setManeuverRotation(true)
+        try {
+            Iap2RouteGuidance.onSubscribe(Iap2RouteGuidance.Link.TUNNEL)
+
+            fun publishAndReadIndex(turn: Int): Int {
+                Iap2RouteGuidance.publish(
+                    CarLifeNaviNextTurn(
+                        action = CarLifeNaviGuide.ACTION_UPDATE,
+                        nextTurn = turn,
+                        rawNextTurn = turn,
+                        roadName = "测试路",
+                        remainDistance = 100,
+                    ),
+                )
+                val frames = Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.TUNNEL)
+                assertEquals(3, frames.size)
+                val definition = Iap2Csm.parseParams(frames[1].second).first { it.id == 0x01 }
+                val reference = Iap2Csm.parseParams(frames[2].second).first { it.id == 0x0d }
+                // 0x0d 是 4 字节（两个 u16），低 16 位才是当前条目索引。
+                assertEquals(u16(definition.value), u32(reference.value))
+                return u16(definition.value)
+            }
+
+            val first = publishAndReadIndex(CarLifeNaviGuide.LEFT_TURN)
+            val second = publishAndReadIndex(CarLifeNaviGuide.RIGHT_TURN)
+            assertTrue("换转向必须换索引，否则车机按索引缓存不重画", second != first)
+        } finally {
+            Iap2RouteGuidance.setManeuverRotation(false)
+            Iap2RouteGuidance.reset()
+        }
+    }
+
+    @Test
+    fun `轮换开关关闭时索引保持固定 2`() {
+        Iap2RouteGuidance.reset()
+        Iap2RouteGuidance.setManeuverRotation(false)
+        Iap2RouteGuidance.onSubscribe(Iap2RouteGuidance.Link.TUNNEL)
+        val indices =
+            listOf(CarLifeNaviGuide.LEFT_TURN, CarLifeNaviGuide.RIGHT_TURN).map { turn ->
+                Iap2RouteGuidance.publish(
+                    CarLifeNaviNextTurn(
+                        action = CarLifeNaviGuide.ACTION_UPDATE,
+                        nextTurn = turn,
+                        rawNextTurn = turn,
+                        roadName = "测试路",
+                        remainDistance = 100,
+                    ),
+                )
+                val frames = Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.TUNNEL)
+                u16(Iap2Csm.parseParams(frames[1].second).first { it.id == 0x01 }.value)
+            }
+        assertEquals(listOf(2, 2), indices)
     }
 
     @Test
@@ -284,8 +345,7 @@ class CarLifeNaviGuideTest {
         assertNotNull(Iap2RouteGuidance.nextHeartbeatFor(Iap2RouteGuidance.Link.BT))
     }
 
-    private fun u16(bytes: ByteArray): Int =
-        ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
+    private fun u16(bytes: ByteArray): Int = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
 
     private fun u32(bytes: ByteArray): Int =
         ((bytes[0].toInt() and 0xFF) shl 24) or

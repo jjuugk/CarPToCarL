@@ -355,6 +355,49 @@
                         app:track="@drawable/sw_track" />
                 </LinearLayout>
 
+                <!-- 换转向时换新 maneuver 索引：默认关。参照 nowPlayingKey 把 artworkId
+                     计入内容键的原则，变化的内容必须同时改变身份键，否则车机缓存不刷新。 -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/nav_maneuver_rotate_label"
+                            android:textColor="@color/m3_on_surface"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/navManeuverRotateNote"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/nav_maneuver_rotate_note"
+                            android:textColor="@color/m3_on_var"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchNavManeuverRotate"
+                        android:contentDescription="@string/nav_maneuver_rotate_label"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track" />
+                </LinearLayout>
+
                 <!-- 转向箭头加深色底：只影响媒体卡片（0x5001 封面位）的箭头字节 -->
                 <LinearLayout
                     android:layout_width="match_parent"

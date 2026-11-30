@@ -2138,6 +2138,23 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // 换转向时换 maneuver 索引（默认关）：内容与身份键同步变化，防止车机只刷文字不重画箭头。
+        val navManeuverRotateSwitch = findViewById<SwitchCompat>(R.id.switchNavManeuverRotate)
+        val navManeuverRotateNote = findViewById<TextView>(R.id.navManeuverRotateNote)
+        navManeuverRotateSwitch.isChecked = NavCardRefreshOption.rotateManeuverIndex
+        navManeuverRotateNote.text = NavCardRefreshOption.rotateManeuverNote()
+        navManeuverRotateSwitch.setOnCheckedChangeListener { _, checked ->
+            NavCardRefreshOption.saveRotateManeuverIndex(ctx, checked)
+            navManeuverRotateNote.text = NavCardRefreshOption.rotateManeuverNote()
+            snack(
+                if (checked) {
+                    "已开启：每次换转向换新 maneuver 索引，下一条诱导起生效"
+                } else {
+                    "已关闭：仪表 maneuver 索引恢复恒为 2"
+                },
+            )
+        }
+
         // 「使用手机高德地图获取导航数据」：打开即**替换** CarLife 0x10030，
         // 实时生效（SessionController 的拦截是运行时判断，不必重连）。
         val amapNaviSourceSwitch = findViewById<SwitchCompat>(R.id.switchAmapNaviSource)
