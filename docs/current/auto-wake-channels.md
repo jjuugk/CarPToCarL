@@ -20,6 +20,12 @@
 7240 接管、编码器、MediaProjection 授权、启动自检都挂在 Activity 上。伴生设备带来的
 FGS 后台启动豁免只抬进程优先级，不能替代 Activity。
 
+**静默触发（2026-11-30 修）**：`car_approach_silent_ui` 的 1.2 秒退后台由
+`MainActivity.scheduleSilentExit()` 统一负责，`onCreate`（冷启动）与 `onNewIntent`
+（任务栈复用，即第二次以后靠近的正常路径）都会走。以前 `onNewIntent` 不读该偏好，
+导致「第一次静默、以后必弹界面」。用户正盯着 App 时不退；免责声明未接受时不退。
+权限授权后续跑沿用原始 `allowDiscoverable` 来源，自动拉起不会被当成手动请求可发现。
+
 ## 2. 组件启停与收摊
 
 | 组件 | 触发 | 随开关启停 |

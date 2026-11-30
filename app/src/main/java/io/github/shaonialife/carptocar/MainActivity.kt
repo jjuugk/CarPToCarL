@@ -119,6 +119,9 @@ class MainActivity : AppCompatActivity() {
 
         /** 两次「请求可发现」之间的最短间隔（ms）：同一进程里连点「启动连接」不重复弹框。 */
         const val DISCOVERABLE_REQUEST_INTERVAL_MS = 120_000L
+
+        /** 静默触发后界面退到后台前的停留时间：给窗口/权限一轮完整初始化的机会。 */
+        const val SILENT_EXIT_DELAY_MILLIS = 1_200L
     }
 
     private lateinit var deviceSubtitle: TextView
@@ -259,7 +262,13 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 pendingStartAfterPermission.compareAndSet(true, false) -> {
-                    proceedToConnect { ensureBluetoothReady { startConnectionNow(allowDiscoverable = true) } }
+                    val allow = pendingStartAllowDiscoverable
+                    pendingStartAllowDiscoverable = false
+                    proceedToConnect {
+                        ensureBluetoothReady(allowDiscoverable = allow) {
+                            startConnectionNow(allowDiscoverable = allow)
+                        }
+                    }
                 }
             }
         }
@@ -405,6 +414,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 静默触发后把界面退到后台（2026-11-30 抽成共用方法）。
+     *
+     * 冷启动走 onCreate，任务栈复用走 onNewIntent——两条路都必须退，否则第二次靠近
+     * 就会弹界面（用户看到的就是「开关概率失效」）。免责声明未接受时由调用方跳过。
+     */
+    private fun scheduleSilentExit(source: String) {
+        log("APPROACH: 静默触发（$source）——界面不停留，进度与「断开」都在通知栏")
+        overridePendingTransition(0, 0)
+        mainHandler.postDelayed(
+            {
+                if (!isFinishing && !isDestroyed) moveTaskToBack(true)
+            },
+            SILENT_EXIT_DELAY_MILLIS,
+        )
+    }
+
+    /**
      * 启动后自动连接（默认开启，开关在「连接准备」卡里）。
      *
      * 满足全部前置条件才发起，任一不满足就**原地返回、保留请求**，由对应时机再调一次：
@@ -532,7 +558,10 @@ class MainActivity : AppCompatActivity() {
      * 授权后再申请 WLAN 权限」两段接力，于是用户会连着看到两个内容几乎一样的系统框
      * （都带应用名），看起来就像「一直提示要与 CarPToCarL 配合的设备」。
      */
-    private fun ensureBluetoothReady(onReady: () -> Unit) {
+    private fun ensureBluetoothReady(
+        allowDiscoverable: Boolean = false,
+        onReady: () -> Unit,
+    ) {
         // 体检先落日志：它是**唯一**在「被权限拦住、根本没走到连接流程」时也会执行的位置，
         // 那一轮日志里必须留下全景（2026-11-11 别克：位置服务关着却没有任何记录）。
         // 只读，不影响下面的引导逻辑。
@@ -548,6 +577,9 @@ class MainActivity : AppCompatActivity() {
                 promptConnectionPermissionDenied(missing)
                 return
             }
+            // 记住这次连接是手动还是自动发起：权限授权后续跑时必须沿用，不能一律当手动，
+            // 否则自动拉起可能在用户不在场时请求蓝牙可发现（系统授权框）。
+            pendingStartAllowDiscoverable = allowDiscoverable
             pendingStartAfterPermission.set(true)
             connectionPermissionLauncher.launch(missing.toTypedArray())
             return
@@ -902,6 +934,9 @@ class MainActivity : AppCompatActivity() {
     /** 上一次请求「可发现」的时刻（[SystemClock.elapsedRealtime]）——避免每次握手都弹框。 */
     private var lastDiscoverableRequestAt = 0L
 
+    /** 权限授权后续跑时，是否允许请求蓝牙可发现（必须沿用原始触发来源，不能一律当手动）。 */
+    private var pendingStartAllowDiscoverable = false
+
     /**
      * 让手机在当前连接轮次内可被发现。
      *
@@ -1177,16 +1212,11 @@ class MainActivity : AppCompatActivity() {
         // （1.2.2 实车结论）。所以先让界面完整建起来，再退到后台——和用户连上后按 Home
         // 是同一种状态。
         //
-        // 只有在**冷启动**这一轮才退：旋转/重建、或用户自己点进界面时不该被弹走。
+        // 冷启动走这里，任务栈复用走 onNewIntent——两条路都要退，否则第二次靠近必弹界面。
+        // 旋转/重建（savedInstanceState != null）与用户自己点进界面不该被弹走；
         // 免责声明未接受时不退——那是要用户读并点同意的，不能在后台替他跳过。
         if (silentApproach && savedInstanceState == null && !needsDisclaimer) {
-            log("APPROACH: 静默触发——界面不停留，进度与「断开」都在通知栏")
-            overridePendingTransition(0, 0)
-            // 留 1.2 秒：让 onResume/窗口/权限检查先走完一轮，建屏那一步不能被掐断
-            mainHandler.postDelayed(
-                { if (!isFinishing && !isDestroyed) moveTaskToBack(true) },
-                1_200L,
-            )
+            scheduleSilentExit("冷启动")
         }
     }
 
@@ -1228,7 +1258,12 @@ class MainActivity : AppCompatActivity() {
             when (heroState) {
                 HeroState.CONNECTED -> promptDisconnect()
                 // 前置检查：蓝牙权限/开关 → 音频选择（Shizuku 已移除，不再有硬门禁）
-                HeroState.IDLE -> proceedToConnect { ensureBluetoothReady { startConnectionNow(allowDiscoverable = true) } }
+                HeroState.IDLE ->
+                    proceedToConnect {
+                        ensureBluetoothReady(allowDiscoverable = true) {
+                            startConnectionNow(allowDiscoverable = true)
+                        }
+                    }
                 // 连接中可取消：卡在错误网络/等待回连时用户主动脱身（弹窗防误触）
                 HeroState.CONNECTING -> promptCancelConnecting()
                 null -> {}
@@ -3461,6 +3496,8 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        // 进来之前界面是否可见：用户正盯着 App 时不要把他弹走；后台被拉起时才需要静默退出。
+        val wasVisible = AppUiPresence.isVisible
         // 已在运行被拉到前台：也算「界面到位」，同样撤掉被拦提示
         AppUiPresence.markBroughtUp()
         runCatching {
@@ -3470,7 +3507,17 @@ class MainActivity : AppCompatActivity() {
         if (!intent.getBooleanExtra(EXTRA_CAR_APPROACH, false)) return
         intent.removeExtra(EXTRA_CAR_APPROACH)
         if (isFinishing || isDestroyed) return
-        log("APPROACH: 检测到目标车机蓝牙靠近（App 已在运行）——由前台重新发起连接")
+        // 2026-11-30：任务栈复用（singleTask + SINGLE_TOP）是第二次以后靠近的正常路径。
+        // 以前这里完全不读 silentUi，必然把界面留在前台——用户看到的就是「开关概率失效」。
+        val silent =
+            CarApproachPrefs.silentUi(this) &&
+                !wasVisible &&
+                DisclaimerPrefs.hasAcceptedCurrent(this)
+        log(
+            "APPROACH: 检测到目标车机蓝牙靠近（App 已在运行）——" +
+                if (silent) "静默模式（界面不停留，状态在通知栏）" else "由前台重新发起连接",
+        )
+        if (silent) scheduleSilentExit("任务栈复用")
         autoConnectRequested = true
         // App 已在后台运行过：启动自检那一轮早就跑完，不必再为它让路。
         // 只留一个极短延迟，让 onResume 先把窗口恢复到前台（权限弹窗需要已恢复的 Activity）。
