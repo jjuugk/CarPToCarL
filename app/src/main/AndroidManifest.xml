@@ -31,6 +31,10 @@
          （实车日志：`PROC: 进程被系统冻结 10 秒` → 心跳断 11s → 车机按 keepAlive 超时撤会话）。
          带 mediaPlayback 类型 + 活跃 MediaSession 的进程，系统才按「媒体应用」对待。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- 语音助手麦克风（2026-11-30）：AppOps 对 RECORD_AUDIO 的默认模式是 foreground，
+         后台录音不报错、直接返回全 0。前台服务必须带 microphone 类型才被算作允许录音的
+         场景，否则按方控语音键时 `CAR-MIC` 统计是 `峰值=0 RMS=0` 而 read 帧数正常。 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <!-- 音频通道：AudioPlaybackCapture（捕获本机媒体/导航声音上车）必需 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 音频通道激活时静音手机媒体音量（声音只从车机出），断开恢复 -->
@@ -106,7 +110,7 @@
         <service
             android:name=".service.CarPlayService"
             android:exported="false"
-            android:foregroundServiceType="connectedDevice|mediaProjection|mediaPlayback" />
+            android:foregroundServiceType="connectedDevice|mediaProjection|mediaPlayback|microphone" />
 
         <!-- 通知栏「断开」：后台自动连接时界面上没有窗口，断开的入口必须独立于
              界面存活，所以走广播。exported=false 即可——PendingIntent 由本应用创建，

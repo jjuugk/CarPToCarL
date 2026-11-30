@@ -44,14 +44,20 @@ class CarPlayService : Service() {
     /**
      * 前台服务类型随开关变化：关掉媒体伪装后只声明 connectedDevice，
      * 不再给自己贴「媒体应用」标签。
+     *
+     * 始终带 `microphone`（2026-11-30）：AppOps 对 RECORD_AUDIO 的默认模式是
+     * `foreground`，进程处于后台时录音**不报错、直接返回全 0**——表现就是按语音键后
+     * `CAR-MIC` 帧数/接受数全对、`峰值=0 RMS=0`，引擎一个字听不见。
+     * `dumpsys audio` 里的 AppOps 会留 `rejectTime`，能直接对上。
      */
     private fun foregroundTypes(): Int {
         val connected = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-        return if (KeepAliveMediaOption.enabled) {
+        val microphone = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        return (if (KeepAliveMediaOption.enabled) {
             connected or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
         } else {
             connected
-        }
+        }) or microphone
     }
 
     private var wakeLock: android.os.PowerManager.WakeLock? = null
@@ -226,17 +232,37 @@ class CarPlayService : Service() {
         // 2 参 startForeground 会拾取 manifest 声明的全部类型（含 mediaProjection），
         // 而 Android 14 启动 mediaProjection 类型要求 AppOps PROJECT_MEDIA（用户当次授权才有效）——
         // 重启/授权过期后直接 SecurityException 崩溃（2026-10-09 实测踩坑）。
-        androidx.core.app.ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(),
-            // mediaPlayback 与 connectedDevice 一起声明（2026-11-17）：
-            // 车机在的时候我们是「连着设备」，同时在把音频往车上送——这两个身份都成立。
-            // 只报 connectedDevice 时，国产 ROM 的冻结策略仍会挂起进程（1.2.62/1.2.63
-            // 两份实车日志里各有 7s / 10s / 19s / 25s 的冻结，全部导致车机按 keepAlive
-            // 超时撤会话）。带上媒体类身份 + 活跃 MediaSession 才稳。
-            foregroundTypes(),
-        )
+        val types = foregroundTypes()
+        val started =
+            runCatching {
+                androidx.core.app.ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotification(),
+                    // mediaPlayback 与 connectedDevice 一起声明（2026-11-17）：
+                    // 车机在的时候我们是「连着设备」，同时在把音频往车上送——这两个身份都成立。
+                    // 只报 connectedDevice 时，国产 ROM 的冻结策略仍会挂起进程（1.2.62/1.2.63
+                    // 两份实车日志里各有 7s / 10s / 19s / 25s 的冻结，全部导致车机按 keepAlive
+                    // 超时撤会话）。带上媒体类身份 + 活跃 MediaSession 才稳。
+                    // microphone（2026-11-30）：AppOps 对 RECORD_AUDIO 是 foreground 模式，
+                    // 没有这个类型时后台录音返回全 0（语音键「拉起但听不见」的根因）。
+                    types,
+                )
+            }.isSuccess
+        if (!started) {
+            // Android 14 对 microphone 类型有 while-in-use 限制：从后台声明会被拒。
+            // 服务本身不能因为「要录音」就起不来，退回不带 microphone 的组合；
+            // 代价是后台录音被系统静音，表现为 CAR-MIC 统计 `峰值=0 RMS=0`。
+            val fallback = types and android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE.inv()
+            runCatching {
+                androidx.core.app.ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    buildNotification(),
+                    if (fallback != 0) fallback else types,
+                )
+            }.onFailure { fileLog("SVC: startForeground 失败 - ${it.message ?: it.javaClass.simpleName}") }
+        }
         acquireLocks()
         // 通知栏文案跟着会话阶段走：服务一活就开始刷新，销毁时停。
         uiHandler.removeCallbacks(stateTick)

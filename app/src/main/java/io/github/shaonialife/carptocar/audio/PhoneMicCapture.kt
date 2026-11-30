@@ -133,6 +133,7 @@ internal class PhoneMicCapture(
         var secondFrames = 0L
         var secondPeak = 0
         var secondSquares = 0.0
+        var silentSeconds = 0
         try {
             while (!closed.get()) {
                 var offset = 0
@@ -163,6 +164,20 @@ internal class PhoneMicCapture(
                 }
                 if (secondFrames >= 50) {
                     val rms = sqrt(secondSquares / (secondFrames * (FRAME_BYTES / 2))).toInt()
+                    // 全 0 不是「环境安静」，是系统把数据换成静音了：AppOps 对 RECORD_AUDIO
+                    // 的默认模式是 foreground，进程在后台时录音不报错但只给 0。
+                    // 连续 3 秒全 0 打一条判据，免得下次又只看到一堆 `峰值=0` 无从下手。
+                    if (secondPeak == 0 && rms == 0) {
+                        silentSeconds++
+                        if (silentSeconds == 3) {
+                            log(
+                                "CAR-MIC: 连续 3 秒读到全 0——系统把录音静音了" +
+                                    "（AppOps RECORD_AUDIO=foreground，前台服务需带 microphone 类型）",
+                            )
+                        }
+                    } else {
+                        silentSeconds = 0
+                    }
                     log(
                         "CAR-MIC: 手机麦克风 ${frames / 50}s 统计 frames=$frames 接受=$accepted " +
                             "峰值=$secondPeak RMS=$rms 路由=${routeName(rec)}",
