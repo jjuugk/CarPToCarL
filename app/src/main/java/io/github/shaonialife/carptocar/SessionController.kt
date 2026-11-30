@@ -158,6 +158,13 @@ private val ARTWORK_V2_QUALITY_STEPS = listOf(82, 70, 58, 46)
 private const val ART_CANCEL_MAX_RETRIES = 2
 
 /**
+ * 手机麦开麦后多久内的「引擎语音=0」按陈旧上报忽略。
+ *
+ * 引擎在会话初期会连报几次 VR=0，若据此停麦，刚开的采集会被立刻收掉。
+ */
+private const val PHONE_MIC_STALE_MILLIS = 1_000L
+
+/**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
  *
  * 背景（2026-10-11 用户实测发现三个连带问题）：投屏管线运行在 MainActivity 派生线程里，
@@ -648,6 +655,12 @@ object SessionController {
             // 状态机同步引擎 `MD_MODULE_STATUS` 的 VR 模块：VR=1 确认启动并续租，
             // VR=0 视为语音会话结束（只清状态，不补发停止）。
             voiceKey.onEngineVoice(active)
+            // 引擎自己退出语音态时，手机麦也要跟着停：`0x10023` 不一定来
+            // （18:58 那次语音=0 之后仍写了 70 秒 PCM），再不收就是往 9242 灌废音频。
+            // 开麦后 1s 内的「语音=0」按陈旧上报忽略，避免刚起来就被自己关掉。
+            if (!active && phoneMic != null && phoneMicAge() >= PHONE_MIC_STALE_MILLIS) {
+                Bg.run("phone-mic-stop") { stopPhoneMic() }
+            }
         }
         CarLifeHijack.onSpeechAudio = { appStateReporter.onSpeechAudio() }
         // AMcar 车机麦桥：引擎 0x10024/0x10023 才会走到这里，默认无消费者时是空操作。
@@ -1994,6 +2007,10 @@ object SessionController {
     /** 手机麦顶替的录音源；只在引擎语音态（`0x10024` ~ `0x10023`）之间存活。 */
     private var phoneMic: PhoneMicCapture? = null
 
+    /** 手机麦开麦时刻（[android.os.SystemClock.elapsedRealtime]），用于过滤陈旧「语音=0」。 */
+    @Volatile
+    private var phoneMicStartedAt = 0L
+
     /**
      * 用手机麦克风顶替车机麦克风（[AmcarMicUplinkOption.Source.PHONE]）。
      *
@@ -2017,6 +2034,7 @@ object SessionController {
         }
         val capture =
             PhoneMicCapture(
+                context = appContext,
                 onFrame = { pcm -> writer.offer(pcm) },
                 log = ::appendLog,
                 onError = { reason ->
@@ -2034,16 +2052,26 @@ object SessionController {
             return
         }
         phoneMic = capture
+        phoneMicStartedAt = android.os.SystemClock.elapsedRealtime()
         appendLog("CAR-MIC: ✓ 手机麦克风已接入 CarLife 9242（0x58001）")
     }
 
     private fun stopPhoneMic() {
         val capture = phoneMic ?: return
         phoneMic = null
+        phoneMicStartedAt = 0L
         capture.close()
         carMicWriter?.record(false)
         appendLog("CAR-MIC: 结束识别——关闭手机麦克风")
     }
+
+    /** 手机麦已开多久；未开时为 [Long.MAX_VALUE]（视为不陈旧）。 */
+    private fun phoneMicAge(): Long =
+        if (phoneMicStartedAt == 0L) {
+            Long.MAX_VALUE
+        } else {
+            android.os.SystemClock.elapsedRealtime() - phoneMicStartedAt
+        }
 
     /** 会话退役时一并收掉 AMcar 车机麦桥；开关关着时全部是空操作。 */
     private fun closeAmcarMicBridge() {

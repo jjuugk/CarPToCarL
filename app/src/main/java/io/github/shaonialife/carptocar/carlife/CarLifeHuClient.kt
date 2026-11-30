@@ -229,30 +229,57 @@ class CarLifeHuClient(
     @Volatile
     private var micOut: OutputStream? = null
 
-    /** 打开（或复用）9242 写通道，返回 OutputStream 给有界写回器。 */
+    /** 写通道是否复用了视频那条 9242 连接（复用时关通道只丢引用，不 close socket）。 */
+    @Volatile
+    private var micSharedWithVideo = false
+
+    /**
+     * 打开 VR(9242) 的上行写通道（车机麦 PCM 的 `0x58001`）。
+     *
+     * **必须复用视频那条 9242 连接**，不能再新开一条。2026-11-30 实测定谳：
+     * 单独 `openPortSocket(9242)` 建第二条只写不读的连接时，TCP 建得起来、
+     * `0x58001` 也写得出去，但引擎一律不处理——14 秒 PCM、本机麦 RMS 300~1500
+     * （明显有人说话），引擎零反应，还按 3~20 秒自己结束语音态。
+     * 引擎按「一条 9242 会话」认人，第二条连接它只发不收。
+     */
     @Synchronized
     fun openMicOutput(): OutputStream? {
         micOut?.let { return it }
         if (!running.get()) return null
+        val shared = sockets[CarLifeProtocol.PORT_VR]
         val socket =
-            runCatching { openPortSocket(CarLifeProtocol.PORT_VR) }
-                .onFailure { log("CARLIFE-VOICE: 9242 写通道连接失败 - ${it.message}") }
-                .getOrNull() ?: return null
+            shared
+                ?: runCatching { openPortSocket(CarLifeProtocol.PORT_VR) }
+                    .onFailure { log("CARLIFE-VOICE: 9242 写通道连接失败 - ${it.message}") }
+                    .getOrNull()
+                ?: return null
         micSocket = socket
+        micSharedWithVideo = shared != null
         micOut =
             runCatching { socket.getOutputStream() }
-                .onFailure { runCatching { socket.close() } }
+                .onFailure { if (!micSharedWithVideo) runCatching { socket.close() } }
                 .getOrNull()
+        if (micOut != null) {
+            log("CARLIFE-VOICE: 9242 上行写通道已接入（${if (micSharedWithVideo) "复用视频连接" else "独占新连接"}）")
+        }
         return micOut
     }
 
-    /** 关闭 9242 写通道；不碰读通道与其他端口。 */
+    /**
+     * 关闭 9242 写通道；不碰读通道与其他端口。
+     *
+     * 复用视频连接时**只放弃输出流引用，绝不 close**——`Socket.getOutputStream().close()`
+     * 会把整条 socket 关掉，视频会跟着断（表现为周期性黑屏 1~3 秒）。
+     */
     @Synchronized
     fun closeMicOutput() {
-        runCatching { micOut?.close() }
-        runCatching { micSocket?.close() }
+        if (!micSharedWithVideo) {
+            runCatching { micOut?.close() }
+            runCatching { micSocket?.close() }
+        }
         micOut = null
         micSocket = null
+        micSharedWithVideo = false
     }
 
     @Volatile

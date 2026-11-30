@@ -1,10 +1,15 @@
 package io.github.shaonialife.carptocar.audio
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * 手机麦克风 → CarLife VR 通道（9242）的录音源。
@@ -23,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 建不起来再回落 `MIC`。两种情况都失败就回调 [onError]，由上层决定是否打日志收场。
  */
 internal class PhoneMicCapture(
+    private val context: Context?,
     private val onFrame: (ByteArray) -> Boolean,
     private val log: (String) -> Unit,
     private val onError: (String) -> Unit = {},
@@ -85,6 +91,7 @@ internal class PhoneMicCapture(
             runCatching { rec.release() }
             return null
         }
+        preferBuiltinMic(rec)
         if (runCatching { rec.startRecording() }.isFailure) {
             runCatching { rec.release() }
             return null
@@ -92,11 +99,40 @@ internal class PhoneMicCapture(
         return rec
     }
 
+    /**
+     * 把录音设备锁到本机麦克风。
+     *
+     * 手机上常驻蓝牙（车机 HFP/A2DP、耳机）时，`VOICE_RECOGNITION` 源的默认路由可能被
+     * 指到蓝牙 SCO——SCO 未激活时读出来就是一串 0，表现为「帧数正常、下游全接受、
+     * 引擎一个字都听不见」。这里显式选 `TYPE_BUILTIN_MIC` 把这条路堵死，
+     * 并打印实际路由与是否设置成功，方便下次直接判定。
+     */
+    private fun preferBuiltinMic(rec: AudioRecord) {
+        val manager = context?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (manager == null) {
+            log("CAR-MIC: 拿不到 AudioManager，沿用系统默认录音路由")
+            return
+        }
+        val builtin =
+            manager
+                .getDevices(AudioManager.GET_DEVICES_INPUTS)
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        if (builtin == null) {
+            log("CAR-MIC: 输入设备里没有本机麦克风，沿用系统默认路由")
+            return
+        }
+        val ok = runCatching { rec.setPreferredDevice(builtin) }.getOrDefault(false)
+        log("CAR-MIC: 录音设备锁定本机麦克风 ok=$ok（${builtin.productName}）")
+    }
+
     private fun readLoop() {
         val rec = record ?: return
         val frame = ByteArray(FRAME_BYTES)
         var frames = 0L
         var accepted = 0L
+        var secondFrames = 0L
+        var secondPeak = 0
+        var secondSquares = 0.0
         try {
             while (!closed.get()) {
                 var offset = 0
@@ -116,8 +152,24 @@ internal class PhoneMicCapture(
                 frames++
                 if (onFrame(frame.copyOf())) accepted++
                 if (frames == 1L) log("CAR-MIC: 手机麦克风首帧已产出 ${FRAME_BYTES}B")
-                if (frames == 50L) {
-                    log("CAR-MIC: 手机麦克风 1s 统计 frames=$frames 下游接受=$accepted")
+
+                // 每秒打一次音量：值是判「引擎听不见」的关键——RMS/峰值长期为 0 就是静音。
+                secondFrames++
+                for (i in 0 until FRAME_BYTES step 2) {
+                    val sample = ((frame[i].toInt() and 0xFF) or (frame[i + 1].toInt() shl 8)).toShort().toInt()
+                    val magnitude = abs(sample)
+                    if (magnitude > secondPeak) secondPeak = magnitude
+                    secondSquares += sample.toDouble() * sample
+                }
+                if (secondFrames >= 50) {
+                    val rms = sqrt(secondSquares / (secondFrames * (FRAME_BYTES / 2))).toInt()
+                    log(
+                        "CAR-MIC: 手机麦克风 ${frames / 50}s 统计 frames=$frames 接受=$accepted " +
+                            "峰值=$secondPeak RMS=$rms 路由=${routeName(rec)}",
+                    )
+                    secondFrames = 0
+                    secondPeak = 0
+                    secondSquares = 0.0
                 }
             }
         } catch (error: Exception) {
@@ -125,6 +177,17 @@ internal class PhoneMicCapture(
         } finally {
             runCatching { rec.stop() }
             runCatching { rec.release() }
+        }
+    }
+
+    private fun routeName(rec: AudioRecord): String {
+        val device = runCatching { rec.routedDevice }.getOrNull() ?: return "未知"
+        return when (device.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "本机麦"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "蓝牙SCO"
+            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "有线耳麦"
+            AudioDeviceInfo.TYPE_USB_DEVICE -> "USB"
+            else -> "type=${device.type}"
         }
     }
 
