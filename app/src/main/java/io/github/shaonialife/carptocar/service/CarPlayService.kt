@@ -233,27 +233,34 @@ class CarPlayService : Service() {
         // 而 Android 14 启动 mediaProjection 类型要求 AppOps PROJECT_MEDIA（用户当次授权才有效）——
         // 重启/授权过期后直接 SecurityException 崩溃（2026-10-09 实测踩坑）。
         val types = foregroundTypes()
-        val started =
-            runCatching {
-                androidx.core.app.ServiceCompat.startForeground(
-                    this,
-                    NOTIFICATION_ID,
-                    buildNotification(),
-                    // mediaPlayback 与 connectedDevice 一起声明（2026-11-17）：
-                    // 车机在的时候我们是「连着设备」，同时在把音频往车上送——这两个身份都成立。
-                    // 只报 connectedDevice 时，国产 ROM 的冻结策略仍会挂起进程（1.2.62/1.2.63
-                    // 两份实车日志里各有 7s / 10s / 19s / 25s 的冻结，全部导致车机按 keepAlive
-                    // 超时撤会话）。带上媒体类身份 + 活跃 MediaSession 才稳。
-                    // microphone（2026-11-30）：AppOps 对 RECORD_AUDIO 是 foreground 模式，
-                    // 没有这个类型时后台录音返回全 0（语音键「拉起但听不见」的根因）。
-                    types,
-                )
-            }.isSuccess
-        if (!started) {
+        val failure = runCatching {
+            androidx.core.app.ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                buildNotification(),
+                // mediaPlayback 与 connectedDevice 一起声明（2026-11-17）：
+                // 车机在的时候我们是「连着设备」，同时在把音频往车上送——这两个身份都成立。
+                // 只报 connectedDevice 时，国产 ROM 的冻结策略仍会挂起进程（1.2.62/1.2.63
+                // 两份实车日志里各有 7s / 10s / 19s / 25s 的冻结，全部导致车机按 keepAlive
+                // 超时撤会话）。带上媒体类身份 + 活跃 MediaSession 才稳。
+                // microphone（2026-11-30）：AppOps 对 RECORD_AUDIO 是 foreground 模式，
+                // 没有这个类型时后台录音返回全 0（语音键「拉起但听不见」的根因）。
+                types,
+            )
+        }.exceptionOrNull()
+        if (failure == null) {
+            // 成功也要落一行：没有这行日志就无法从「录音全 0」反推服务当时到底带没带
+            // microphone（2026-11-30 22:57/23:04 两次全 0，就是卡在这个信息缺口上）。
+            fileLog("SVC: 前台服务已启动 types=0x${types.toString(16)}（含 microphone）")
+        } else {
             // Android 14 对 microphone 类型有 while-in-use 限制：从后台声明会被拒。
             // 服务本身不能因为「要录音」就起不来，退回不带 microphone 的组合；
             // 代价是后台录音被系统静音，表现为 CAR-MIC 统计 `峰值=0 RMS=0`。
             val fallback = types and android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE.inv()
+            fileLog(
+                "SVC: 带 microphone 的前台服务被拒（${failure.javaClass.simpleName}: ${failure.message}）" +
+                    "——退回 types=0x${fallback.toString(16)}，后台录音会被系统静音",
+            )
             runCatching {
                 androidx.core.app.ServiceCompat.startForeground(
                     this,
@@ -394,8 +401,23 @@ class CarPlayService : Service() {
         @Volatile
         var pendingProjectionResult: Pair<Int, Intent>? = null
 
+        /**
+         * 拉起前台服务。
+         *
+         * **绝不能让它抛出去**：Android 12+ 从后台调 `startForegroundService` 会抛
+         * `ForegroundServiceStartNotAllowedException`，而这里的调用点全在后台线程/广播回调里，
+         * 抛出来就被上层吞掉——服务没起来、日志里一个字都没有。2026-11-30 23:04 那次
+         * 「语音键拉起、麦克风全 0」就是查不到服务到底起没起。失败也要留痕。
+         */
         fun start(context: Context) {
-            context.startForegroundService(Intent(context, CarPlayService::class.java))
+            runCatching {
+                context.startForegroundService(Intent(context, CarPlayService::class.java))
+            }.onFailure {
+                DebugFileLog.append(
+                    context,
+                    "SVC: 前台服务启动被拒——${it.javaClass.simpleName}: ${it.message}",
+                )
+            }
         }
 
         fun stop(context: Context) {

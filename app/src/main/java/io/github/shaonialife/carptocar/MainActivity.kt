@@ -3536,6 +3536,12 @@ class MainActivity : AppCompatActivity() {
             CarCompanionWake.sync(this)
         }
         renderCompanionNote()
+        // 界面可见 = Android 14 对 microphone 类型前台服务最宽松的窗口：会话在跑就趁机补齐。
+        // 车机主动连入（兼容模式挂机监听转正式会话）不会经过 connect() 的启动点，
+        // 缺了这个服务时进程一退后台，录音就被系统换成全 0——语音键「有时候失灵」。
+        if (SessionController.isSessionRunning() || SessionController.sessionStarting) {
+            SessionController.ensureForegroundService(this, "界面可见")
+        }
         // 旋转/重建后尚未接受：用原截止时刻续弹（不重新等 10 秒）
         if (needsDisclaimerAtLaunch(
                 DisclaimerPrefs.acceptedVersion(this),

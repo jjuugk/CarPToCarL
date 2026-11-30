@@ -1954,6 +1954,10 @@ object SessionController {
      */
     private fun startPhoneMic() {
         if (phoneMic != null) return
+        // 开麦前先确认「带 microphone 类型的前台服务」在不在：不在的话进程一退后台，
+        // 系统会把录音数据换成全 0（不报错），这正是语音键「有时失灵」的表现。
+        appendLog("CAR-MIC: 前台服务状态=${foregroundServiceState()}")
+        appContext?.let { ensureForegroundService(it, "语音开麦") }
         val writer =
             carMicWriter ?: CarLifeHijack.openMicWriter(
                 closeSocket = { carMicWriter = null },
@@ -1994,6 +1998,25 @@ object SessionController {
         capture.close()
         carMicWriter?.record(false)
         appendLog("CAR-MIC: 结束识别——关闭手机麦克风")
+    }
+
+    /**
+     * 本应用前台服务的当前状态（只用于日志判定）。
+     *
+     * 录音全 0 时最需要的判据就是它：**服务根本没起来**，还是**起来了但没带 microphone 类型**
+     * （[CarPlayService] 会在启动被拒时另行落一行 types）。`getRunningServices` 在新系统上
+     * 只返回调用方自己的服务，正好够用。
+     */
+    @Suppress("DEPRECATION")
+    private fun foregroundServiceState(): String {
+        val context = appContext ?: return "未知（无 Context）"
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            ?: return "未知（拿不到 ActivityManager）"
+        val info =
+            runCatching { manager.getRunningServices(Int.MAX_VALUE) }.getOrNull()
+                ?.firstOrNull { it.service.className == CarPlayService::class.java.name }
+                ?: return "未运行——后台录音会被系统静音"
+        return if (info.foreground) "前台运行中 pid=${info.pid}" else "已启动但不在前台 pid=${info.pid}"
     }
 
     /** 手机麦已开多久；未开时为 [Long.MAX_VALUE]（视为不陈旧）。 */
@@ -3325,6 +3348,11 @@ object SessionController {
                             idleListening = false
                             appendLog("BT: 兼容模式的挂机监听已转为正式会话")
                         }
+                        // 车机主动连入的会话不走 connect()，历史上也就没有前台服务——
+                        // 而 AppOps 对 RECORD_AUDIO 的模式是 foreground，进程一退后台录音
+                        // 直接被换成全 0（语音键「有时听得见、有时全 0」就是这个差别）。
+                        // 会话一起来就补前台服务，别等用户手动点「启动连接」。
+                        ensureForegroundService(context, "车机主动连入")
                     },
                 )
             bluetoothClient =
@@ -3422,6 +3450,31 @@ object SessionController {
             // 被自己挡掉、通知栏写成「蓝牙已连上车机」、靠近触发也判成已在跑。
             (bluetoothServer?.isRunning == true && !idleListening) ||
             bluetoothClient?.isRunning == true
+
+    /**
+     * 拉起带 `microphone` 类型的前台服务（幂等，重复调用只是多一次 onStartCommand）。
+     *
+     * **为什么每个会话入口都得调**：AppOps 对 `RECORD_AUDIO` 的模式是 `foreground`，
+     * 只有带 microphone 类型的前台服务才能让进程在**后台**继续拿到真实录音。
+     * 没有它时录音不报错、只返回全 0——语音键表现为「拉起了、引擎也进了语音态，
+     * 但一个字都听不见」，而把 App 切到前台又立刻正常，这就是「有时候失灵」的来源。
+     *
+     * 2026-11-30 日志实证：23:04 那次会话是车机主动连入（兼容模式挂机监听转正式会话），
+     * 全程没有 `CarPlayService`，`dumpsys audio` 的 AppOps 记着 `rejectTime` 与之对齐；
+     * 同一进程里 23:01 那几次（App 刚好在前台）峰值=1145 正常。
+     *
+     * 后台被拒不会抛给调用方（[CarPlayService.start] 自己吞并落日志）；
+     * 界面可见时再调一次就成（[MainActivity.onResume]），那是 Android 14
+     * while-in-use 限制最宽松的窗口。
+     */
+    fun ensureForegroundService(
+        context: Context,
+        reason: String,
+    ) {
+        appendLog("SVC: 补拉前台服务（$reason）")
+        runCatching { CarPlayService.start(context) }
+            .onFailure { appendLog("SVC: 补拉前台服务失败（$reason）——${it.javaClass.simpleName}") }
+    }
 
     /**
      * 是否**真的在推流**（画面已经在车机上跑）。
@@ -3524,8 +3577,7 @@ object SessionController {
         phaseHint = "蓝牙就绪，等待车机回连…"
         // 新会话 = 新的 NowPlaying 上下文：清去重键，否则同一首歌重连后不会被重推
         resetNowPlayingDedupe()
-        CarPlayService
-            .start(context)
+        ensureForegroundService(context, "连接启动")
         // 能力发布先于连接（catplay 的做法：CarPlayCtrlServer 在会话一开始就常驻广播
         // `_carplay-ctrl._tcp`，之后每 1s force_announce，收到车机邀请才建 AirPlay）。
         // 我们此前要等 0x5703 才注册，导致「车机发现手机」这一步总落在热点绑定之后，
