@@ -17,7 +17,6 @@ import io.github.shaonialife.carptocar.airplay.PairingMemory
 import io.github.shaonialife.carptocar.airplay.PostRecordWatch
 import io.github.shaonialife.carptocar.airplay.StreamOrderMemory
 import io.github.shaonialife.carptocar.airplay.VirtualIap2Link
-import io.github.shaonialife.carptocar.audio.AmcarCarMicReceiver
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioProfile
 import io.github.shaonialife.carptocar.audio.AudioProfileMemory
@@ -42,7 +41,6 @@ import io.github.shaonialife.carptocar.carlife.CarLifeMediaInfo
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol
 import io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide
 import io.github.shaonialife.carptocar.carlife.LyricLines
-import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.AmcarMicWriter
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
@@ -111,7 +109,6 @@ import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
 import io.github.shaonialife.carptocar.session.ReconnectGate
 import io.github.shaonialife.carptocar.session.SessionAttemptGate
 import io.github.shaonialife.carptocar.session.VideoReadyGateOption
-import io.github.shaonialife.carptocar.session.VoiceSessionGate
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.ConnectBudget
 import io.github.shaonialife.carptocar.util.ConnectStage
@@ -360,19 +357,18 @@ object SessionController {
     private const val SILENT_JOIN_MAX_MISSES = 2
 
     /**
-     * 车机麦克风上行开关（**本轮验证用**）。
+     * 车机麦克风上行探针（**已关闭**）。
      *
      * 打开后每轮会话：建音频流之前先绑一个本地 UDP 端口，把端口写进主音频 SETUP 的
      * `dataPort`（真 iPhone 要麦就是这个写法，不是另开 `input=true` 的流），
      * 建流成功后由 [MicUplink] 收包、解密、把 PCM 落成 wav 到 `下载/CarPToCarL`。
      *
-     * 验证内容只有一件：**车机到底推不推**。日志看 `MIC: …`，wav 用耳朵听。
-     * 通了之后再谈「灌进 CarLife 9242」——那一步引擎认不认注入还是未知。
-     *
-     * 风险控制：端口是**可选字段**，只在开关打开时出现；关掉就退回纯下行，
-     * 与 1.2.31 的行为完全一致。看到下行音频出问题就先把这里改 false。
+     * 2026-11-30 实车定谳：这台车机「假接受」输入流（SETUP 回 200 但无 `streamID`、
+     * `packets=0`，重复请求还回 500），车机根本不推麦克风。语音输入固定走手机麦
+     * （见 [startPhoneMic]），探针不再打开，免得白占一个端口、还让车机多收一份
+     * 它并不支持的端口声明。
      */
-    private const val MIC_UPLINK_ENABLED = true
+    private const val MIC_UPLINK_ENABLED = false
 
     /**
      * 导航播报独立流的 `audioType`（1.2.72 起固定，不提供设置项）。
@@ -538,8 +534,6 @@ object SessionController {
         appContext = context.applicationContext
         ensureSessionObjects(context.applicationContext)
         CarLifeHijack.navigationNowPlayingEnabled = DisplayPrefs.navigationNowPlaying(context)
-        // AMcar 式车机麦桥：默认关；偏好在这里读一次，关闭时报文逐字不变。
-        AmcarMicUplinkOption.load(context.applicationContext)
         // 封面协议 v2：默认关；打开才启用 SUCCESS 回发 / 15ms 分片泵 / 450ms 心跳等
         // 尚未实车逐项验证的行为，关闭时已通车型报文逐字节不变。
         ArtworkProtocolOption.load(context.applicationContext)
@@ -1914,95 +1908,32 @@ object SessionController {
             },
         )
 
-    // ---- AMcar 式车机麦克风桥（默认关，关闭时整条链不构造）----
+    // ---- 语音麦克风桥（只有手机麦一条路）----
 
-    /** 一次车机麦请求独占一份输入流资源，代次令牌防止旧 SETUP 污染新会话。 */
-    private val carMicGate = VoiceSessionGate<AmcarCarMicReceiver>()
-
-    /** 9242 写回器；只在实验开关打开且引擎真的请求车机麦时创建。 */
+    /** 9242 写回器；引擎请求麦克风时创建。 */
     @Volatile
     private var carMicWriter: AmcarMicWriter? = null
 
     /**
-     * 引擎请求（0x10024）/ 结束（0x10023）使用车机麦克风。
+     * 引擎请求（`0x10024`）/ 结束（`0x10023`）语音麦克风。
      *
-     * 关闭实验开关时这里直接返回；0x10023 在手机麦模式下也会到，因此结束分支
-     * 不能写「输入流已关闭」这种会误导排障的日志。
+     * 2026-11-30 实车定谳，车机麦这条路整体放弃：
+     * - AirPlay `input=true` 是**假接受**——5 次 SETUP 全回 200 但没有 `streamID`，
+     *   `dataPort` 被换成车机自己的端口，8 秒内 `packets=0`，第 6 次直接 500；
+     * - 引擎自己也从不打开录音机——语音态期间 `dumpsys audio` 的 Recording Activity
+     *   里没有它一条记录。
+     *
+     * 所以只保留手机麦：引擎发 `0x10024` → 本机录 16k 单声道 PCM → 按 `0x58001`
+     * 写回 9242（复用视频那条连接）。`0x10023` 或引擎「语音=0」都会停麦。
      */
     private fun onCarMicRequest(active: Boolean) {
         if (!active) {
             stopPhoneMic()
-            val receiver = carMicGate.cancel()
-            carMicWriter?.record(false)
-            if (receiver != null) {
-                appendLog("CAR-MIC: 引擎结束识别——关闭输入流")
-                carMicSessionClient?.closeCarMicrophone(receiver)
-            }
-            carMicSessionClient = null
             return
         }
-        if (!AmcarMicUplinkOption.enabled || connectCancelled) return
-        if (AmcarMicUplinkOption.source == AmcarMicUplinkOption.Source.PHONE) {
-            startPhoneMic()
-            return
-        }
-        val client = currentClient
-        if (client == null || client.cancelled || !client.sessionEstablished) {
-            appendLog("CAR-MIC: 引擎请求车机麦克风，但 AirPlay 会话未就绪——跳过")
-            return
-        }
-        val token = carMicGate.begin() ?: return
-        carMicSessionClient = client
-
-        fun isCurrent(): Boolean =
-            carMicGate.isCurrent(token) &&
-                currentClient === client &&
-                !connectCancelled &&
-                !client.cancelled &&
-                AmcarMicUplinkOption.enabled
-
-        fun failVoice(reason: String) {
-            if (!carMicGate.isCurrent(token)) return
-            val receiver = carMicGate.fail(token)
-            receiver?.close()
-            if (receiver != null) Bg.run("car-mic-failed") { client.closeCarMicrophone(receiver) }
-            appendLog("CAR-MIC: $reason；本次输入已停止，请在 CarWith 中确认麦克风来源")
-        }
-
-        Bg.run("car-mic-setup") {
-            if (!isCurrent()) return@run
-            val writer =
-                carMicWriter ?: CarLifeHijack.openMicWriter(
-                    closeSocket = { carMicWriter = null },
-                    failed = { failVoice("语音下游 socket 卡死") },
-                )?.also { carMicWriter = it }
-            if (writer == null) {
-                failVoice("VR(9242) 写回通道未就绪")
-                return@run
-            }
-            val secret = airplaySharedSecret
-            if (secret == null) {
-                failVoice("没有配对共享密钥，无法派生输入流密钥")
-                return@run
-            }
-            client.openCarMicrophone(
-                secret = secret,
-                output = { pcm -> carMicGate.offerIfCurrent(token) { isCurrent() && writer.offer(pcm) } },
-                isCurrent = ::isCurrent,
-                onPrepared = { receiver -> isCurrent() && carMicGate.attach(token, receiver) },
-                onReady = { isCurrent() && carMicGate.markWaiting(token) },
-                onForwarding = {
-                    if (isCurrent() && carMicGate.forwarding(token) { writer.record(true) }) {
-                        appendLog("CAR-MIC: ✓ 车机麦克风已接入 CarLife 9242（0x58001）")
-                    }
-                },
-                onFailure = { reason -> failVoice(reason) },
-            ) ?: failVoice("输入流 SETUP 未建立")
-        }
+        if (connectCancelled) return
+        startPhoneMic()
     }
-
-    @Volatile
-    private var carMicSessionClient: AirPlayClient? = null
 
     /** 手机麦顶替的录音源；只在引擎语音态（`0x10024` ~ `0x10023`）之间存活。 */
     private var phoneMic: PhoneMicCapture? = null
@@ -2012,12 +1943,12 @@ object SessionController {
     private var phoneMicStartedAt = 0L
 
     /**
-     * 用手机麦克风顶替车机麦克风（[AmcarMicUplinkOption.Source.PHONE]）。
+     * 手机麦克风就是唯一的语音输入源。
      *
-     * 2026-11-30 三次实车按键定谳：车机侧不推麦，引擎自己也不录手机麦，语音态 3.6 秒后
-     * 自动放弃。既然引擎要的是「外部 PCM」，那就把手机麦录的 PCM 按同样的 `0x58001`
-     * 格式喂进去——载荷约定与车机麦路径完全一致（16kHz 单声道 PCM16LE，20ms/帧），
-     * 引擎分不出来源，也不需要分。
+     * 2026-11-30 实车定谳：车机侧不推麦（AirPlay 输入流假接受、`packets=0`），引擎自己
+     * 也不开录音机（`dumpsys audio` 无记录），语音态 3.6 秒后自动放弃。既然引擎要的是
+     * 「外部 PCM」，那就把手机麦录的 PCM 按 `0x58001` 喂进去——16kHz 单声道 PCM16LE，
+     * 20ms/帧。
      *
      * 不依赖 AirPlay 会话：只要 CarLife 引擎在线、9242 写通道能打开就能工作。
      */
@@ -2073,19 +2004,11 @@ object SessionController {
             android.os.SystemClock.elapsedRealtime() - phoneMicStartedAt
         }
 
-    /** 会话退役时一并收掉 AMcar 车机麦桥；开关关着时全部是空操作。 */
+    /** 会话退役时一并收掉语音麦克风桥（手机麦 + 9242 写通道）。 */
     private fun closeAmcarMicBridge() {
         stopPhoneMic()
-        val receiver = carMicGate.cancel()
         carMicWriter?.close()
         carMicWriter = null
-        if (receiver != null) {
-            carMicSessionClient?.closeCarMicrophone(receiver)
-        } else {
-            carMicSessionClient?.closeCarMicrophone()
-        }
-        carMicSessionClient = null
-        airplaySharedSecret = null
     }
 
     /**
@@ -2317,10 +2240,6 @@ object SessionController {
      */
     @Volatile
     var micUplink: MicUplink? = null
-
-    /** 本会话的 AirPlay 配对共享密钥，AMcar 车机麦输入流用它派生 Input key。 */
-    @Volatile
-    private var airplaySharedSecret: ByteArray? = null
 
     @Volatile
     var currentClient: AirPlayClient? = null
@@ -5246,15 +5165,9 @@ object SessionController {
         sharedSecret: ByteArray?,
         host: String?,
     ): Boolean {
-        // 共享密钥是**会话级**资源：除了音频输出（RTP 加密），AMcar 车机麦桥的输入流
-        // 密钥也从它派生（见 [onCarMicRequest]）。所以必须在任何早退之前保存——
-        // 2026-11-30 实车定谳：车机持有主音频时本函数在下面第一道门就返回，密钥没落下，
-        // 结果语音键能拉起助手（0x68008 0x21 → 语音=1），但 CAR-MIC 立刻报
-        // 「没有配对共享密钥」并停掉输入流，助手一个字都听不到。
-        if (sharedSecret != null) airplaySharedSecret = sharedSecret
         // 车机持有主音频（如原车收音机在播）时不抢：有播放意图时由 CarPlayResourceStreams 申请后再起流
         if (!client.phoneOwnsAudio) {
-            appendLog("AUDIO: 主音频由车机持有——等播放意图再申请（共享密钥已留存，车机麦桥可用）")
+            appendLog("AUDIO: 主音频由车机持有——等播放意图再申请")
             return false
         }
         if (sharedSecret == null) {

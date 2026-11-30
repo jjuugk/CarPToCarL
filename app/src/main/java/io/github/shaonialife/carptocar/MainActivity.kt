@@ -49,7 +49,6 @@ import io.github.shaonialife.carptocar.bt.CarApproachWake
 import io.github.shaonialife.carptocar.bt.CarCompanionWake
 import io.github.shaonialife.carptocar.bt.DiscoverableOption
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
-import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
@@ -2375,55 +2374,6 @@ class MainActivity : AppCompatActivity() {
             log("STREAM: 音频优先开关切到 ${AudioFirstOption.label}（下次连接起效）")
         }
 
-        // AMcar 式车机麦克风上行（默认关）。
-        val amcarMicSwitch = findViewById<SwitchCompat>(R.id.switchAmcarMicUplink)
-        val amcarMicNote = findViewById<TextView>(R.id.amcarMicUplinkNote)
-        val amcarMicSourceRow = findViewById<android.view.View>(R.id.rowAmcarMicSource)
-        val amcarMicSourceValue = findViewById<TextView>(R.id.amcarMicSourceValue)
-        amcarMicSwitch.isChecked = AmcarMicUplinkOption.enabled
-
-        fun refreshAmcarMicNote() {
-            val source = AmcarMicUplinkOption.sourceLabel
-            amcarMicSourceValue.text =
-                "$source" +
-                    if (AmcarMicUplinkOption.source == AmcarMicUplinkOption.Source.PHONE) {
-                        "——引擎语音态直接录本机，按 0x58001 写回 9242"
-                    } else {
-                        "——引擎请求（0x10024）时开 AirPlay 输入流；CarWith 需选「车机」"
-                    }
-            amcarMicSourceRow.visibility =
-                if (amcarMicSwitch.isChecked) android.view.View.VISIBLE else android.view.View.GONE
-            amcarMicNote.text =
-                if (amcarMicSwitch.isChecked) {
-                    "已开启：引擎进入语音态（0x10024）就按上面来源接入，写回 9242 供助手识别。"
-                } else {
-                    "默认关。打开后引擎请求麦克风（0x10024）时才接入，来源见下方「麦克风来源」。"
-                }
-        }
-        refreshAmcarMicNote()
-        amcarMicSwitch.setOnCheckedChangeListener { _, checked ->
-            AmcarMicUplinkOption.save(ctx, checked)
-            refreshAmcarMicNote()
-            snack(
-                if (checked) {
-                    "已开启麦克风上行——下次连接生效"
-                } else {
-                    "已关闭麦克风上行——会话中途关闭会立刻停输入流"
-                },
-            )
-        }
-        amcarMicSourceRow.setOnClickListener {
-            val next =
-                if (AmcarMicUplinkOption.source == AmcarMicUplinkOption.Source.PHONE) {
-                    AmcarMicUplinkOption.Source.CAR
-                } else {
-                    AmcarMicUplinkOption.Source.PHONE
-                }
-            AmcarMicUplinkOption.saveSource(ctx, next)
-            refreshAmcarMicNote()
-            snack("麦克风来源：${AmcarMicUplinkOption.sourceLabel}（下次连接生效）")
-            log("CAR-MIC: 麦克风来源切到 ${AmcarMicUplinkOption.sourceLabel}（下次连接生效）")
-        }
         // 旋钮走 CarLife 原生硬键（debug 实验，默认关）。
         val knobHardKeyRow = findViewById<android.view.View>(R.id.rowKnobHardKey)
         val knobHardKeySwitch = findViewById<SwitchCompat>(R.id.switchKnobHardKey)
