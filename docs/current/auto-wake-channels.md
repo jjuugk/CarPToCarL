@@ -54,7 +54,18 @@ FGS 后台启动豁免只抬进程优先级，不能替代 Activity。
 `EXTRA_CAR_APPROACH`。以前不带：点击只把界面打开，`onNewIntent` 直接 return，
 服务被回收后点残留通知不会重连。
 
-## 5. 尚未做 / 验证边界
+## 5. 蓝牙可发现弹窗（2026-11-30）
+
+`ACTION_REQUEST_DISCOVERABLE` 的系统授权框**不能由应用代点**，隐藏的 `setScanMode()`
+需系统签名且 API 31+ 反射被拦。要「不弹窗」只能不请求：
+
+- 新增 `bt/DiscoverableOption`（偏好 `bt_request_discoverable_v1`，**默认关**）；
+- 自动拉起路径 `startConnectionNow()` 默认 `allowDiscoverable=false`，绝不弹框；
+- 只有用户手动点「启动连接」且开关打开时才请求；荣耀实测申请 300 秒会被系统截断为 120 秒。
+- 已配对车机按配对关系回连即可，不需要手机回应 inquiry；只有 MBUX「CarPlay 列表为空」
+  这类「只列本轮扫描结果」的场景才需要临时打开该开关。
+
+## 6. 尚未做 / 验证边界
 
 - 伴生通道**未实车回归**：需在荣耀/一加的 Android 12/13/14 上验证系统确认框、
   冷启动、锁屏、进程被杀四条路径，以及厂商冻结后系统是否仍会绑定服务。

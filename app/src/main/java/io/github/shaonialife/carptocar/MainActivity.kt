@@ -47,6 +47,7 @@ import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
 import io.github.shaonialife.carptocar.bt.CarApproachWake
 import io.github.shaonialife.carptocar.bt.CarCompanionWake
+import io.github.shaonialife.carptocar.bt.DiscoverableOption
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
@@ -258,7 +259,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 pendingStartAfterPermission.compareAndSet(true, false) -> {
-                    proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
+                    proceedToConnect { ensureBluetoothReady { startConnectionNow(allowDiscoverable = true) } }
                 }
             }
         }
@@ -875,8 +876,13 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** 「启动连接」主体（权限已在 [ensureBluetoothReady] 里一次申请完；会话启动交给 [SessionController]，幂等不双开）。 */
-    private fun startConnectionNow() {
+    /**
+     * 「启动连接」主体（权限已在 [ensureBluetoothReady] 里一次申请完；会话启动交给 [SessionController]，幂等不双开）。
+     *
+     * @param allowDiscoverable 只有**用户手动点启动连接**才为 true；自动拉起必须为 false，
+     *   否则上车会自动弹出蓝牙可发现系统授权框（系统弹窗不能由应用代点）。
+     */
+    private fun startConnectionNow(allowDiscoverable: Boolean = false) {
         runOnUiThread {
             // 通知权限（API 33+）：前台服务通知可见；拒绝也不影响保活。
             // **每个进程只问一次**——以前每点一次「启动连接」就问一遍，用户会以为
@@ -887,9 +893,8 @@ class MainActivity : AppCompatActivity() {
             ) {
                 permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
             }
-            // 车机列表能不能看到这台手机：MBUX 的 CarPlay 页只列**本轮扫描结果**，
-            // 而 Android 默认 SCAN_MODE_CONNECTABLE 不回应 inquiry。
-            ensureDiscoverableForCarPlay()
+            // 可发现只在手动启动 + 用户显式开启开关时才请求；自动拉起绝不弹系统框。
+            ensureDiscoverableForCarPlay(allowDiscoverable)
             SessionController.startConnection(this)
         }
     }
@@ -905,13 +910,22 @@ class MainActivity : AppCompatActivity() {
      * 只对**已配对**设备可见，不回应 inquiry；而部分车机（MBUX NTG7）的 CarPlay 列表
      * 不是「已配对列表」，是本轮扫描结果。手动让手机可发现后，同一列表立刻出现设备。
      *
+     * 2026-11-30 收敛：已配对车机按配对关系回连即可，**默认不再请求可发现**。
+     * 只有「用户手动启动连接」且设置页打开 [DiscoverableOption] 时才走系统授权框；
+     * 自动拉起路径传 allow=false，绝不在上车时弹框。
+     *
      * 约束：
-     *  - 已经处于可发现状态就不弹框（系统不提供「永久可发现」，每次最长 300 秒）；
+     *  - 已经处于可发现状态就不弹框（系统不提供「永久可发现」，荣耀实测上限 120 秒）；
      *  - 同一进程内 2 分钟内只请求一次，避免反复点「启动连接」时连环弹窗；
      *  - 走系统 `ACTION_REQUEST_DISCOVERABLE`（由设置页执行），不需要应用自己持有
      *    BLUETOOTH_ADVERTISE；`scanMode` 读取失败（权限/机型差异）时直接跳过。
      */
-    private fun ensureDiscoverableForCarPlay() {
+    private fun ensureDiscoverableForCarPlay(allowDiscoverable: Boolean) {
+        if (!allowDiscoverable) return
+        if (!DiscoverableOption.enabled(this)) {
+            log("BT: 已配对车机直连，跳过蓝牙可发现请求（需要时在连接准备里开启）")
+            return
+        }
         val adapter =
             runCatching {
                 (getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
@@ -939,7 +953,7 @@ class MainActivity : AppCompatActivity() {
             )
         }.onSuccess {
             log(
-                "BT: 已请求蓝牙可发现（${DISCOVERABLE_DURATION_SECONDS}s）——" +
+                "BT: 已请求蓝牙可发现（申请 ${DISCOVERABLE_DURATION_SECONDS}s，系统可能截断）——" +
                     "奔驰 MBUX 等车机的 CarPlay 列表只列本轮扫到的设备",
             )
         }.onFailure {
@@ -1214,7 +1228,7 @@ class MainActivity : AppCompatActivity() {
             when (heroState) {
                 HeroState.CONNECTED -> promptDisconnect()
                 // 前置检查：蓝牙权限/开关 → 音频选择（Shizuku 已移除，不再有硬门禁）
-                HeroState.IDLE -> proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
+                HeroState.IDLE -> proceedToConnect { ensureBluetoothReady { startConnectionNow(allowDiscoverable = true) } }
                 // 连接中可取消：卡在错误网络/等待回连时用户主动脱身（弹窗防误触）
                 HeroState.CONNECTING -> promptCancelConnecting()
                 null -> {}
@@ -1368,6 +1382,25 @@ class MainActivity : AppCompatActivity() {
                     },
                 )
             if (!started) renderCompanionNote()
+        }
+
+        // 蓝牙可发现（默认关，2026-11-30）：系统弹窗不能由应用代点，唯一「不弹」的办法
+        // 就是不请求。已配对车机回连不需要它；只在车机扫描列表看不到本机时才打开。
+        val switchDiscoverable = findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.switchDiscoverable)
+        val discoverableNote = findViewById<TextView>(R.id.discoverableNote)
+
+        fun renderDiscoverableNote() {
+            discoverableNote.text = DiscoverableOption.note(this)
+        }
+        switchDiscoverable.isChecked = DiscoverableOption.enabled(this)
+        renderDiscoverableNote()
+        switchDiscoverable.setOnCheckedChangeListener { _, checked ->
+            DiscoverableOption.setEnabled(this, checked)
+            renderDiscoverableNote()
+            log(
+                "BT: 手动启动连接时" +
+                    if (checked) "请求蓝牙可发现（会弹一次系统授权；自动拉起不弹）" else "不再请求蓝牙可发现",
+            )
         }
 
         // 兼容「只认苹果设备」的车机（默认关，2026-11-07）：宝马 iD6 在蓝牙设备列表里
