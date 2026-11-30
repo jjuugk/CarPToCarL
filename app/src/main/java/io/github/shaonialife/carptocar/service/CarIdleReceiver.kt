@@ -21,7 +21,8 @@ class CarIdleReceiver : BroadcastReceiver() {
         intent: Intent,
     ) {
         if (intent.action != CarIdleGuard.ACTION_IDLE_TIMEOUT) return
-        DebugFileLog.append(context, "IDLE: 30 秒计时到点，开始判定是否收摊")
+        // 可能是首次 30 秒计时，也可能是「暂不退出」后的 10/30 秒复查，文案不再写死 30 秒。
+        DebugFileLog.append(context, "IDLE: 收摊检查到点，开始判定是否收摊")
         CarIdleGuard.onTimeout(context)
     }
 }

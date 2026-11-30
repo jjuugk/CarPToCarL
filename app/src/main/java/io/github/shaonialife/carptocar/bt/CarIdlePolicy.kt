@@ -21,6 +21,17 @@ object CarIdlePolicy {
     /** 蓝牙断开后等这么久再收摊。 */
     const val IDLE_TIMEOUT_MILLIS = 30_000L
 
+    /**
+     * 非 [Verdict.CLOSE] 时的复查间隔（2026-11-30）。
+     *
+     * 旧实现「一次判定定终身」：闹钟到点时若在推流就 return，之后会话什么时候结束、
+     * 画面什么时候停，都不会再有人启动收摊。实测日志里 10:12:13 判 STREAMING 后，
+     * 10:15:07 车机结束会话，进程却一直跑到 10:19 导出。所以这里给出复查间隔，
+     * 由 [CarIdleGuard] 重排闹钟，直到条件真的满足 CLOSE。
+     */
+    const val STREAMING_RECHECK_MILLIS = 10_000L
+    const val UI_RECHECK_MILLIS = 30_000L
+
     enum class Verdict {
         /** 该关了：没链路、没画面、用户也没在看界面。 */
         CLOSE,
@@ -50,5 +61,20 @@ object CarIdlePolicy {
             streaming -> Verdict.STREAMING
             uiVisible -> Verdict.UI_VISIBLE
             else -> Verdict.CLOSE
+        }
+
+    /**
+     * 该判定之后要过多久复查；null = 不需要重排闹钟。
+     *
+     * - [Verdict.STREAMING]：画面可能随时停（会话被对端结束），复查要快；
+     * - [Verdict.UI_VISIBLE]：用户随时可能退出界面，30 秒复查足够且不打扰；
+     * - [Verdict.STILL_CONNECTED]：回连后由 ACL_CONNECTED 路径接管计时，不在这里排；
+     * - [Verdict.CLOSE]：马上就收摊了，没有下一次。
+     */
+    fun recheckDelayMillis(verdict: Verdict): Long? =
+        when (verdict) {
+            Verdict.STREAMING -> STREAMING_RECHECK_MILLIS
+            Verdict.UI_VISIBLE -> UI_RECHECK_MILLIS
+            Verdict.STILL_CONNECTED, Verdict.CLOSE -> null
         }
 }

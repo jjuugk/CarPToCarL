@@ -55,12 +55,19 @@ object CarIdleGuard {
      */
     private const val KILL_DELAY_MILLIS = 600L
 
+    /** 上一次「暂不退出」的判定，仅用于日志去重（复查每 10/30 秒一次，不能每次刷一行）。 */
+    @Volatile
+    private var lastNoticeVerdict: CarIdlePolicy.Verdict? = null
+
     /** 起 30 秒计时（重复调用只是把到点时刻往后推，不会叠加多个闹钟）。 */
-    fun schedule(context: Context) {
+    fun schedule(
+        context: Context,
+        delayMillis: Long = CarIdlePolicy.IDLE_TIMEOUT_MILLIS,
+    ) {
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pending =
             pendingIntent(context, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE) ?: return
-        val triggerAt = SystemClock.elapsedRealtime() + CarIdlePolicy.IDLE_TIMEOUT_MILLIS
+        val triggerAt = SystemClock.elapsedRealtime() + delayMillis
         runCatching {
             manager.setAndAllowWhileIdle(
                 AlarmManager.ELAPSED_REALTIME_WAKEUP,
@@ -72,6 +79,7 @@ object CarIdleGuard {
 
     /** 车机回连（或用户主动给了新指令）时撤掉计时。 */
     fun cancel(context: Context) {
+        lastNoticeVerdict = null
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pending = pendingIntent(context, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return
         runCatching { manager.cancel(pending) }
@@ -87,13 +95,31 @@ object CarIdleGuard {
                 uiVisible = AppUiPresence.isVisible,
             )
         if (verdict != CarIdlePolicy.Verdict.CLOSE) {
-            // 30 秒内回连是最常见的分支（车机重启/信号抖动），不值得写日志刷屏；
-            // 只在「画面还在送」时留一行，解释为什么没有退出。
-            if (verdict == CarIdlePolicy.Verdict.STREAMING) {
-                DebugFileLog.append(context, "IDLE: 车机蓝牙已断开 30 秒，但画面仍在推送——暂不退出进程")
+            // 2026-11-30：不能「一次判定定终身」。旧实现判到 STREAMING 就直接 return，
+            // 之后会话结束/画面停了也没有新的 ACL 断开来重启计时（disableBluetooth 交接早已
+            // 把 ACL 断掉了），进程会一直挂着。这里按判定结果重排一次短闹钟复查。
+            val delay = CarIdlePolicy.recheckDelayMillis(verdict)
+            if (delay != null) schedule(context, delay)
+            // 日志只在判定变化时写一行，避免每 10 秒刷一条相同的「仍在推送」。
+            if (verdict != lastNoticeVerdict) {
+                when (verdict) {
+                    CarIdlePolicy.Verdict.STREAMING ->
+                        DebugFileLog.append(
+                            context,
+                            "IDLE: 车机蓝牙已断开，但画面仍在推送——暂不退出进程，${delay}ms 后复查",
+                        )
+                    CarIdlePolicy.Verdict.UI_VISIBLE ->
+                        DebugFileLog.append(
+                            context,
+                            "IDLE: 车机已远离但用户正看着界面——暂不退出进程，${delay}ms 后复查",
+                        )
+                    else -> Unit
+                }
             }
+            lastNoticeVerdict = verdict
             return
         }
+        lastNoticeVerdict = null
         // 「刚连上又断、一直没建起会话」= 车机在抖动，不是人走远了（2026-11-14 一加实测：
         // 每 ~30 秒连一次、0.3~1.2 秒就断，整场 0 条 IDLE 日志）。
         // 这种轮次照样要收摊——但**不能退进程**：进程一退，下一次抖动又把界面拉起来，

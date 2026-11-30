@@ -31,6 +31,12 @@ FGS 后台启动豁免只抬进程优先级，不能替代 Activity。
 若把断开接收器也禁用，关掉自动拉起后进程再也不会收摊；这是拆分的原因。
 `SenderApp.onCreate`、自动启动开关、目标车机变更、`onResume` 都会同步这三者状态。
 
+**闹钟到点不等于一次性判定**（2026-11-30）：`CarIdleGuard.onTimeout()` 命中
+`STREAMING` / `UI_VISIBLE` 时会重排复查闹钟（10 秒 / 30 秒），直到条件变成 `CLOSE` 才收摊。
+原因是 `disableBluetooth` 交接本身会断 ACL，而 30 秒后画面往往还在 Wi-Fi 上推；旧实现
+判一次 `STREAMING` 就 return，之后会话结束也没有新的 ACL 事件来重启计时，进程会一直挂着。
+`STILL_CONNECTED` 不重排——回连由 ACL_CONNECTED 路径接管。
+
 ## 3. 伴生关联约束
 
 - 必须在设置页「增强发现（伴生设备唤醒）」里**显式申请**，系统确认框由用户点；
