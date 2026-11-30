@@ -16,17 +16,40 @@ import android.content.Context
 object AmcarMicUplinkOption {
     private const val PREFS = "amcar_car_mic_uplink_v1"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_SOURCE = "source"
     private const val DEFAULT_ENABLED = false
+
+    /**
+     * 麦克风来源。
+     *
+     * - [Source.CAR]（默认）：车机麦路径——AirPlay `input=true` SETUP + 解密 + 重采样写回。
+     *   开关打开时的原行为，车机愿意推流时才有意义。
+     * - [Source.PHONE]：直接录手机麦克风，按 `0x58001` 写回 9242。
+     *   2026-11-30 实测这台车机在语音态既不推麦、引擎自己也不录手机麦（语音态 3.6 秒后
+     *   自动放弃），只有切到这个来源才可能让助手听见说话。
+     */
+    enum class Source {
+        CAR,
+        PHONE,
+    }
 
     @Volatile
     var enabled: Boolean = DEFAULT_ENABLED
         private set
 
+    @Volatile
+    var source: Source = Source.CAR
+        private set
+
     fun load(context: Context?) {
         val app = context?.applicationContext ?: return
-        enabled =
-            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .getBoolean(KEY_ENABLED, DEFAULT_ENABLED)
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        enabled = prefs.getBoolean(KEY_ENABLED, DEFAULT_ENABLED)
+        source =
+            when (prefs.getString(KEY_SOURCE, null)) {
+                "phone" -> Source.PHONE
+                else -> Source.CAR
+            }
     }
 
     fun save(
@@ -40,4 +63,19 @@ object AmcarMicUplinkOption {
             .putBoolean(KEY_ENABLED, value)
             .apply()
     }
+
+    fun saveSource(
+        context: Context?,
+        value: Source,
+    ) {
+        source = value
+        val app = context?.applicationContext ?: return
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SOURCE, if (value == Source.PHONE) "phone" else "car")
+            .apply()
+    }
+
+    /** 设置页展示用。 */
+    val sourceLabel: String get() = if (source == Source.PHONE) "手机麦克风" else "车机麦克风"
 }

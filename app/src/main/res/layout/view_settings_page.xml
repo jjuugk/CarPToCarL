@@ -1210,6 +1210,51 @@
                         app:track="@drawable/sw_track" />
                 </LinearLayout>
 
+                <!-- 麦克风来源：车机（默认）/ 手机，点一下切换 -->
+                <LinearLayout
+                    android:id="@+id/rowAmcarMicSource"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:layout_marginStart="52dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="麦克风来源"
+                            android:textColor="@color/m3_on_surface"
+                            android:textSize="13sp" />
+
+                        <TextView
+                            android:id="@+id/amcarMicSourceValue"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="车机麦克风"
+                            android:textColor="@color/m3_on_var"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:text="切换"
+                        android:textColor="@color/m3_primary"
+                        android:textSize="13sp" />
+                </LinearLayout>
+
                 <!-- 旋钮原生硬键（debug 实验，默认关）：验证 CarLife+ isRemoteAlive 门 -->
                 <LinearLayout
                     android:id="@+id/rowKnobHardKey"

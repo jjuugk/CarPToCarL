@@ -340,6 +340,12 @@ class MainActivity : AppCompatActivity() {
         if (!isGranted(Manifest.permission.BLUETOOTH_CONNECT)) {
             missing += Manifest.permission.BLUETOOTH_CONNECT
         }
+        // 语音助手：引擎在语音态把麦克风外包给「车机」，而实测车机不推流，
+        // 只能由本机代录再按 0x58001 写回（见 SessionController.startPhoneMic）。
+        // 没有这条权限，语音键能拉起助手但一个字都听不到。
+        if (!isGranted(Manifest.permission.RECORD_AUDIO)) {
+            missing += Manifest.permission.RECORD_AUDIO
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (!isGranted(Manifest.permission.NEARBY_WIFI_DEVICES)) {
                 missing += Manifest.permission.NEARBY_WIFI_DEVICES
@@ -2372,14 +2378,26 @@ class MainActivity : AppCompatActivity() {
         // AMcar 式车机麦克风上行（默认关）。
         val amcarMicSwitch = findViewById<SwitchCompat>(R.id.switchAmcarMicUplink)
         val amcarMicNote = findViewById<TextView>(R.id.amcarMicUplinkNote)
+        val amcarMicSourceRow = findViewById<android.view.View>(R.id.rowAmcarMicSource)
+        val amcarMicSourceValue = findViewById<TextView>(R.id.amcarMicSourceValue)
         amcarMicSwitch.isChecked = AmcarMicUplinkOption.enabled
 
         fun refreshAmcarMicNote() {
+            val source = AmcarMicUplinkOption.sourceLabel
+            amcarMicSourceValue.text =
+                "$source" +
+                    if (AmcarMicUplinkOption.source == AmcarMicUplinkOption.Source.PHONE) {
+                        "——引擎语音态直接录本机，按 0x58001 写回 9242"
+                    } else {
+                        "——引擎请求（0x10024）时开 AirPlay 输入流；CarWith 需选「车机」"
+                    }
+            amcarMicSourceRow.visibility =
+                if (amcarMicSwitch.isChecked) android.view.View.VISIBLE else android.view.View.GONE
             amcarMicNote.text =
                 if (amcarMicSwitch.isChecked) {
-                    "已开启：引擎请求车机麦时开一路输入流，解密后写回 9242；请在 CarWith 里把麦克风来源切到「车机」。"
+                    "已开启：引擎进入语音态（0x10024）就按上面来源接入，写回 9242 供助手识别。"
                 } else {
-                    "默认关。打开后引擎请求车机麦（0x10024）才开一路输入流，解密并降到 16k 后写回 9242；CarWith 的麦克风来源需手动选「车机」。"
+                    "默认关。打开后引擎请求麦克风（0x10024）时才接入，来源见下方「麦克风来源」。"
                 }
         }
         refreshAmcarMicNote()
@@ -2388,11 +2406,23 @@ class MainActivity : AppCompatActivity() {
             refreshAmcarMicNote()
             snack(
                 if (checked) {
-                    "已开启车机麦克风上行实验——下次连接生效"
+                    "已开启麦克风上行——下次连接生效"
                 } else {
-                    "已关闭车机麦克风上行——会话中途关闭会立刻停输入流"
+                    "已关闭麦克风上行——会话中途关闭会立刻停输入流"
                 },
             )
+        }
+        amcarMicSourceRow.setOnClickListener {
+            val next =
+                if (AmcarMicUplinkOption.source == AmcarMicUplinkOption.Source.PHONE) {
+                    AmcarMicUplinkOption.Source.CAR
+                } else {
+                    AmcarMicUplinkOption.Source.PHONE
+                }
+            AmcarMicUplinkOption.saveSource(ctx, next)
+            refreshAmcarMicNote()
+            snack("麦克风来源：${AmcarMicUplinkOption.sourceLabel}（下次连接生效）")
+            log("CAR-MIC: 麦克风来源切到 ${AmcarMicUplinkOption.sourceLabel}（下次连接生效）")
         }
         // 旋钮走 CarLife 原生硬键（debug 实验，默认关）。
         val knobHardKeyRow = findViewById<android.view.View>(R.id.rowKnobHardKey)

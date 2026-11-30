@@ -26,6 +26,7 @@ import io.github.shaonialife.carptocar.audio.AudioSender
 import io.github.shaonialife.carptocar.audio.AudioTuning
 import io.github.shaonialife.carptocar.audio.MicUplink
 import io.github.shaonialife.carptocar.audio.NavigationDucking
+import io.github.shaonialife.carptocar.audio.PhoneMicCapture
 import io.github.shaonialife.carptocar.airplay.AirPlaySessionPolicy
 import io.github.shaonialife.carptocar.bt.AudioGuardGate
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
@@ -1917,6 +1918,7 @@ object SessionController {
      */
     private fun onCarMicRequest(active: Boolean) {
         if (!active) {
+            stopPhoneMic()
             val receiver = carMicGate.cancel()
             carMicWriter?.record(false)
             if (receiver != null) {
@@ -1927,6 +1929,10 @@ object SessionController {
             return
         }
         if (!AmcarMicUplinkOption.enabled || connectCancelled) return
+        if (AmcarMicUplinkOption.source == AmcarMicUplinkOption.Source.PHONE) {
+            startPhoneMic()
+            return
+        }
         val client = currentClient
         if (client == null || client.cancelled || !client.sessionEstablished) {
             appendLog("CAR-MIC: 引擎请求车机麦克风，但 AirPlay 会话未就绪——跳过")
@@ -1985,8 +1991,63 @@ object SessionController {
     @Volatile
     private var carMicSessionClient: AirPlayClient? = null
 
+    /** 手机麦顶替的录音源；只在引擎语音态（`0x10024` ~ `0x10023`）之间存活。 */
+    private var phoneMic: PhoneMicCapture? = null
+
+    /**
+     * 用手机麦克风顶替车机麦克风（[AmcarMicUplinkOption.Source.PHONE]）。
+     *
+     * 2026-11-30 三次实车按键定谳：车机侧不推麦，引擎自己也不录手机麦，语音态 3.6 秒后
+     * 自动放弃。既然引擎要的是「外部 PCM」，那就把手机麦录的 PCM 按同样的 `0x58001`
+     * 格式喂进去——载荷约定与车机麦路径完全一致（16kHz 单声道 PCM16LE，20ms/帧），
+     * 引擎分不出来源，也不需要分。
+     *
+     * 不依赖 AirPlay 会话：只要 CarLife 引擎在线、9242 写通道能打开就能工作。
+     */
+    private fun startPhoneMic() {
+        if (phoneMic != null) return
+        val writer =
+            carMicWriter ?: CarLifeHijack.openMicWriter(
+                closeSocket = { carMicWriter = null },
+                failed = { appendLog("CAR-MIC: 语音下游 socket 卡死，手机麦克风随之中止") },
+            )?.also { carMicWriter = it }
+        if (writer == null) {
+            appendLog("CAR-MIC: VR(9242) 写回通道未就绪——手机麦克风无法接入")
+            return
+        }
+        val capture =
+            PhoneMicCapture(
+                onFrame = { pcm -> writer.offer(pcm) },
+                log = ::appendLog,
+                onError = { reason ->
+                    appendLog("CAR-MIC: $reason")
+                    // 读线程自己报错时不能在本线程 join 自己（close 会等 300ms），丢到后台收尾。
+                    Bg.run("phone-mic-stop") { stopPhoneMic() }
+                },
+            )
+        // 先置录制态再起采：AmcarMicWriter.offer 只收 recording=true 的帧，
+        // 顺序反过来会白丢开头几十毫秒（20ms/帧）。
+        writer.record(true)
+        if (!capture.start()) {
+            capture.close()
+            writer.record(false)
+            return
+        }
+        phoneMic = capture
+        appendLog("CAR-MIC: ✓ 手机麦克风已接入 CarLife 9242（0x58001）")
+    }
+
+    private fun stopPhoneMic() {
+        val capture = phoneMic ?: return
+        phoneMic = null
+        capture.close()
+        carMicWriter?.record(false)
+        appendLog("CAR-MIC: 结束识别——关闭手机麦克风")
+    }
+
     /** 会话退役时一并收掉 AMcar 车机麦桥；开关关着时全部是空操作。 */
     private fun closeAmcarMicBridge() {
+        stopPhoneMic()
         val receiver = carMicGate.cancel()
         carMicWriter?.close()
         carMicWriter = null
