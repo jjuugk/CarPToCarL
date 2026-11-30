@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import io.github.shaonialife.carptocar.EXTRA_CAR_APPROACH
 import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
@@ -171,7 +172,7 @@ class CarPlayService : Service() {
                     val seconds = frozen / 1_000
                     val stalled = freezeWatch.stallMillis(frozen) / 1_000
                     SessionController.appendLog(
-                        "PROC: 进程被系统冻结 ${seconds} 秒（心跳中断 ${stalled}s）——" +
+                        "PROC: 进程被系统冻结 $seconds 秒（心跳中断 ${stalled}s）——" +
                             "冻结期间不发帧、不回 keepAlive，车机多半已按超时撤掉会话",
                     )
                     // 短暂迟到（< 10s）只记录不惊动：会话通常没受伤，重建反而多一次断链
@@ -404,13 +405,16 @@ class CarPlayService : Service() {
             // 旧通道留着只会在设置里多一条「静默」的重复项，删掉
             runCatching { manager.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
         }
-        // 点击通知 → 打开 App 主界面（此前缺 setContentIntent，点击无反应）
+        // 点击通知 → 打开 App 主界面，并带 EXTRA_CAR_APPROACH 重新武装自动连接。
+        // 2026-11-30：以前只开界面不重连——连接中服务被回收后，点残留通知只看到 IDLE
+        // 却不会重新发起连接，与「靠近通知兜底」的语义不一致。
         val contentIntent =
             PendingIntent.getActivity(
                 this,
                 0,
                 Intent(this, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    putExtra(EXTRA_CAR_APPROACH, true)
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )

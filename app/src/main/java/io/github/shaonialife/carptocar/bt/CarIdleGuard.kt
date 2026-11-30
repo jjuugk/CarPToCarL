@@ -28,8 +28,9 @@ import io.github.shaonialife.carptocar.util.DebugFileLog
  *
  * ## 为什么退出进程不会「杀死」静默检测
  *
- * 静默检测靠的是清单里静态注册的 [CarApproachReceiver]：系统在收到 `ACL_CONNECTED`
- * 时会为新进程拉起它，**不需要 App 预先在跑**。所以这里杀掉进程反而正合期待——
+ * 静默检测靠的是清单里静态注册的 [CarApproachReceiver]（ACL_CONNECTED）与
+ * [CarCompanionService]（系统伴生 presence）：系统投递时会为新进程拉起它们，
+ * **不需要 App 预先在跑**。所以这里杀掉进程反而正合期待——
  * 下次靠近车机时系统重新拉起进程 → 接收器 → 把界面带到前台 → 自动连接，
  * 整条闭环不受影响。反过来说，杀进程前**必须**把偏好复位（见 [shutdown]），
  * 否则新进程会带着旧的「刚手动断开过」抑制状态醒来，那次靠近就白唤醒了。
@@ -129,7 +130,7 @@ object CarIdleGuard {
      * @param killProcess true = 收尾后退出进程（静默检测不受影响，见类注释）
      * @param suppressAutoStart true = 置「刚断开过」抑制，避免车机仍连着时链路抖动
      *   立刻又把 App 拉起来（那会变成「断开 → 自动重连」的死循环）；车机真断开时
-     *   这个标记会由 [CarApproachReceiver] 自动清除，不影响下次靠近。
+     *   这个标记会由 [CarAclDisconnectReceiver] 自动清除，不影响下次靠近。
      */
     fun shutdown(
         context: Context,
