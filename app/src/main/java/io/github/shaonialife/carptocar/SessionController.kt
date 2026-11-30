@@ -642,7 +642,12 @@ object SessionController {
     private fun installAppStateBridge() {
         if (appStateBridgeInstalled) return
         appStateBridgeInstalled = true
-        CarLifeHijack.onVoiceSession = { active -> appStateReporter.onEngineVoice(active) }
+        CarLifeHijack.onVoiceSession = { active ->
+            appStateReporter.onEngineVoice(active)
+            // 状态机同步引擎 `MD_MODULE_STATUS` 的 VR 模块：VR=1 确认启动并续租，
+            // VR=0 视为语音会话结束（只清状态，不补发停止）。
+            voiceKey.onEngineVoice(active)
+        }
         CarLifeHijack.onSpeechAudio = { appStateReporter.onSpeechAudio() }
         // AMcar 车机麦桥：引擎 0x10024/0x10023 才会走到这里，默认无消费者时是空操作。
         CarLifeHijack.onCarMicRequest = { active -> onCarMicRequest(active) }
@@ -658,7 +663,7 @@ object SessionController {
      * 真实动作全部委托回本类已有函数，所以装配前后**行为等价**——
      * 变的只是入口：手写的三段式变成「按 [Capability] 路由」。
      *
-     * 已收口：媒体键（→ [consumeMediaKeyByCar]）、语音键（→ [sendVoiceHardKey]）、
+     * 已收口：媒体键（→ [consumeMediaKeyByCar]）、语音键（→ [sendVoiceHardKeyOnTouch]）、
      * 触摸（→ `CarLifeHijack.handleTouch`）、播放意图（→ [applyPlaybackIntent]）。
      * 共同点：上游状态机（`VoiceKeyRouter` 的边沿判定与 PTT 收尾、`TouchRouter` 的槽位分流、
      * `AudioIntent` 的周期登记）都留在原处，只把**判定完的动作**投出来，所以换入口不改时序。
@@ -687,7 +692,7 @@ object SessionController {
         ProtocolRegistry.register(
             CarLifeModule(
                 onMediaKey = ::consumeMediaKeyByCar,
-                onVoiceKey = { keycode, _ -> sendVoiceHardKey(keycode) },
+                onVoiceKey = { keycode, _ -> sendVoiceHardKeyOnTouch(keycode) },
                 onTouch = { down, x, y, slot -> CarLifeHijack.handleTouch(slot, x, y, down) },
             ),
         )
@@ -1748,12 +1753,15 @@ object SessionController {
      * 语音键硬键下发。由 [VoiceKeyRouter] 在判定出「起/停识别」后调用，
      * 已经在 `carlife-cmd` 队列线程上——这里不再切线程。
      *
+     * **通道（2026-11-30 按用户规格改动）**：`0x68008` 统一走 **touch 通道（9340）**，
+     * 不再走 command 通道（7240）。依据同旋钮：开源车机端用 `writeCarlifeTouchMessage`
+     * 发硬键，而 command 通道在这台车机上实测「写出成功、引擎零反应」。
+     *
      * 与 [dispatchMediaKey] 同一套互斥双路径：装配了协议门面就走 Registry 的
-     * FIRST_MATCH（`CarLifeModule.onVoiceKey` 委托回 [sendVoiceHardKey]），
+     * FIRST_MATCH（`CarLifeModule.onVoiceKey` 委托回 [sendVoiceHardKeyOnTouch]），
      * 未装配直接调本地函数；两路共用同一份实现，不会重复下发。
      *
-     * 日志里的「已送达 / 未送达」只在 [CarLifeHijack.sendVoiceKey] 返回 false 时才有信息量，
-     * 它表示「socket 写失败」，不是「引擎收到了」——语音控制（0x10066）同样没有回执，
+     * 日志里的「已入队 / 未入队」只表示是否写进 touch worker 队列，**不代表引擎已接受**；
      * 唯一的凭据是引擎自己回的 `65574 … 语音=1`（见 [CarLifeProtocol.Module]）。
      */
     private fun dispatchVoiceHardKey(keycode: Int) {
@@ -1765,16 +1773,37 @@ object SessionController {
                         Delivery.FIRST_MATCH,
                     ).handled
             } else {
-                sendVoiceHardKey(keycode)
+                sendVoiceHardKeyOnTouch(keycode)
             }
         appendLog(
-            "CARLIFE: 车机语音键 0x%02X → 0x68008".format(keycode) +
-                if (ok) " 已送达" else " 未送达（CarLife 未接管）",
+            "CARLIFE: 车机语音键 0x%02X → 0x68008 touch 通道".format(keycode) +
+                if (ok) " 已入队" else " 未入队（CarLife 未接管）",
         )
     }
 
-    /** 语音硬键的唯一实现：门面委托与未装配路径都落在这里。 */
-    private fun sendVoiceHardKey(keycode: Int): Boolean = CarLifeHijack.sendVoiceKey(keycode)
+    /** 语音硬键的唯一实现：门面委托与未装配路径都落在这里（touch 通道 9340）。 */
+    private fun sendVoiceHardKeyOnTouch(keycode: Int): Boolean =
+        CarLifeHijack.sendVoiceKeyOnTouch(keycode)
+
+    /**
+     * 800ms 兜底：`VR_START` 发完没等到引擎 `语音=1` 时补一条 `0x10066`。
+     *
+     * 与硬键分两条通道是有意的——硬键走 touch（9340），语音控制走 command（7240），
+     * 引擎对两条通道的处置不同，互补才能覆盖「硬键被引擎判无效」的历史问题
+     * （见 [CarLifeProtocol.HU_VOICE_CONTROL] 注释）。
+     */
+    private fun sendVoiceControlFallback() {
+        val ok =
+            CarLifeHijack.sendVoiceControl(
+                CarLifeProtocol.VoiceControl.START_COMMAND,
+                CarLifeProtocol.VoiceControl.START_OPT,
+            )
+        appendLog(
+            "CARLIFE: 语音键 800ms 兜底 0x10066 command=${CarLifeProtocol.VoiceControl.START_COMMAND}" +
+                " opt=${CarLifeProtocol.VoiceControl.START_OPT} " +
+                if (ok) "已送达（等引擎「语音=1」）" else "未送达——控制通道不可用",
+        )
+    }
 
     // ---- 旋钮原生硬键实验（默认关，见 KnobHardKeyOption）----
 
@@ -1842,18 +1871,23 @@ object SessionController {
         )
 
     /**
-     * 车机语音键 → CarLife 硬键（0x68008）的状态机（1.2.22）。
+     * 车机语音键 → CarLife 语音的状态机。
      *
-     * 实测这台车的语音键走 AirPlay 事件通道 `requestSiri`（siriAction=2 按下 / 3 松开），
-     * 不是 iAP2 `0x6802` 的 HID `0xCF`；两条通路都收进同一个 [VoiceKeyRouter]，
-     * 由它做边沿触发和「长按才补 VR_STOP」的收尾判定。这里只负责把动作搬去
-     * [carLifeCommandSender]，不占 iAP2 收帧线程。
+     * 入口两路：AirPlay 事件通道 `requestSiri`（`2`=按下 / `3`=松开，`1` 预热忽略），
+     * 以及 HID 消费页 `0xCF` 兜底；两路都收进同一个 [VoiceKeyRouter]。
+     *
+     * 2026-11-30 按用户规格：按下立即启动（不再等 500ms）、语音活跃时再按 = 关闭、
+     * 松手只在 1.5s～15s 的 PTT 区间才发停止；`0x68008` 走 touch 通道（9340），
+     * START 后 800ms 未见引擎 `语音=1` 再补 `0x10066`。
      */
     private val voiceKey =
         VoiceKeyRouter(
-            // AMcar 语义：500ms 长按确认、松手不补结束键、60s 租约补发；
             // 这里拿到的已经是「判定完的动作」（VR_START/VR_STOP 硬键码），只负责下发。
             send = { keycode -> carLifeCommandSender.execute { dispatchVoiceHardKey(keycode) } },
+            // 800ms 兜底：0x10066 走命令通道，和硬键分两条路。
+            sendVoiceControl = {
+                carLifeCommandSender.execute { sendVoiceControlFallback() }
+            },
             log = ::appendLog,
             onVoiceEnd = {
                 // 等助手回答播完再重建音频（不能松手就拆，否则回答被掐掉）。
@@ -7900,6 +7934,12 @@ object SessionController {
                                 val tunnel = client.runIapTunnel(sessionKey, setup.enabledFeatures)
                                 requireAttempt(attempt)
                                 tunnel?.onIapMessage = { frame ->
+                                    // iAP2 0x6803 STOP_HID：车机要求停 HID 上报。
+                                    // 只静默清按住态，**不当作松开**——那不是用户松手，
+                                    // 在这里补一条 VR_STOP 会把正在说的语音掐掉。
+                                    if (frame.messageId == Iap2MessageIds.STOP_HID) {
+                                        voiceKey.onStopHid()
+                                    }
                                     // 触摸证据采集：先全量记录，格式确认后接 TouchRouter
                                     if (frame.messageId != 0x0000) {
                                         val hex = frame.body.joinToString(" ") { "%02x".format(it) }

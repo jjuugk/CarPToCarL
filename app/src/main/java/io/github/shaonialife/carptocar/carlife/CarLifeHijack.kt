@@ -695,6 +695,22 @@ object CarLifeHijack {
         client?.sendHardKeyCode(keycode) ?: false
 
     /**
+     * 车机语音键 → `0x68008` 的 **touch 通道（9340）**版本（2026-11-30 起语音键默认走这条）。
+     *
+     * 与 [sendVoiceKey]（command 通道 7240）的区别同旋钮：[sendKnobHardKey] 的注释里
+     * 已定谳「0x68008 属 touch 类消息，走 command 通道写出成功但引擎不处理」。
+     */
+    fun sendVoiceKeyOnTouch(keycode: Int = CarLifeProtocol.HardKey.VR_START): Boolean =
+        client?.sendVoiceHardKeyOnTouch(keycode) ?: false
+
+    /**
+     * `0x10066 HU_VOICE_CONTROL`（命令通道）：发完 `VR_START` 800ms 内没等到引擎
+     * `语音=1` 时补一条启动指令，也是「硬键被引擎判无效」时的兜底。
+     */
+    fun sendVoiceControl(command: Int, opt: Int): Boolean =
+        client?.sendVoiceControl(command, opt) ?: false
+
+    /**
      * 旋钮硬键 → touch 通道（9340）。开源实证 0x68008 属 touch 类消息，
      * 之前走 command 通道 socket 写成功但引擎不处理，见
      * [CarLifeHuClient.sendKnobHardKeyOnTouch] 的定谳注释。仅旋钮 debug 用。

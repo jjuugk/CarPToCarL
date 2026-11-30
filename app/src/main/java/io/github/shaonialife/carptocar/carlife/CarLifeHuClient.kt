@@ -1678,6 +1678,30 @@ class CarLifeHuClient(
     }
 
     /**
+     * 语音键专用：把 `0x68008` 写进 **touch 通道（9340）**。
+     *
+     * 与旋钮的 [sendKnobHardKeyOnTouch] 共用同一条 carlife-touch worker（串行写出，
+     * 避免与触摸帧并发写坏帧），区别只在日志语义。
+     *
+     * 为什么语音也改走 touch（2026-11-30，按用户规格）：`0x68008` 属 touch 类消息，
+     * 开源车机端是 `writeCarlifeTouchMessage`；我们此前走 command 通道（7240），
+     * 实测「写出成功、引擎零反应」，正是「已送达却不动」的根因。
+     */
+    fun sendVoiceHardKeyOnTouch(keycode: Int): Boolean {
+        if (!running.get()) return false
+        val payload = CarLifeProtocol.carHardKeyCode(keycode)
+        val ok = enqueueRawTouch(CarLifeProtocol.TOUCH_CAR_HARD_KEY_CODE, payload)
+        log(
+            "CARLIFE: 语音键 0x%02X → 0x68008 touch 通道%s %s".format(
+                keycode,
+                if (ok) "入队成功" else "入队失败（未连接）",
+                focusSnapshot(),
+            ),
+        )
+        return ok
+    }
+
+    /**
      * 唤起 CarLife+ 语音（小度）：`MSG_CMD_HU_VOICE_CONTROL (0x10066)`。
      *
      * 与 [sendHardKeyCode] 的区别见 [CarLifeProtocol.HU_VOICE_CONTROL] 的注释：
