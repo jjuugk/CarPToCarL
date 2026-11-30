@@ -4036,6 +4036,13 @@ class AirPlayClient(
                 return null
             }
             val response = BinaryPlist.parse(body) as? Map<*, *> ?: error("Invalid microphone SETUP body")
+            // 诊断用（2026-11-30）：车机回 200 不等于真的开了采集。
+            // 响应里带 streamID 才算「已分配」；streams 为空/无 ID 时，
+            // 现象就是 200 + packets=0（车机只在协议层接受）。
+            log(
+                "CAR-MIC: SETUP 响应 keys=${response.keys} streams=" +
+                    ((response["streams"] as? List<*>)?.joinToString(" | ") ?: "无"),
+            )
             val stream =
                 (response["streams"] as? List<*>)
                     ?.filterIsInstance<Map<*, *>>()
