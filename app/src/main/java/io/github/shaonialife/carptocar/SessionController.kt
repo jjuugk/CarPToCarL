@@ -5157,9 +5157,15 @@ object SessionController {
         sharedSecret: ByteArray?,
         host: String?,
     ): Boolean {
+        // 共享密钥是**会话级**资源：除了音频输出（RTP 加密），AMcar 车机麦桥的输入流
+        // 密钥也从它派生（见 [onCarMicRequest]）。所以必须在任何早退之前保存——
+        // 2026-11-30 实车定谳：车机持有主音频时本函数在下面第一道门就返回，密钥没落下，
+        // 结果语音键能拉起助手（0x68008 0x21 → 语音=1），但 CAR-MIC 立刻报
+        // 「没有配对共享密钥」并停掉输入流，助手一个字都听不到。
+        if (sharedSecret != null) airplaySharedSecret = sharedSecret
         // 车机持有主音频（如原车收音机在播）时不抢：有播放意图时由 CarPlayResourceStreams 申请后再起流
         if (!client.phoneOwnsAudio) {
-            appendLog("AUDIO: 主音频由车机持有——等播放意图再申请")
+            appendLog("AUDIO: 主音频由车机持有——等播放意图再申请（共享密钥已留存，车机麦桥可用）")
             return false
         }
         if (sharedSecret == null) {
@@ -5168,8 +5174,6 @@ object SessionController {
             appendLog("AUDIO: 明文会话（未配对）无共享密钥——跳过音频通道")
             return false
         }
-        // AMcar 车机麦桥的输入流密钥也从这份共享密钥派生，会话级保存。
-        airplaySharedSecret = sharedSecret
         if (host == null) {
             appendLog("AUDIO: 无接收端可用地址，跳过音频通道")
             return false
