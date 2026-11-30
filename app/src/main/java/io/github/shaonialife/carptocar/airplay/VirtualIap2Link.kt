@@ -2,8 +2,9 @@ package io.github.shaonialife.carptocar.airplay
 
 import android.content.Context
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
-import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
+import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
+import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkTransfer
 import io.github.shaonialife.carptocar.iap2.Iap2CapabilityReport
 import io.github.shaonialife.carptocar.iap2.Iap2Csm
@@ -13,12 +14,15 @@ import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance
 import io.github.shaonialife.carptocar.iap2.Iap2SubscriptionReplies
 import io.github.shaonialife.carptocar.iap2.MfiLengthMemory
+import io.github.shaonialife.carptocar.iap2.NowPlayingFireAndForgetOption
 import io.github.shaonialife.carptocar.iap2.NmeaLocation
 import io.github.shaonialife.carptocar.input.ConsumerKeys
 import io.github.shaonialife.carptocar.util.SessionTrace
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 事件通道上的虚拟 iAP2 链路（AirPlay 会话之上的「WiFi 隧道」），一条实现服务三种形态：
@@ -85,6 +89,46 @@ class VirtualIap2Link(
     private val deviceUuidProvider: (() -> String?)? = null,
 ) {
     private val lock = Any()
+
+    /**
+     * D1：宿主回调不在持 [lock] 时执行。
+     *
+     * provider 在进入锁之前取快照；媒体键/定位等回调先入队，出锁后由
+     * [flushHostActions] 派发。这样交互只发生在「锁外 → 锁内」单方向，
+     * 不会再出现持锁回调宿主、宿主再拿 `SessionController` 的 `@Synchronized` 锁的锁序反转。
+     */
+    private val pendingHostActions = ArrayDeque<() -> Unit>()
+    private var snapshotNowPlaying: CarPlayNowPlaying? = null
+    private var snapshotOverride: CarPlayNowPlaying? = null
+    private var snapshotCallState: Int = IAP2_CALL_STATE_NONE
+    private var snapshotArtworkId: Int = 0
+    private var snapshotArtworkBytes: ByteArray? = null
+
+    /** 在拿 [lock] 之前调用：provider 全部在这里读，锁内只读快照。 */
+    private fun refreshHostSnapshots() {
+        val override = runCatching { nowPlayingOverride?.invoke() }.getOrNull()
+        val main = runCatching { nowPlayingProvider?.invoke() }.getOrNull()
+        snapshotOverride = override
+        snapshotNowPlaying = main
+        snapshotCallState =
+            runCatching { callStateProvider?.invoke() ?: IAP2_CALL_STATE_NONE }
+                .getOrDefault(IAP2_CALL_STATE_NONE)
+                .coerceIn(IAP2_CALL_STATE_NONE, IAP2_CALL_STATE_ACTIVE)
+        val id = override?.artworkId ?: main?.artworkId
+        snapshotArtworkId = id ?: 0
+        snapshotArtworkBytes = if (id != null) runCatching { artworkProvider?.invoke(id) }.getOrNull() else null
+    }
+
+    /** 在释放 [lock] 之后调用：把锁内收集到的宿主回调派发出去。 */
+    private fun flushHostActions() {
+        while (true) {
+            val action =
+                synchronized(lock) {
+                    if (pendingHostActions.isEmpty()) null else pendingHostActions.removeFirst()
+                } ?: return
+            runCatching { action() }
+        }
+    }
 
     /** 链路周期：重启或关闭后，排队中的旧周期控制通道发送与应答一律丢弃。 */
     @Volatile
@@ -164,16 +208,48 @@ class VirtualIap2Link(
     private var artworkDeliveredId = 0
 
     /**
+     * 车机主动 CANCEL 过的封面 id：此后的 0x5001 不再宣告该编号。
+     *
+     * 按 id 记账而不是全局关掉封面：这一张车机不要了，下一首的新 id 照常可传。
+     */
+    private val cancelledArtworkIds = mutableSetOf<Int>()
+
+    /**
      * `SETUP` 发出的时刻（[nowMillis] 时钟）；0 = 当前没有待确认的传输。
      *
      * 用途：车机**既不 START 也不 FAILURE** 时（奥迪 MIB3 就是这样），必须有个兜底判断，
-     * 否则每一帧 0x5001 都在替它挂一张永远不来的图（见
-     * [io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport]）。
+     * 否则每一帧 0x5001 都在替它挂一张永远不来的图。超时只作废当前 id，不再全局拉黑。
      */
     private var artworkSetupAtMs = 0L
 
+    /**
+     * 传输开始时刻（`FT_START` 到达时重置），用于总超时。
+     *
+     * 旧实现只有 `artworkSetupAtMs`，收到 START 就清零，于是 SUCCESS 永远不来时
+     * 没有任何兜底——分块发完就再没人管这张图（2026-11-28 深审）。
+     */
+    private var artworkTotalStartedAtMs = 0L
+
     /** 「接收方发起」形态下已记过一行「还在等车机要图」，别每拍刷屏。 */
     private var artworkWaitLogged = false
+
+    // ---- 封面协议 v2（默认关，见 ArtworkProtocolOption） ----
+    /** 15ms 分片泵的当前任务；只在 v2 开关下非空。 */
+    private var activeArtworkPump: ArtworkPump? = null
+    private var artworkPumpThread: Thread? = null
+    private var artworkPaused = false
+    private var artworkHeartbeatAtMs = 0L
+    private var lastArtworkHash: Pair<Int, String>? = null
+
+    private class ArtworkPump(
+        val id: Int,
+        val session: Int,
+        val chunks: List<ByteArray>,
+    ) {
+        val cancelled = AtomicBoolean(false)
+        var index: Int = 0
+        var paused: Boolean = false
+    }
 
     /**
      * 事件通道链路模式（2026-10-20 Honda HFT 实测新增）。
@@ -295,11 +371,13 @@ class VirtualIap2Link(
                             } catch (_: InterruptedException) {
                                 return@Thread
                             }
+                            refreshHostSnapshots()
                             synchronized(lock) {
                                 if (linkClosed) return@Thread
                                 engine.advanceTime(nowMillis())
                                 drainLocked()
                             }
+                            flushHostActions()
                         }
                     } finally {
                         synchronized(lock) {
@@ -330,6 +408,7 @@ class VirtualIap2Link(
         val pacer =
             synchronized(lock) {
                 pendingDeferredArmAtMs = null
+                cancelArtworkPumpLocked()
                 if (wasOpen && !alive()) {
                     resetMfiLocked(interrupted = true)
                 }
@@ -439,6 +518,7 @@ class VirtualIap2Link(
         quiet: Boolean = false,
         lyricOnly: Boolean = false,
     ): Boolean {
+        refreshHostSnapshots()
         synchronized(lock) {
             if (!mfiFinished || (!mib3Identified && !tunnelIdentified)) return false
             if (!nowPlayingSubscribed &&
@@ -564,9 +644,8 @@ class VirtualIap2Link(
     }
 
     /** 当前通话状态（provider 缺省或越界一律回「无通话」，绝不发未知值给车机）。 */
-    private fun currentCallState(): Int =
-        (callStateProvider?.invoke() ?: IAP2_CALL_STATE_NONE)
-            .coerceIn(IAP2_CALL_STATE_NONE, IAP2_CALL_STATE_ACTIVE)
+    /** 锁内只读锁外快照；provider 调用见 [refreshHostSnapshots]。 */
+    private fun currentCallState(): Int = snapshotCallState
 
     /** 发一条 0x4155（订阅应答与主动补推共用，保证两条路径的参数形态完全一致）。 */
     private fun sendCallStateLocked(state: Int) {
@@ -619,7 +698,10 @@ class VirtualIap2Link(
             artworkPendingId = 0
             artworkPendingBytes = null
             artworkDeliveredId = 0
+            cancelledArtworkIds.clear()
+            cancelArtworkPumpLocked()
             artworkSetupAtMs = 0L
+            artworkTotalStartedAtMs = 0L
             nowPlayingSubscribed = false
             nowPlayingOverrideSubscribed = false
             callStateSubscribed = false
@@ -675,11 +757,36 @@ class VirtualIap2Link(
         bytes: ByteArray,
         isCurrentEpoch: (() -> Boolean)? = null,
     ) {
+        refreshHostSnapshots()
         synchronized(lock) {
             if (linkClosed || isCurrentEpoch?.invoke() == false) return
             ensurePacerLocked()
             if (!started && bytes.isNotEmpty() && tunnelWriter() == null && controlChannelEnabled()) {
                 begin()
+            }
+            // A5（增强开关）：裸 0x4040 CSM 隧道形态——链路引擎只认 FF5A/FF55，
+            // 喂进去会被逐字节丢弃。旁路到 CSM 解析器，同时关闭封面传输：
+            // 这种形态没有协商出 File Transfer Session，宣告编号只会让车机一直等图。
+            if (AirPlayTransportOption.enhanced &&
+                bytes.size >= 2 &&
+                bytes[0] == 0x40.toByte() &&
+                bytes[1] == 0x40.toByte()
+            ) {
+                Iap2ArtworkSupport.markUnsupported("裸 0x4040 CSM 隧道形态，无文件传输会话")
+                val pending = artworkPendingId
+                if (pending != 0) {
+                    engine.dropArtworkTransfer(pending)
+                    cancelArtworkPumpLocked()
+                    artworkPendingId = 0
+                    artworkPendingBytes = null
+                    artworkSetupAtMs = 0L
+                    artworkTotalStartedAtMs = 0L
+                }
+                log("IAPLINK: 检测到裸 0x4040 CSM 隧道——旁路链路层，封面传输已关闭")
+                handleFrameLocked(bytes)
+                drainLocked()
+                // D1：只退出锁块，宿主回调交给锁外的 flushHostActions() 派发
+                return@synchronized
             }
             // type-130 隧道存在时切换「回显先行」协商语义（对端引擎硬性期望）
             engine.echoFirst = tunnelWriter() != null
@@ -694,6 +801,7 @@ class VirtualIap2Link(
             }
             drainLocked()
         }
+        flushHostActions()
     }
 
     /**
@@ -746,7 +854,22 @@ class VirtualIap2Link(
 
                 is Iap2LinkEngine.Event.Dead -> {
                     resetMfiLocked(interrupted = true)
-                    log("IAPLINK: 虚拟链路终止 - ${event.reason ?: "EOF"}")
+                    // RST / 链路终止：引擎已清队列与 ACK 账本，这里同步清封面槽，
+                    // 不等下一次 DETECT 重同步（否则残留 artworkPendingId 会挡住新歌）。
+                    val pendingId = artworkPendingId
+                    if (pendingId != 0) {
+                        engine.dropArtworkTransfer(pendingId)
+                        cancelArtworkPumpLocked()
+                        artworkPendingId = 0
+                        artworkPendingBytes = null
+                        artworkSetupAtMs = 0L
+                        artworkTotalStartedAtMs = 0L
+                        artworkWaitLogged = false
+                    }
+                    cancelledArtworkIds.clear()
+                    artworkDeliveredId = 0
+                    lastPushedNowPlayingKey = null
+                    log("IAPLINK: 虚拟链路终止 - ${event.reason ?: "EOF"}（封面状态已清）")
                     return
                 }
             }
@@ -767,6 +890,7 @@ class VirtualIap2Link(
         checkArtworkTimeoutLocked()
         // 订阅后的歌名补推要赶在同一次 flush 出去，否则要白等下一拍
         maybePollNowPlayingLocked()
+        maybeSendArtworkHeartbeatLocked()
         // 导航引导是事件驱动的，挂在节拍上只为兜底：订阅先于诱导时的 0x5202 补发
         maybePushRouteGuidanceLocked()
         flushOutputLocked()
@@ -794,52 +918,128 @@ class VirtualIap2Link(
     }
 
     /**
-     * 封面 `SETUP` 静默超时：车机既不 `START` 也不 `FAILURE` 时，认定它不取封面。
+     * 封面传输双超时看门狗（200ms 节拍驱动）。
      *
-     * 2026-11-15 奥迪 MIB3（`Audi_MMI_3232` / `AUDI 4930`）实测：`0x5001` 带封面编号、
-     * `SETUP` 也发了，车机 19 次一条回应都没有。这种「沉默」比拒收更坏——每一帧 0x5001
-     * 都替它挂上一张永远不会到的图，媒体卡看着像一直在等封面。所以超时后记进
-     * [Iap2ArtworkSupport]，此后 `0x5001` 不再声明编号（宁可不放封面）。
+     * - **空闲超时** [ARTWORK_IDLE_TIMEOUT_MILLIS]：`SETUP` 发出后迟迟没有 `START`。
+     * - **总超时** [ARTWORK_TOTAL_TIMEOUT_MILLIS]：`FT_START` 之后迟迟没有 `SUCCESS`。
+     *   旧实现收到 START 就把 `artworkSetupAtMs` 清零，之后再无兜底，这一条是新增的。
      *
-     * 只判**一次**：标记成功后 [session][io.github.shaonialife.carptocar.SessionController]
-     * 就不再传编号进来，这里自然也不会再挂待确认状态。
+     * 两者都只作废**当前 id**（写进 [cancelledArtworkIds]，后续 0x5001 不再宣告），
+     * 不再走 `Iap2ArtworkSupport.markUnsupported()` 的进程级全局拉黑——同一台车机
+     * 下一首歌的新 id 必须照常可传（2026-11-28 深审结论）。
+     *
+     * 接收端主导形态（奥迪）停在 `AWAIT_START` 时豁免两条超时：真 iPhone 抓包里
+     * 32.6s 宣告、49.2s 才传完（`iphone-ref-1015` §3.4），判死比慢一拍更糟。
      */
     private fun checkArtworkTimeoutLocked() {
         val id = artworkPendingId
-        if (id == 0 || artworkSetupAtMs == 0L) return
-        val waited = nowMillis() - artworkSetupAtMs
-        if (waited < ARTWORK_START_TIMEOUT_MILLIS) return
-        if (!engine.peerDeclaresFileTransfer) {
-            // 接收方发起形态（奥迪）：车机什么时候来要图不由我们决定——真 iPhone 抓包里
-            // 32.6s 宣告、49.2s 才传完（`iphone-ref-1015` §3.4），中间隔着十几秒。
-            // 所以这里**不清待发槽、不判「这车不取封面」**，只记一次「还在等」：
-            // 判死会让整轮都不再声明编号，比慢一拍更糟。
-            if (!artworkWaitLogged) {
-                artworkWaitLogged = true
-                log(
-                    "IAPLINK: 封面 id=$id 已等 ${waited}ms，车机还没在会话 ${engine.artworkSessionId} " +
-                        "上要图——继续等（不判不支持）",
-                )
+        if (id == 0) return
+        val now = nowMillis()
+        val idleStart = artworkSetupAtMs
+        if (idleStart != 0L && now - idleStart >= ARTWORK_IDLE_TIMEOUT_MILLIS) {
+            if (!engine.peerDeclaresFileTransfer) {
+                if (!artworkWaitLogged) {
+                    artworkWaitLogged = true
+                    log(
+                        "IAPLINK: 封面 id=$id 已等 ${now - idleStart}ms，车机还没在会话 ${engine.artworkSessionId} " +
+                            "上要图——继续等（接收端主导形态豁免超时）",
+                    )
+                }
+                return
             }
+            failArtworkTransferLocked(id, "SETUP 后 ${now - idleStart}ms 没有 START")
             return
         }
+        val totalStart = artworkTotalStartedAtMs
+        if (totalStart != 0L && now - totalStart >= ARTWORK_TOTAL_TIMEOUT_MILLIS) {
+            failArtworkTransferLocked(id, "START 后 ${now - totalStart}ms 没有 SUCCESS")
+        }
+    }
+
+    /** 失败收尾：只作废这一张，撤回链路队列，后续新 id 不受影响。 */
+    private fun failArtworkTransferLocked(id: Int, reason: String) {
+        engine.dropArtworkTransfer(id)
+        cancelArtworkPumpLocked()
+        cancelledArtworkIds.add(id)
+        artworkDeliveredId = id
         artworkPendingId = 0
         artworkPendingBytes = null
         artworkSetupAtMs = 0L
-        // 标成「已处理」，避免同一张图在收尾时又被重排一次 SETUP
-        artworkDeliveredId = id
+        artworkTotalStartedAtMs = 0L
+        artworkWaitLogged = false
+        lastPushedNowPlayingKey = null
         if (artworkPendingIsNavigation) {
             navigationArtworkUnavailable = true
-            log("IAPLINK: 导航封面未收到 START，本链路改用文字指引")
-            return
-        }
-        if (Iap2ArtworkSupport.markUnsupported("封面 SETUP id=$id 等了 ${waited}ms 没有 START")) {
-            log(
-                "IAPLINK: 车机不取封面（id=$id 的 SETUP 等了 ${waited}ms 没有 START）" +
-                    "——此后 0x5001 不再声明封面编号，歌名/歌词照推",
-            )
+            log("IAPLINK: 导航封面失败（$reason）——本链路改用文字指引")
+        } else {
+            log("IAPLINK: 封面 id=$id 失败（$reason）——只作废这一张，后续新 id 照常传")
         }
     }
+
+    /** 作废当前分片泵（切歌 / CANCEL / SUCCESS / FAILURE / 超时 / 链路重置）。 */
+    private fun cancelArtworkPumpLocked() {
+        activeArtworkPump?.cancelled?.set(true)
+        activeArtworkPump = null
+        artworkPaused = false
+    }
+
+    /** 15ms 分片泵：每次只在锁内做「取一片 + 入队」，sleep 在锁外，避免持锁等待。 */
+    private fun runArtworkPump() {
+        while (!linkClosed) {
+            val pump = synchronized(lock) { activeArtworkPump }
+            if (pump == null || pump.cancelled.get()) {
+                Thread.sleep(15)
+                continue
+            }
+            if (pump.paused) {
+                Thread.sleep(15)
+                continue
+            }
+            var windowHeld = false
+            synchronized(lock) {
+                if (activeArtworkPump !== pump || pump.cancelled.get()) return@synchronized
+                // 窗口满时退避 5ms，把控制帧（媒体键/0x5001）让出去；sleep 必须在锁外
+                if (!engine.canSendFileNow()) {
+                    windowHeld = true
+                    return@synchronized
+                }
+                if (pump.index < pump.chunks.size) {
+                    val chunk = pump.chunks[pump.index++]
+                    engine.sendOnSession(
+                        chunk,
+                        pump.session,
+                        nowMillis(),
+                        awaitAck = false,
+                        retransmitLimit = ARTWORK_RETRANSMIT_LIMIT,
+                        dropWhenExhausted = true,
+                    )
+                }
+            }
+            Thread.sleep(if (windowHeld) 5L else 15L)
+        }
+    }
+
+    private fun ensureArtworkPumpLocked() {
+        if (artworkPumpThread != null) return
+        val thread =
+            Thread({ runArtworkPump() }, "iap-art-pump").apply { isDaemon = true }
+        artworkPumpThread = thread
+        thread.start()
+    }
+
+    /** 450ms 进度心跳：只发 playback 组，绝不带封面编号（v2 开关下才启用）。 */
+    private fun maybeSendArtworkHeartbeatLocked() {
+        if (!ArtworkProtocolOption.enabled || !nowPlayingSubscribed) return
+        if (!mib3Identified && !tunnelIdentified) return
+        val np = displayNowPlaying() ?: return
+        val now = nowMillis()
+        if (artworkHeartbeatAtMs != 0L && now - artworkHeartbeatAtMs < ARTWORK_HEARTBEAT_MILLIS) return
+        artworkHeartbeatAtMs = now
+        sendRawCsmLocked(Iap2NowPlaying.encodeHeartbeat(np))
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     /**
      * 下一档 MFi 挑战（顺序=按车机记忆重排；冷启动基线 RSA 证书 20B 优先——Frida 真机值，ECDSA 证书 32B 优先）。
@@ -963,10 +1163,14 @@ class VirtualIap2Link(
         // 必须在写进引擎 backlog **之前**判：MIB3 突发里的 0xFFF0 就是走这条出口，
         // 车机没声明可收时要整帧丢掉，不能只丢日志。
         if (messageId >= 0 && !AccessoryDeclaration.noteSend(messageId, "tunnel", log)) return
-        val ok = engine.sendControl(frame, nowMillis())
+        // 0x5001 的 ACK 策略由开关决定：关=现状（占窗口），开=发后不管（注释一直声称的行为）
+        val fireAndForget =
+            messageId == Iap2MessageIds.NOW_PLAYING_UPDATE && NowPlayingFireAndForgetOption.enabled
+        val ok = engine.sendControl(frame, nowMillis(), awaitAck = !fireAndForget)
         log(
             "IAPLINK: 隧道 tx 0x${messageId.toString(16)} " +
-                "(${Iap2MessageIds.nameOf(messageId)}) ${frame.size}B raw ok=$ok",
+                "(${Iap2MessageIds.nameOf(messageId)}) ${frame.size}B raw ok=$ok" +
+                if (fireAndForget) "（发后不管）" else "",
         )
         if (messageId >= 0) {
             SessionTrace.csm(
@@ -1264,9 +1468,23 @@ class VirtualIap2Link(
             }
 
             Iap2MessageIds.STOP_NOW_PLAYING_UPDATES -> {
-                // 保持上游音乐路径的订阅行为，只停止额外的导航覆盖。
+                // 退订必须同时停上报与停传输。旧实现只关导航覆盖层、不清 nowPlayingSubscribed，
+                // 于是 1.5s 轮询还会继续推 0x5001，车机已经不看了却仍收到封面编号。
+                nowPlayingSubscribed = false
                 nowPlayingOverrideSubscribed = false
                 lyricStage = null
+                val pending = artworkPendingId
+                if (pending != 0) {
+                    engine.dropArtworkTransfer(pending)
+                    cancelArtworkPumpLocked()
+                    artworkPendingId = 0
+                    artworkPendingBytes = null
+                    artworkSetupAtMs = 0L
+                    artworkTotalStartedAtMs = 0L
+                    artworkWaitLogged = false
+                    lastPushedNowPlayingKey = null
+                    log("IAPLINK: 0x5002 退订——取消在途封面 id=$pending，停止 0x5001 补推")
+                }
             }
 
             ids.START_HID -> {
@@ -1330,7 +1548,9 @@ class VirtualIap2Link(
                             " 原始=" + frame.body.joinToString(" ") { "%02x".format(it) }.take(80),
                     )
                 }
-                if (sentences.isNotEmpty()) onLocationSamples?.invoke(sentences)
+                if (sentences.isNotEmpty()) {
+                    pendingHostActions.add { onLocationSamples?.invoke(sentences) }
+                }
             }
 
             else -> {
@@ -1384,7 +1604,9 @@ class VirtualIap2Link(
             hidHoldStartedAtMs = 0L
             // 真松手才回调（按住期间的重复报告不会走到这里）。只对「刚才有按键」
             // 的那一次给事件，避免车机空闲时持续推 0x00 把上层刷爆。
-            if (released.isNotEmpty()) onHidKeysReleased?.invoke(released)
+            if (released.isNotEmpty()) {
+                pendingHostActions.add { onHidKeysReleased?.invoke(released) }
+            }
             return
         }
         val fresh = usages.filter { it !in lastHidUsages }
@@ -1403,7 +1625,9 @@ class VirtualIap2Link(
                 "IAPLINK: 车机媒体键 ${ConsumerKeys.nameOf(usage)}(0x%02x) → keyCode=".format(usage) +
                     (if (keyCode != 0) "$keyCode 已注入" else "无对应 Android 键（忽略）"),
             )
-            if (keyCode != 0) onMediaKey?.invoke(keyCode)
+            if (keyCode != 0) {
+                pendingHostActions.add { onMediaKey?.invoke(keyCode) }
+            }
         }
     }
 
@@ -1471,9 +1695,10 @@ class VirtualIap2Link(
     private fun buildNowPlayingUpdate(np: CarPlayNowPlaying): ByteArray =
         Iap2NowPlaying.encode(np, requestedNowPlayingFields.takeIf { it.isNotEmpty() })
 
+    /** 锁内只读锁外快照；provider 调用见 [refreshHostSnapshots]。 */
     private fun displayNowPlaying(): CarPlayNowPlaying? {
-        val overlay = if (nowPlayingOverrideSubscribed) nowPlayingOverride?.invoke() else null
-        if (overlay == null) return nowPlayingProvider?.invoke()
+        val overlay = if (nowPlayingOverrideSubscribed) snapshotOverride else null
+        if (overlay == null) return snapshotNowPlaying
         return if (overlay.navigationArtwork && navigationArtworkUnavailable) {
             overlay.copy(artworkId = null)
         } else {
@@ -1558,7 +1783,14 @@ class VirtualIap2Link(
         np: CarPlayNowPlaying,
         onlyIfChanged: Boolean = false,
     ): Boolean {
-        val (display, stage) = stagedNowPlaying(np, nowMillis())
+        // 车机 CANCEL 过的封面不能再宣告：否则它按编号等一张永远不会来的图。
+        val source =
+            if (np.artworkId != null && np.artworkId in cancelledArtworkIds) {
+                np.copy(artworkId = null)
+            } else {
+                np
+            }
+        val (display, stage) = stagedNowPlaying(source, nowMillis())
         val key = nowPlayingKey(display)
         if (onlyIfChanged && key == lastPushedNowPlayingKey) {
             if (stage != null) lyricStage = stage
@@ -1567,7 +1799,7 @@ class VirtualIap2Link(
         sendRawCsmLocked(buildNowPlayingUpdate(display))
         if (stage != null) lyricStage = stage
         lastPushedNowPlayingKey = key
-        val id = np.artworkId ?: return true
+        val id = display.artworkId ?: return true
         if (id == artworkDeliveredId || id == artworkPendingId) return true
         startArtworkTransferLocked(id, np.navigationArtwork)
         return true
@@ -1593,7 +1825,9 @@ class VirtualIap2Link(
             log("IAPLINK: 封面 id=$id 想传但链路未就绪（${engine.state}）——本轮跳过")
             return
         }
-        val bytes = artworkProvider?.invoke(id)
+        // 锁外快照；id 与字节在 refreshHostSnapshots() 里成对读取，避免持锁回调宿主
+        val bytes =
+            if (snapshotArtworkId == id) snapshotArtworkBytes else null
         if (bytes == null || bytes.isEmpty()) {
             log("IAPLINK: 封面 id=$id 无字节 —— 只发 0x5001 的编号，不发起传输")
             return
@@ -1602,21 +1836,41 @@ class VirtualIap2Link(
             log("IAPLINK: 封面 id=$id 过大（${bytes.size}B > 16MB）——跳过")
             return
         }
+        if (ArtworkProtocolOption.enabled) {
+            val hash = sha256Hex(bytes)
+            if (lastArtworkHash?.first == id && lastArtworkHash?.second == hash) {
+                log("IAPLINK: 封面 id=$id 字节未变（SHA-256 相同）——跳过重复传输")
+                return
+            }
+            lastArtworkHash = id to hash
+            cancelArtworkPumpLocked()
+        }
         val previousId = artworkPendingId
         val session = engine.artworkSessionId
-        if (previousId != 0 && previousId != id && artworkPendingBytes != null && engine.peerDeclaresFileTransfer) {
-            engine.sendOnSession(
-                byteArrayOf(previousId.toByte(), Iap2ArtworkTransfer.CMD_CANCEL.toByte()),
-                session,
-                nowMillis(),
-                awaitAck = false,
-            )
-            log("IAPLINK: 封面传输 CANCEL id=$previousId 会话=$session（已被新封面 id=$id 取代）")
+        if (previousId != 0 && previousId != id && artworkPendingBytes != null) {
+            // 先把旧 id 尚未发出的分块从 backlog/unacknowledged 撤掉，再排 CANCEL 帧。
+            // 顺序反过来就会让旧分片排在 CANCEL 前面照发——HYDRA 车机每收一块都再回一次
+            // CANCEL（2026-11-28 日志连回 8 次）。接收端主导模式（奥迪）不发 CANCEL
+            // 字节，但同样要撤本地队列，避免把上一首的图补发给已经切歌的车机。
+            engine.dropArtworkTransfer(previousId)
+            if (engine.peerDeclaresFileTransfer) {
+                val cancelQueued =
+                    engine.sendOnSession(
+                        byteArrayOf(previousId.toByte(), Iap2ArtworkTransfer.CMD_CANCEL.toByte()),
+                        session,
+                        nowMillis(),
+                        awaitAck = false,
+                    )
+                log("IAPLINK: 封面传输 CANCEL id=$previousId 会话=$session（已被新封面 id=$id 取代，已排队=$cancelQueued）")
+            } else {
+                log("IAPLINK: 封面 id=$previousId 被新封面 id=$id 取代——撤回本地分块（接收端主导模式不发 CANCEL）")
+            }
         }
         artworkPendingId = id
         artworkPendingIsNavigation = navigation
         artworkPendingBytes = bytes
         artworkSetupAtMs = nowMillis()
+        artworkTotalStartedAtMs = 0L
         artworkWaitLogged = false
         if (!engine.peerDeclaresFileTransfer) {
             log(
@@ -1641,6 +1895,31 @@ class VirtualIap2Link(
     /** 处理车机在文件传输会话上的应答：START → 发块；SUCCESS/FAILURE → 收尾。 */
     private fun handleFileTransferLocked(datagram: ByteArray) {
         val response = Iap2ArtworkTransfer.parseResponse(datagram) ?: return
+        // CANCEL 是双向命令：车机在 START 之后反悔时，必须立刻停发这一张的分块，
+        // 否则它每收到一块就再回一次 CANCEL（HYDRA 封面连回 8 次的根因）。
+        // 先于 id 校验处理：迟到的重复 CANCEL 也只记一行，不会误报「未知 id」。
+        if (response.isCancel) {
+            val id = response.transferId
+            val firstCancel = cancelledArtworkIds.add(id)
+            if (firstCancel) {
+                log("IAPLINK: 封面传输 id=$id 被车机 CANCEL——撤回剩余分块，本轮不再宣告该封面")
+                // 通知宿主清掉 artworkKey/artworkBytes/artworkId：否则同一张图会因为
+                // key/字节相同继续拿到这个已作废的 id，车机永久等一张不会再来的图。
+                // D1：入队锁外派发，避免持 lock 回调宿主再拿 SessionController 的锁。
+                pendingHostActions.add { onArtworkCancelled?.invoke(id) }
+            }
+            engine.dropArtworkTransfer(id)
+            cancelArtworkPumpLocked()
+            if (artworkPendingId == id) {
+                artworkPendingId = 0
+                artworkPendingBytes = null
+                artworkSetupAtMs = 0L
+                artworkTotalStartedAtMs = 0L
+                artworkWaitLogged = false
+                lastPushedNowPlayingKey = null
+            }
+            return
+        }
         if (response.transferId != artworkPendingId) {
             log(
                 "IAPLINK: 封面传输收到未知 id=${response.transferId}" +
@@ -1650,8 +1929,9 @@ class VirtualIap2Link(
         }
         when {
             response.isStart -> {
-                // 车机答应了：这条「它收不收封面」的记忆就没意义了，超时判定同步撤掉
+                // 车机答应了：idle 判定结束，总超时从这一刻重新起算
                 artworkSetupAtMs = 0L
+                artworkTotalStartedAtMs = nowMillis()
                 val bytes = artworkPendingBytes
                 if (bytes == null) {
                     // 编号是我们宣告的、车机也来要了，但本地已经没有这张图的字节
@@ -1660,6 +1940,51 @@ class VirtualIap2Link(
                     return
                 }
                 val session = engine.artworkSessionId
+                // 规范 §4.4：chunkLimit<=0（异常小 MTU）必须立即中止，不能让分片泵
+                // 陷入 offset 不前进的死循环。两条路径都做同一道防御。
+                val rawChunkLimit =
+                    if (ArtworkProtocolOption.enabled) {
+                        minOf(ARTWORK_V2_CHUNK_LIMIT, engine.maxFilePayload() - 2)
+                    } else {
+                        engine.maxFilePayload() - 2
+                    }
+                if (rawChunkLimit <= 0) {
+                    val id = response.transferId
+                    cancelledArtworkIds.add(id)
+                    engine.dropArtworkTransfer(id)
+                    cancelArtworkPumpLocked()
+                    artworkPendingId = 0
+                    artworkPendingBytes = null
+                    artworkSetupAtMs = 0L
+                    artworkTotalStartedAtMs = 0L
+                    engine.sendOnSession(
+                        byteArrayOf(id.toByte(), Iap2ArtworkTransfer.CMD_CANCEL.toByte()),
+                        session,
+                        nowMillis(),
+                        awaitAck = false,
+                    )
+                    log("IAPLINK: 封面 id=$id 的 MTU 只够 ${rawChunkLimit + 2}B——安全中止并回 FT_CANCEL")
+                    return
+                }
+                if (ArtworkProtocolOption.enabled) {
+                    val existing = activeArtworkPump
+                    if (existing != null && existing.id == response.transferId && existing.paused) {
+                        // FT_PAUSE 之后的 FT_START：从原 offset 续传，不重排已发分块
+                        existing.paused = false
+                        log("IAPLINK: 封面 id=${response.transferId} 从 offset=${existing.index} 续传")
+                        return
+                    }
+                    val chunkLimit = minOf(ARTWORK_V2_CHUNK_LIMIT, rawChunkLimit)
+                    val chunks = Iap2ArtworkTransfer.chunks(response.transferId, bytes, chunkLimit)
+                    activeArtworkPump?.cancelled?.set(true)
+                    activeArtworkPump = ArtworkPump(response.transferId, session, chunks)
+                    ensureArtworkPumpLocked()
+                    log(
+                        "IAPLINK: 封面传输 START id=${response.transferId} 会话=$session → " +
+                            "v2 分片泵 ${chunks.size} 块 / 每块 ≤$chunkLimit B",
+                    )
+                    return
+                }
                 val chunks = Iap2ArtworkTransfer.chunks(response.transferId, bytes)
                 var queuedChunks = 0
                 var queuedBytes = 0
@@ -1686,19 +2011,43 @@ class VirtualIap2Link(
 
             response.isSuccess -> {
                 log("IAPLINK: 封面传输 SUCCESS id=${response.transferId}（车机已收图）")
+                cancelArtworkPumpLocked()
                 artworkDeliveredId = artworkPendingId
                 artworkPendingId = 0
                 artworkPendingBytes = null
                 artworkSetupAtMs = 0L
+                artworkTotalStartedAtMs = 0L
+                if (ArtworkProtocolOption.enabled) {
+                    // v2：原样回发，完成握手闭环；老车机路径不发这一帧
+                    engine.sendOnSession(
+                        byteArrayOf(response.transferId.toByte(), Iap2ArtworkTransfer.CMD_SUCCESS.toByte()),
+                        engine.artworkSessionId,
+                        nowMillis(),
+                        awaitAck = false,
+                    )
+                    log("IAPLINK: 封面 id=${response.transferId} 回发 FT_SUCCESS（v2 握手闭环）")
+                }
             }
 
             response.isFailure -> {
                 // 车机拒收（格式不支持/超限/超时）。标记成「已处理」，避免同一张图无限重试。
                 log("IAPLINK: 封面传输 FAILURE id=${response.transferId}（车机拒收，本轮放弃）")
+                cancelArtworkPumpLocked()
                 artworkDeliveredId = artworkPendingId
                 artworkPendingId = 0
                 artworkPendingBytes = null
                 artworkSetupAtMs = 0L
+                artworkTotalStartedAtMs = 0L
+            }
+
+            response.isPause && ArtworkProtocolOption.enabled -> {
+                val pump = activeArtworkPump
+                if (pump != null && pump.id == response.transferId) {
+                    pump.paused = true
+                    log("IAPLINK: 封面 id=${response.transferId} 收到 FT_PAUSE——停在 offset=${pump.index} 等 START 续传")
+                } else {
+                    log("IAPLINK: 封面 id=${response.transferId} 收到 FT_PAUSE，但本地无对应分片泵——忽略")
+                }
             }
 
             else -> log("IAPLINK: 封面传输 id=${response.transferId} ${response.describe()}")
@@ -1787,6 +2136,20 @@ class VirtualIap2Link(
      */
     var onLocationSamples: ((List<String>) -> Unit)? = null
 
+    /**
+     * 封面传输被车机 CANCEL 时回调（入参 = 被取消的 transferId）。
+     *
+     * CANCEL 之后本链路会把该 id 记进 [cancelledArtworkIds]，后续 0x5001 不再宣告它；
+     * 但 **SessionController 侧的 `artworkKey/artworkBytes/artworkId` 不会变**，于是
+     * `ensureArtwork()` 因「key 相同 / 字节相同」继续返回这个已作废的旧 id，宿主去重
+     * 又把它当同一首歌不重推——车机就永久停在一张永远不会再来的封面上（2026-11-29
+     * 宝马 G38 实车日志：CANCEL id=7/9/1 后封面都不再显示）。
+     *
+     * 宿主收到本回调后应清掉那一侧的封面状态，让**同一张图分到新 id 重传**。
+     * 回调经 [pendingHostActions] 在锁外派发，不在持 [lock] 时回调宿主。
+     */
+    var onArtworkCancelled: ((Int) -> Unit)? = null
+
     /** 已收到的定位报文数（日志抽样用）。 */
     private var locationFrames = 0
 
@@ -1864,13 +2227,28 @@ class VirtualIap2Link(
         private const val ARTWORK_RETRANSMIT_LIMIT = 5
 
         /**
-         * 封面 `SETUP` 等 `START` 的最长时间（超过就认定这台车不取封面）。
+         * 封面 `SETUP` 等 `START` 的空闲超时。
          *
-         * 8 秒：够慢车机把文件传输会话排完（真机 START 一般 100ms 内），又足够短——
-         * 判早了只是这张图不显示，判晚了（一直等）则每帧 0x5001 都在替车机挂一张
+         * 5 秒：真机 START 一般 100ms 内；等待过久时每帧 0x5001 都在替车机挂一张
          * 永远不来的图，媒体卡一直像在等封面（2026-11-15 奥迪 MIB3 就是这样）。
+         * 旧值是 8s，且超时会全局关掉封面；现在只作废当前 id。
          */
-        internal const val ARTWORK_START_TIMEOUT_MILLIS = 8_000L
+        internal const val ARTWORK_IDLE_TIMEOUT_MILLIS = 5_000L
+
+        /** 旧名保留给既有测试引用；语义等同空闲超时。 */
+        internal const val ARTWORK_START_TIMEOUT_MILLIS = ARTWORK_IDLE_TIMEOUT_MILLIS
+
+        /**
+         * `FT_START` 之后等 `FT_SUCCESS` 的总超时。旧实现 START 一到就停表，
+         * SUCCESS 永远不来也没有任何兜底，这里补上。
+         */
+        internal const val ARTWORK_TOTAL_TIMEOUT_MILLIS = 30_000L
+
+        /** 封面协议 v2 的进度心跳周期（仅开关打开时生效）。 */
+        internal const val ARTWORK_HEARTBEAT_MILLIS = 450L
+
+        /** 封面协议 v2 的分片数据体上限（外部规范值）。 */
+        internal const val ARTWORK_V2_CHUNK_LIMIT = 1_800
 
         /**
          * 车机订阅 0x5000 后主动查歌名的周期。

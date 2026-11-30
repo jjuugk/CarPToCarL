@@ -28,8 +28,9 @@ import io.github.shaonialife.carptocar.util.DebugFileLog
  *
  * ## 为什么退出进程不会「杀死」静默检测
  *
- * 静默检测靠的是清单里静态注册的 [CarApproachReceiver]：系统在收到 `ACL_CONNECTED`
- * 时会为新进程拉起它，**不需要 App 预先在跑**。所以这里杀掉进程反而正合期待——
+ * 静默检测靠的是清单里静态注册的 [CarApproachReceiver]（ACL_CONNECTED）与
+ * [CarCompanionService]（系统伴生 presence）：系统投递时会为新进程拉起它们，
+ * **不需要 App 预先在跑**。所以这里杀掉进程反而正合期待——
  * 下次靠近车机时系统重新拉起进程 → 接收器 → 把界面带到前台 → 自动连接，
  * 整条闭环不受影响。反过来说，杀进程前**必须**把偏好复位（见 [shutdown]），
  * 否则新进程会带着旧的「刚手动断开过」抑制状态醒来，那次靠近就白唤醒了。
@@ -54,12 +55,19 @@ object CarIdleGuard {
      */
     private const val KILL_DELAY_MILLIS = 600L
 
+    /** 上一次「暂不退出」的判定，仅用于日志去重（复查每 10/30 秒一次，不能每次刷一行）。 */
+    @Volatile
+    private var lastNoticeVerdict: CarIdlePolicy.Verdict? = null
+
     /** 起 30 秒计时（重复调用只是把到点时刻往后推，不会叠加多个闹钟）。 */
-    fun schedule(context: Context) {
+    fun schedule(
+        context: Context,
+        delayMillis: Long = CarIdlePolicy.IDLE_TIMEOUT_MILLIS,
+    ) {
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pending =
             pendingIntent(context, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE) ?: return
-        val triggerAt = SystemClock.elapsedRealtime() + CarIdlePolicy.IDLE_TIMEOUT_MILLIS
+        val triggerAt = SystemClock.elapsedRealtime() + delayMillis
         runCatching {
             manager.setAndAllowWhileIdle(
                 AlarmManager.ELAPSED_REALTIME_WAKEUP,
@@ -71,6 +79,7 @@ object CarIdleGuard {
 
     /** 车机回连（或用户主动给了新指令）时撤掉计时。 */
     fun cancel(context: Context) {
+        lastNoticeVerdict = null
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
         val pending = pendingIntent(context, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE) ?: return
         runCatching { manager.cancel(pending) }
@@ -86,13 +95,31 @@ object CarIdleGuard {
                 uiVisible = AppUiPresence.isVisible,
             )
         if (verdict != CarIdlePolicy.Verdict.CLOSE) {
-            // 30 秒内回连是最常见的分支（车机重启/信号抖动），不值得写日志刷屏；
-            // 只在「画面还在送」时留一行，解释为什么没有退出。
-            if (verdict == CarIdlePolicy.Verdict.STREAMING) {
-                DebugFileLog.append(context, "IDLE: 车机蓝牙已断开 30 秒，但画面仍在推送——暂不退出进程")
+            // 2026-11-30：不能「一次判定定终身」。旧实现判到 STREAMING 就直接 return，
+            // 之后会话结束/画面停了也没有新的 ACL 断开来重启计时（disableBluetooth 交接早已
+            // 把 ACL 断掉了），进程会一直挂着。这里按判定结果重排一次短闹钟复查。
+            val delay = CarIdlePolicy.recheckDelayMillis(verdict)
+            if (delay != null) schedule(context, delay)
+            // 日志只在判定变化时写一行，避免每 10 秒刷一条相同的「仍在推送」。
+            if (verdict != lastNoticeVerdict) {
+                when (verdict) {
+                    CarIdlePolicy.Verdict.STREAMING ->
+                        DebugFileLog.append(
+                            context,
+                            "IDLE: 车机蓝牙已断开，但画面仍在推送——暂不退出进程，${delay}ms 后复查",
+                        )
+                    CarIdlePolicy.Verdict.UI_VISIBLE ->
+                        DebugFileLog.append(
+                            context,
+                            "IDLE: 车机已远离但用户正看着界面——暂不退出进程，${delay}ms 后复查",
+                        )
+                    else -> Unit
+                }
             }
+            lastNoticeVerdict = verdict
             return
         }
+        lastNoticeVerdict = null
         // 「刚连上又断、一直没建起会话」= 车机在抖动，不是人走远了（2026-11-14 一加实测：
         // 每 ~30 秒连一次、0.3~1.2 秒就断，整场 0 条 IDLE 日志）。
         // 这种轮次照样要收摊——但**不能退进程**：进程一退，下一次抖动又把界面拉起来，
@@ -129,7 +156,7 @@ object CarIdleGuard {
      * @param killProcess true = 收尾后退出进程（静默检测不受影响，见类注释）
      * @param suppressAutoStart true = 置「刚断开过」抑制，避免车机仍连着时链路抖动
      *   立刻又把 App 拉起来（那会变成「断开 → 自动重连」的死循环）；车机真断开时
-     *   这个标记会由 [CarApproachReceiver] 自动清除，不影响下次靠近。
+     *   这个标记会由 [CarAclDisconnectReceiver] 自动清除，不影响下次靠近。
      */
     fun shutdown(
         context: Context,

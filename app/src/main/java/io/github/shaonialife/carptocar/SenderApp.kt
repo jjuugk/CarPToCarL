@@ -2,16 +2,16 @@ package io.github.shaonialife.carptocar
 
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
-import android.content.Context
-import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioQueueOption
-import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BluetoothStateReceiver
+import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
+import io.github.shaonialife.carptocar.bt.CarApproachWake
+import io.github.shaonialife.carptocar.bt.CarCompanionWake
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyGesture
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
@@ -36,6 +36,11 @@ class SenderApp : Application() {
         // 之后的部分。必须在这里写（Application 是进程最早入口），晚于任何业务日志
         // 都会让它被算进「历史」。
         DebugFileLog.markSessionStart(this)
+        // 自动拉起的两条通道在进程启动时对齐偏好：ACL_CONNECTED 组件随开关启停，
+        // 伴生设备的系统观察按「目标车机 + 开关」同步（未关联时是空操作）。
+        // ACL_DISCONNECTED 刻意不在此列——30 秒收摊必须常驻。
+        CarApproachWake.syncComponentEnabled(this)
+        CarCompanionWake.sync(this)
         // VideoConfig 画布声明模式（车机画布 / 码流尺寸）——会话建立时读一次
         VideoCanvasMode.load(this)
         // 首帧策略（缓存关键帧立即起播 / 等引擎当期 IDR）——attach 时读一次

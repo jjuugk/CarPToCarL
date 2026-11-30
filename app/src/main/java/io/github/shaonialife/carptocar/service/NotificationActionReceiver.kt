@@ -15,7 +15,8 @@ import io.github.shaonialife.carptocar.bt.CarIdleGuard
  *
  * 2026-10-30 起「断开」= **彻底收摊**：结束会话、停保活服务、清通知，连进程一起退掉。
  * 用户点断开的语义就是「别在后台留东西」，留着空进程与常驻通知没有意义；
- * 而静默检测是清单静态注册的接收器，进程退出不影响下次靠近时被系统重新拉起。
+ * 而静默检测是清单静态注册的接收器（ACL_CONNECTED + 系统伴生 presence），
+ * 进程退出不影响下次靠近时被系统重新拉起。
  */
 class NotificationActionReceiver : BroadcastReceiver() {
     override fun onReceive(

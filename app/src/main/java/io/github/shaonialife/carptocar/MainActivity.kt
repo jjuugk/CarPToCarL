@@ -27,32 +27,36 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
-import io.github.shaonialife.carptocar.audio.AudioRatePreference
+import io.github.shaonialife.carptocar.amap.AmapNaviSource
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioQueueOption
-import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
-import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
-import io.github.shaonialife.carptocar.session.VideoReadyGateOption
+import io.github.shaonialife.carptocar.audio.AudioRatePreference
 import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
+import io.github.shaonialife.carptocar.bt.CarApproachWake
+import io.github.shaonialife.carptocar.bt.CarCompanionWake
+import io.github.shaonialife.carptocar.bt.DiscoverableOption
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
-import io.github.shaonialife.carptocar.amap.AmapNaviSource
 import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
+import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
+import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.iap2.NowPlayingFireAndForgetOption
 import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.input.KnobRouter
 import io.github.shaonialife.carptocar.input.TouchRouter
@@ -65,6 +69,7 @@ import io.github.shaonialife.carptocar.legal.needsDisclaimerAtLaunch
 import io.github.shaonialife.carptocar.service.KeepAliveMediaOption
 import io.github.shaonialife.carptocar.session.ConnectionPreflight
 import io.github.shaonialife.carptocar.session.PermissionRepair
+import io.github.shaonialife.carptocar.session.VideoReadyGateOption
 import io.github.shaonialife.carptocar.ui.ConnectionStageCard
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 import io.github.shaonialife.carptocar.ui.PanelWindow
@@ -117,18 +122,23 @@ class MainActivity : AppCompatActivity() {
 
         /** 两次「请求可发现」之间的最短间隔（ms）：同一进程里连点「启动连接」不重复弹框。 */
         const val DISCOVERABLE_REQUEST_INTERVAL_MS = 120_000L
+
+        /** 静默触发后界面退到后台前的停留时间：给窗口/权限一轮完整初始化的机会。 */
+        const val SILENT_EXIT_DELAY_MILLIS = 1_200L
     }
 
     private lateinit var deviceSubtitle: TextView
     private lateinit var signalWaves: SignalWavesView
     private lateinit var hubPlate: FrameLayout
     private lateinit var hubCar: ImageView
+
     /** 连接成功瞬间出现的轻提示（图标本体不变，3s 后消失）。 */
     private lateinit var heroAudioHint: TextView
     private lateinit var hubCaption: TextView
     private lateinit var heroStateText: TextView
     private lateinit var heroSubline: TextView
     private lateinit var heroStats: TextView
+
     /** 「显示」卡片里的分辨率行（车机通告值 + 本次码流尺寸）。 */
     private lateinit var displayResolutionNote: TextView
     private lateinit var heroProgress: View
@@ -139,6 +149,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var readyCount: TextView
     private lateinit var ssidInput: EditText
     private lateinit var macInput: EditText
+
     /** 测试台接收端地址（IP:端口）——见 [SessionController.connectTestSink]。 */
     private lateinit var mockSinkInput: EditText
     private lateinit var preflightSummary: TextView
@@ -152,6 +163,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var logText: TextView
     private lateinit var carLifeStatus: TextView
     private lateinit var snackbar: TextView
+
     /** 连接阶段卡片（只读快照，沿用英雄卡的 1s tick 刷新）。 */
     private lateinit var connectionStageCard: ConnectionStageCard
 
@@ -253,7 +265,13 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 pendingStartAfterPermission.compareAndSet(true, false) -> {
-                    proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
+                    val allow = pendingStartAllowDiscoverable
+                    pendingStartAllowDiscoverable = false
+                    proceedToConnect {
+                        ensureBluetoothReady(allowDiscoverable = allow) {
+                            startConnectionNow(allowDiscoverable = allow)
+                        }
+                    }
                 }
             }
         }
@@ -399,6 +417,23 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
+     * 静默触发后把界面退到后台（2026-11-30 抽成共用方法）。
+     *
+     * 冷启动走 onCreate，任务栈复用走 onNewIntent——两条路都必须退，否则第二次靠近
+     * 就会弹界面（用户看到的就是「开关概率失效」）。免责声明未接受时由调用方跳过。
+     */
+    private fun scheduleSilentExit(source: String) {
+        log("APPROACH: 静默触发（$source）——界面不停留，进度与「断开」都在通知栏")
+        overridePendingTransition(0, 0)
+        mainHandler.postDelayed(
+            {
+                if (!isFinishing && !isDestroyed) moveTaskToBack(true)
+            },
+            SILENT_EXIT_DELAY_MILLIS,
+        )
+    }
+
+    /**
      * 启动后自动连接（默认开启，开关在「连接准备」卡里）。
      *
      * 满足全部前置条件才发起，任一不满足就**原地返回、保留请求**，由对应时机再调一次：
@@ -526,7 +561,10 @@ class MainActivity : AppCompatActivity() {
      * 授权后再申请 WLAN 权限」两段接力，于是用户会连着看到两个内容几乎一样的系统框
      * （都带应用名），看起来就像「一直提示要与 CarPToCarL 配合的设备」。
      */
-    private fun ensureBluetoothReady(onReady: () -> Unit) {
+    private fun ensureBluetoothReady(
+        allowDiscoverable: Boolean = false,
+        onReady: () -> Unit,
+    ) {
         // 体检先落日志：它是**唯一**在「被权限拦住、根本没走到连接流程」时也会执行的位置，
         // 那一轮日志里必须留下全景（2026-11-11 别克：位置服务关着却没有任何记录）。
         // 只读，不影响下面的引导逻辑。
@@ -542,6 +580,9 @@ class MainActivity : AppCompatActivity() {
                 promptConnectionPermissionDenied(missing)
                 return
             }
+            // 记住这次连接是手动还是自动发起：权限授权后续跑时必须沿用，不能一律当手动，
+            // 否则自动拉起可能在用户不在场时请求蓝牙可发现（系统授权框）。
+            pendingStartAllowDiscoverable = allowDiscoverable
             pendingStartAfterPermission.set(true)
             connectionPermissionLauncher.launch(missing.toTypedArray())
             return
@@ -870,8 +911,13 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** 「启动连接」主体（权限已在 [ensureBluetoothReady] 里一次申请完；会话启动交给 [SessionController]，幂等不双开）。 */
-    private fun startConnectionNow() {
+    /**
+     * 「启动连接」主体（权限已在 [ensureBluetoothReady] 里一次申请完；会话启动交给 [SessionController]，幂等不双开）。
+     *
+     * @param allowDiscoverable 只有**用户手动点启动连接**才为 true；自动拉起必须为 false，
+     *   否则上车会自动弹出蓝牙可发现系统授权框（系统弹窗不能由应用代点）。
+     */
+    private fun startConnectionNow(allowDiscoverable: Boolean = false) {
         runOnUiThread {
             // 通知权限（API 33+）：前台服务通知可见；拒绝也不影响保活。
             // **每个进程只问一次**——以前每点一次「启动连接」就问一遍，用户会以为
@@ -882,15 +928,17 @@ class MainActivity : AppCompatActivity() {
             ) {
                 permissionLauncher.launch("android.permission.POST_NOTIFICATIONS")
             }
-            // 车机列表能不能看到这台手机：MBUX 的 CarPlay 页只列**本轮扫描结果**，
-            // 而 Android 默认 SCAN_MODE_CONNECTABLE 不回应 inquiry。
-            ensureDiscoverableForCarPlay()
+            // 可发现只在手动启动 + 用户显式开启开关时才请求；自动拉起绝不弹系统框。
+            ensureDiscoverableForCarPlay(allowDiscoverable)
             SessionController.startConnection(this)
         }
     }
 
     /** 上一次请求「可发现」的时刻（[SystemClock.elapsedRealtime]）——避免每次握手都弹框。 */
     private var lastDiscoverableRequestAt = 0L
+
+    /** 权限授权后续跑时，是否允许请求蓝牙可发现（必须沿用原始触发来源，不能一律当手动）。 */
+    private var pendingStartAllowDiscoverable = false
 
     /**
      * 让手机在当前连接轮次内可被发现。
@@ -900,13 +948,22 @@ class MainActivity : AppCompatActivity() {
      * 只对**已配对**设备可见，不回应 inquiry；而部分车机（MBUX NTG7）的 CarPlay 列表
      * 不是「已配对列表」，是本轮扫描结果。手动让手机可发现后，同一列表立刻出现设备。
      *
+     * 2026-11-30 收敛：已配对车机按配对关系回连即可，**默认不再请求可发现**。
+     * 只有「用户手动启动连接」且设置页打开 [DiscoverableOption] 时才走系统授权框；
+     * 自动拉起路径传 allow=false，绝不在上车时弹框。
+     *
      * 约束：
-     *  - 已经处于可发现状态就不弹框（系统不提供「永久可发现」，每次最长 300 秒）；
+     *  - 已经处于可发现状态就不弹框（系统不提供「永久可发现」，荣耀实测上限 120 秒）；
      *  - 同一进程内 2 分钟内只请求一次，避免反复点「启动连接」时连环弹窗；
      *  - 走系统 `ACTION_REQUEST_DISCOVERABLE`（由设置页执行），不需要应用自己持有
      *    BLUETOOTH_ADVERTISE；`scanMode` 读取失败（权限/机型差异）时直接跳过。
      */
-    private fun ensureDiscoverableForCarPlay() {
+    private fun ensureDiscoverableForCarPlay(allowDiscoverable: Boolean) {
+        if (!allowDiscoverable) return
+        if (!DiscoverableOption.enabled(this)) {
+            log("BT: 已配对车机直连，跳过蓝牙可发现请求（需要时在连接准备里开启）")
+            return
+        }
         val adapter =
             runCatching {
                 (getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
@@ -934,7 +991,7 @@ class MainActivity : AppCompatActivity() {
             )
         }.onSuccess {
             log(
-                "BT: 已请求蓝牙可发现（${DISCOVERABLE_DURATION_SECONDS}s）——" +
+                "BT: 已请求蓝牙可发现（申请 ${DISCOVERABLE_DURATION_SECONDS}s，系统可能截断）——" +
                     "奔驰 MBUX 等车机的 CarPlay 列表只列本轮扫到的设备",
             )
         }.onFailure {
@@ -1158,16 +1215,11 @@ class MainActivity : AppCompatActivity() {
         // （1.2.2 实车结论）。所以先让界面完整建起来，再退到后台——和用户连上后按 Home
         // 是同一种状态。
         //
-        // 只有在**冷启动**这一轮才退：旋转/重建、或用户自己点进界面时不该被弹走。
+        // 冷启动走这里，任务栈复用走 onNewIntent——两条路都要退，否则第二次靠近必弹界面。
+        // 旋转/重建（savedInstanceState != null）与用户自己点进界面不该被弹走；
         // 免责声明未接受时不退——那是要用户读并点同意的，不能在后台替他跳过。
         if (silentApproach && savedInstanceState == null && !needsDisclaimer) {
-            log("APPROACH: 静默触发——界面不停留，进度与「断开」都在通知栏")
-            overridePendingTransition(0, 0)
-            // 留 1.2 秒：让 onResume/窗口/权限检查先走完一轮，建屏那一步不能被掐断
-            mainHandler.postDelayed(
-                { if (!isFinishing && !isDestroyed) moveTaskToBack(true) },
-                1_200L,
-            )
+            scheduleSilentExit("冷启动")
         }
     }
 
@@ -1209,7 +1261,12 @@ class MainActivity : AppCompatActivity() {
             when (heroState) {
                 HeroState.CONNECTED -> promptDisconnect()
                 // 前置检查：蓝牙权限/开关 → 音频选择（Shizuku 已移除，不再有硬门禁）
-                HeroState.IDLE -> proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
+                HeroState.IDLE ->
+                    proceedToConnect {
+                        ensureBluetoothReady(allowDiscoverable = true) {
+                            startConnectionNow(allowDiscoverable = true)
+                        }
+                    }
                 // 连接中可取消：卡在错误网络/等待回连时用户主动脱身（弹窗防误触）
                 HeroState.CONNECTING -> promptCancelConnecting()
                 null -> {}
@@ -1247,6 +1304,7 @@ class MainActivity : AppCompatActivity() {
         val switchCarApproach =
             findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.switchCarApproach)
         val carApproachNote = findViewById<TextView>(R.id.carApproachNote)
+
         fun renderCarApproachNote() {
             val target = TargetDevicePrefs.get(this)
             carApproachNote.text =
@@ -1267,6 +1325,7 @@ class MainActivity : AppCompatActivity() {
             findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.switchApproachSilent)
         val approachSilentLabel = findViewById<TextView>(R.id.approachSilentLabel)
         val approachSilentNote = findViewById<TextView>(R.id.approachSilentNote)
+
         fun renderApproachSilent() {
             val masterOn = switchCarApproach.isChecked
             val tint = if (masterOn) 1f else 0.45f
@@ -1309,8 +1368,13 @@ class MainActivity : AppCompatActivity() {
         }
         switchCarApproach.setOnCheckedChangeListener { _, checked ->
             CarApproachPrefs.setEnabled(this, checked)
+            // 关掉开关 = 系统连 ACL_CONNECTED 广播都不再投递；同时停掉伴生设备的系统观察。
+            // 断开接收器刻意不随开关禁用——30 秒收摊要靠它。
+            CarApproachWake.syncComponentEnabled(this)
+            CarCompanionWake.sync(this)
             renderCarApproachNote()
             renderApproachSilent()
+            renderCompanionNote()
             log(
                 "APPROACH: 靠近车机自动启动已${if (checked) "开启" else "关闭"}" +
                     (if (checked && TargetDevicePrefs.get(this) == null) "（尚未指定目标车机，暂不会触发）" else ""),
@@ -1324,6 +1388,60 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // 系统伴生设备（Android 12+，2026-11-30）：显式申请关联，系统确认后开始观察。
+        // 与 ACL 广播是两条独立通道，但回调统一回 CarApproachWake，不会重复拉起。
+        renderCompanionNote()
+        findViewById<TextView>(R.id.btnCompanion).setOnClickListener {
+            val target = TargetDevicePrefs.get(this)
+            if (!CarCompanionWake.supported(this)) {
+                snack("此设备不支持系统伴生设备唤醒（需要 Android 12+）")
+                return@setOnClickListener
+            }
+            if (target == null) {
+                snack("请先在下方「蓝牙配对」里指定目标车机")
+                return@setOnClickListener
+            }
+            if (CarCompanionWake.isAssociated(this)) {
+                CarCompanionWake.remove(this)
+                renderCompanionNote()
+                snack("已取消系统伴生关联，仍可使用蓝牙广播唤醒")
+                log("COMPANION: 用户取消了目标车机的系统关联")
+                return@setOnClickListener
+            }
+            val started =
+                CarCompanionWake.associate(
+                    this,
+                    pending = { sender -> launchCompanionConsent(sender) },
+                    result = { message ->
+                        mainHandler.post {
+                            renderCompanionNote()
+                            snack(message)
+                            log("COMPANION: $message")
+                        }
+                    },
+                )
+            if (!started) renderCompanionNote()
+        }
+
+        // 蓝牙可发现（默认关，2026-11-30）：系统弹窗不能由应用代点，唯一「不弹」的办法
+        // 就是不请求。已配对车机回连不需要它；只在车机扫描列表看不到本机时才打开。
+        val switchDiscoverable = findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.switchDiscoverable)
+        val discoverableNote = findViewById<TextView>(R.id.discoverableNote)
+
+        fun renderDiscoverableNote() {
+            discoverableNote.text = DiscoverableOption.note(this)
+        }
+        switchDiscoverable.isChecked = DiscoverableOption.enabled(this)
+        renderDiscoverableNote()
+        switchDiscoverable.setOnCheckedChangeListener { _, checked ->
+            DiscoverableOption.setEnabled(this, checked)
+            renderDiscoverableNote()
+            log(
+                "BT: 手动启动连接时" +
+                    if (checked) "请求蓝牙可发现（会弹一次系统授权；自动拉起不弹）" else "不再请求蓝牙可发现",
+            )
+        }
+
         // 兼容「只认苹果设备」的车机（默认关，2026-11-07）：宝马 iD6 在蓝牙设备列表里
         // 直接给本机打「设备不支持 Apple CarPlay」，那句判定发生在 iAP2 之前——改报文没用，
         // 它看的是发现层（EIR 里的 iPhone CarPlay UUID / SDP 服务），而 Android 应用层
@@ -1332,6 +1450,7 @@ class MainActivity : AppCompatActivity() {
         val switchBtCompat =
             findViewById<androidx.appcompat.widget.SwitchCompat>(R.id.switchBtCompat)
         val btCompatNote = findViewById<TextView>(R.id.btCompatNote)
+
         fun renderBtCompatNote(checked: Boolean) {
             btCompatNote.text =
                 if (checked) {
@@ -1400,7 +1519,11 @@ class MainActivity : AppCompatActivity() {
                 .orEmpty(),
         )
         findViewById<TextView>(R.id.btnConnectMock).setOnClickListener {
-            val raw = mockSinkInput.text.toString().trim().replace('：', ':')
+            val raw =
+                mockSinkInput.text
+                    .toString()
+                    .trim()
+                    .replace('：', ':')
             val host = raw.substringBeforeLast(':', raw)
             val port = if (raw.contains(':')) raw.substringAfterLast(':').toIntOrNull() else 7000
             if (host.isBlank() || port == null || port !in 1..65_535) {
@@ -1768,7 +1891,7 @@ class MainActivity : AppCompatActivity() {
                 carW <= 0 -> "—"
                 !SessionController.activeCarResolutionFromCar -> {
                     // 车机没回 /info：这个值其实是手机横屏兜底，必须标明
-                    "${carW}×$carH（手机兜底）"
+                    "$carW×$carH（手机兜底）"
                 }
                 stream == null || (stream.first == carW && stream.second == carH) -> "$carW×$carH"
                 else -> "$carW×$carH → ${stream.first}×${stream.second}"
@@ -1941,7 +2064,7 @@ class MainActivity : AppCompatActivity() {
     private fun bindDisplayCard() {
         val ctx = this
 
-        // 本地 CarLife 劫持开关：接管手机原生 CarLife 码流（默认开；失败自动回退隐形屏）
+        // 本地 CarLife 劫持开关：接管手机原生 CarLife 码流（默认开）。
         val hijackSwitch = findViewById<SwitchCompat>(R.id.switchCarLifeHijack)
         val hijackNote = findViewById<TextView>(R.id.carLifeHijackNote)
         hijackSwitch.isChecked = CarLifeHijack.isEnabled(ctx)
@@ -1951,10 +2074,9 @@ class MainActivity : AppCompatActivity() {
             hijackNote.text =
                 when {
                     !hijackSwitch.isChecked ->
-                        "开启后每次连接都会优先尝试：需先在荣耀车联里进入「无线 WLAN 连接」并停在" +
-                            "「正在连接」；1.5 秒内接管不到会自动回退隐形屏。"
+                        "开启后，在「三星车联 → 百度 CarLife+ → 无线连接」保持连接页面以提供车机画面。"
                     running -> "已生效：当前画面来自手机原生 CarLife（触控经 CarLife 通道回传）。"
-                    else -> "已开启。请在手机上手动打开 CarLife+ 并点「无线连接」，端口一开即自动接管。"
+                    else -> "已开启。请在「三星车联 → 百度 CarLife+」点「无线连接」。"
                 }
         }
         refreshHijackNote()
@@ -2009,15 +2131,15 @@ class MainActivity : AppCompatActivity() {
             val steps = NavCardRefreshOption.STEPS
             val labels = steps.map { NavCardRefreshOption.label(it) }.toTypedArray()
             val checked = steps.indexOf(NavCardRefreshOption.intervalMillis).coerceAtLeast(0)
-            AlertDialog.Builder(ctx)
+            AlertDialog
+                .Builder(ctx)
                 .setTitle("导航卡片刷新间隔")
                 .setSingleChoiceItems(labels, checked) { dialog, which ->
                     NavCardRefreshOption.saveInterval(ctx, steps[which])
                     refreshNavCardInterval()
                     snack("导航卡片刷新间隔：${NavCardRefreshOption.label()}（立即生效）")
                     dialog.dismiss()
-                }
-                .setNegativeButton("取消", null)
+                }.setNegativeButton("取消", null)
                 .show()
         }
 
@@ -2054,6 +2176,42 @@ class MainActivity : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.btnAmapDiagnose).setOnClickListener {
             showAmapDiagnoseDialog(ctx)
+        }
+
+        // AirPlay 通道增强（实验，默认关）：下次建链生效
+        val transportEnhanced = findViewById<SwitchCompat>(R.id.switchAirplayTransportEnhanced)
+        transportEnhanced.isChecked = AirPlayTransportOption.enhanced
+        transportEnhanced.setOnCheckedChangeListener { _, checked ->
+            AirPlayTransportOption.setEnhanced(ctx, checked)
+            snack("AirPlay 通道增强已${if (checked) "开启" else "关闭"}，下次连接生效")
+        }
+        val tunnelKeepAlive = findViewById<SwitchCompat>(R.id.switchAirplayTunnelKeepAlive)
+        tunnelKeepAlive.isChecked = AirPlayTransportOption.keepAlive
+        tunnelKeepAlive.setOnCheckedChangeListener { _, checked ->
+            AirPlayTransportOption.setKeepAlive(ctx, checked)
+            snack("隧道 KeepAlive 已${if (checked) "开启" else "关闭"}，下次连接生效")
+        }
+
+        // 0x5001 发后不管（实验，默认关）：下次 0x5001 起效
+        val npFireForget = findViewById<SwitchCompat>(R.id.switchNowPlayingFireAndForget)
+        npFireForget.isChecked = NowPlayingFireAndForgetOption.enabled
+        npFireForget.setOnCheckedChangeListener { _, checked ->
+            NowPlayingFireAndForgetOption.setEnabled(ctx, checked)
+            snack("媒体更新已${if (checked) "改为发后不管" else "恢复等 ACK"}（下次推送起效）")
+        }
+
+        // 封面协议增强（实验，默认关）：开/关即时生效，不需要重连
+        val artworkV2Switch = findViewById<SwitchCompat>(R.id.switchArtworkProtocolV2)
+        artworkV2Switch.isChecked = ArtworkProtocolOption.enabled
+        artworkV2Switch.setOnCheckedChangeListener { _, checked ->
+            ArtworkProtocolOption.setEnabled(ctx, checked)
+            snack(
+                if (checked) {
+                    "已开启：封面 SUCCESS 回发 / 暂停续传 / 15ms 分片泵 / 450ms 心跳（实验）"
+                } else {
+                    "已关闭：封面链路回到已通车型逐字节不变的旧路径"
+                },
+            )
         }
 
         // 「转向箭头加深色底」：默认关。只影响媒体卡片里箭头那几张字节的编码方式，
@@ -2245,6 +2403,7 @@ class MainActivity : AppCompatActivity() {
         // 旋钮走 CarLife 原生硬键（debug 实验，默认关）。
         val knobHardKeyRow = findViewById<android.view.View>(R.id.rowKnobHardKey)
         val knobHardKeySwitch = findViewById<SwitchCompat>(R.id.switchKnobHardKey)
+
         fun refreshKnobHardKey() {
             knobHardKeySwitch.isChecked = KnobHardKeyOption.enabled
         }
@@ -2267,6 +2426,7 @@ class MainActivity : AppCompatActivity() {
         // 旋钮方向（仅硬键模式）：这台车实测 steps>0 是上一项，默认反转。
         val knobDirectionRow = findViewById<android.view.View>(R.id.rowKnobDirection)
         val knobDirectionSwitch = findViewById<SwitchCompat>(R.id.switchKnobDirection)
+
         fun refreshKnobDirection() {
             knobDirectionSwitch.isChecked = KnobHardKeyOption.invertWheelDirection
         }
@@ -2348,6 +2508,7 @@ class MainActivity : AppCompatActivity() {
         KeepAliveMediaOption.load(ctx)
         val keepAliveSwitch = findViewById<SwitchCompat>(R.id.switchKeepAliveMedia)
         val keepAliveNote = findViewById<TextView>(R.id.keepAliveNote)
+
         fun refreshKeepAlive() {
             keepAliveSwitch.isChecked = KeepAliveMediaOption.enabled
             keepAliveNote.text = KeepAliveMediaOption.note
@@ -2392,8 +2553,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** 采样率显示成 "44.1k" / "48k" / "16k" 这样的短标签。 */
-    private fun fmtRate(hz: Int): String =
-        if (hz % 1000 == 0) "${hz / 1000}k" else "%.1fk".format(hz / 1000.0)
+    private fun fmtRate(hz: Int): String = if (hz % 1000 == 0) "${hz / 1000}k" else "%.1fk".format(hz / 1000.0)
 
     /**
      * 连接准备计数：热点 SSID / 蓝牙配对 / 投屏权限。
@@ -2576,6 +2736,9 @@ class MainActivity : AppCompatActivity() {
                     iconTint = R.color.m3_outline,
                 ) {
                     TargetDevicePrefs.set(this@MainActivity, null)
+                    // 目标变了：旧关联必须解除，否则系统还会拿旧车机来唤醒本应用。
+                    CarCompanionWake.sync(this@MainActivity)
+                    renderCompanionNote()
                     log("TARGET: 已取消目标指定——出站逐个尝试已配对设备，入站接受任一设备")
                     // 先关弹窗再提示（snackbar 在 Activity 窗口内，会被弹窗盖住）
                     targetPicker?.dismiss()
@@ -2924,6 +3087,9 @@ class MainActivity : AppCompatActivity() {
         if (closePicker) targetPicker?.dismiss()
         val previous = TargetDevicePrefs.get(this)
         TargetDevicePrefs.set(this, TargetDevicePrefs.Target(device.address, name))
+        // 与伴生关联严格绑定同一目标：换车机时旧关联会被 sync 解除。
+        CarCompanionWake.sync(this)
+        renderCompanionNote()
         log(
             "TARGET: 目标车机已设为「$name」(${device.address})" +
                 "——出站只连该设备、入站拒绝其它设备" +
@@ -3003,7 +3169,25 @@ class MainActivity : AppCompatActivity() {
     private fun setupDevUnlock() {
         val row = findViewById<android.view.View>(R.id.rowMockSink) ?: return
         val title = findViewById<android.view.View>(R.id.titleBrand) ?: return
-        row.visibility = if (DevModePrefs.enabled(this)) android.view.View.VISIBLE else android.view.View.GONE
+        // 2026-11-29：三个实验开关默认开后，入口按测试台方式隐藏，共用同一套解锁态。
+        // 用反射-free 的显式列表，省得新增一项忘了加。
+        val hiddenRows =
+            listOf(
+                R.id.rowMockSink,
+                R.id.rowArtworkProtocolV2,
+                R.id.divArtworkProtocolV2,
+                R.id.rowAirplayTransportEnhanced,
+                R.id.divAirplayTransportEnhanced,
+                R.id.rowAirplayTunnelKeepAlive,
+                R.id.divAirplayTunnelKeepAlive,
+            ).mapNotNull { findViewById<android.view.View>(it) }
+
+        fun setVisible(show: Boolean) {
+            val visibility = if (show) android.view.View.VISIBLE else android.view.View.GONE
+            hiddenRows.forEach { it.visibility = visibility }
+            DevModePrefs.setEnabled(this, show)
+        }
+        setVisible(DevModePrefs.enabled(this))
         val requiredTaps = 10
         val tapWindowMillis = 1_500L
         var taps = 0
@@ -3015,9 +3199,8 @@ class MainActivity : AppCompatActivity() {
             if (taps < requiredTaps) return@setOnClickListener
             taps = 0
             val show = row.visibility != android.view.View.VISIBLE
-            row.visibility = if (show) android.view.View.VISIBLE else android.view.View.GONE
-            DevModePrefs.setEnabled(this, show)
-            log("DEV: 测试台接收端已${if (show) "显示" else "隐藏"}（连点标题 $requiredTaps 次切换）")
+            setVisible(show)
+            log("DEV: 开发者入口已${if (show) "显示" else "隐藏"}（连点标题 $requiredTaps 次切换）")
         }
     }
 
@@ -3232,6 +3415,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(padH, padV, padH, padV / 2)
                 setTextIsSelectable(true)
             }
+
         fun refresh() {
             body.text = AmapNaviSource.diagnose()
         }
@@ -3288,6 +3472,46 @@ class MainActivity : AppCompatActivity() {
             }.also { mainHandler.postDelayed(it, durationMs) }
     }
 
+    /** 打开系统关联确认对话框。API 34 上该调用已标记 deprecated，但本仓库仍用传统
+     * onActivityResult 收口，保持一致；Activity Result API 不接 IntentSender 之外的额外状态。 */
+    @Suppress("DEPRECATION")
+    private fun launchCompanionConsent(sender: android.content.IntentSender) {
+        startIntentSenderForResult(
+            sender,
+            CarCompanionWake.REQUEST_ASSOCIATION,
+            null,
+            0,
+            0,
+            0,
+            null,
+        )
+    }
+
+    /** 系统伴生设备关联对话框返回（API 31/32 没有 onAssociationCreated 回调，靠这里收口）。 */
+    override fun onActivityResult(
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+    ) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != CarCompanionWake.REQUEST_ASSOCIATION) return
+        CarCompanionWake.onAssociationResult(
+            this,
+            result = { message ->
+                mainHandler.post {
+                    renderCompanionNote()
+                    snack(message)
+                    log("COMPANION: $message")
+                }
+            },
+        )
+    }
+
+    /** 伴生关联状态文案：只有「已关联 + 自动启动开」才真正生效。 */
+    private fun renderCompanionNote() {
+        findViewById<TextView>(R.id.companionNote)?.text = CarCompanionWake.status(this)
+    }
+
     /**
      * App 已在后台/前台时又被「靠近车机」拉起（singleTask + SINGLE_TOP）：
      * 不重建界面，只重新武装一次自动连接。已在连接或已连上时 [maybeAutoConnect] 自己会跳过。
@@ -3295,6 +3519,8 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        // 进来之前界面是否可见：用户正盯着 App 时不要把他弹走；后台被拉起时才需要静默退出。
+        val wasVisible = AppUiPresence.isVisible
         // 已在运行被拉到前台：也算「界面到位」，同样撤掉被拦提示
         AppUiPresence.markBroughtUp()
         runCatching {
@@ -3304,7 +3530,17 @@ class MainActivity : AppCompatActivity() {
         if (!intent.getBooleanExtra(EXTRA_CAR_APPROACH, false)) return
         intent.removeExtra(EXTRA_CAR_APPROACH)
         if (isFinishing || isDestroyed) return
-        log("APPROACH: 检测到目标车机蓝牙靠近（App 已在运行）——由前台重新发起连接")
+        // 2026-11-30：任务栈复用（singleTask + SINGLE_TOP）是第二次以后靠近的正常路径。
+        // 以前这里完全不读 silentUi，必然把界面留在前台——用户看到的就是「开关概率失效」。
+        val silent =
+            CarApproachPrefs.silentUi(this) &&
+                !wasVisible &&
+                DisclaimerPrefs.hasAcceptedCurrent(this)
+        log(
+            "APPROACH: 检测到目标车机蓝牙靠近（App 已在运行）——" +
+                if (silent) "静默模式（界面不停留，状态在通知栏）" else "由前台重新发起连接",
+        )
+        if (silent) scheduleSilentExit("任务栈复用")
         autoConnectRequested = true
         // App 已在后台运行过：启动自检那一轮早就跑完，不必再为它让路。
         // 只留一个极短延迟，让 onResume 先把窗口恢复到前台（权限弹窗需要已恢复的 Activity）。
@@ -3320,6 +3556,12 @@ class MainActivity : AppCompatActivity() {
         refreshMacGate()
         // 体检摘要跟着状态走（权限/蓝牙/WiFi 可能在别处被改过）：与日志同一份结论
         refreshPreflight()
+        // 从系统设置（电池优化/悬浮窗/伴生设备列表）回来时重对一次观察状态；
+        // 未关联时 sync 是空操作，不会弹任何系统对话框。
+        if (CarApproachPrefs.enabled(this) && CarCompanionWake.isAssociated(this)) {
+            CarCompanionWake.sync(this)
+        }
+        renderCompanionNote()
         // 旋转/重建后尚未接受：用原截止时刻续弹（不重新等 10 秒）
         if (needsDisclaimerAtLaunch(
                 DisclaimerPrefs.acceptedVersion(this),

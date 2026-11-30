@@ -86,6 +86,32 @@ class LyricLinesTest {
     }
 
     @Test
+    fun `连字符两侧有空格也认——HYDRA 现场形状`() {
+        val base = info(song = "HYDRA", artist = "MYTH & ROID", album = "TVアニメ「オーバーロードⅡ」ED", duration = 290_000)
+        val lyric =
+            info(
+                song = "破滅さえ 厭わないで",
+                artist = "HYDRA - MYTH & ROID",
+                album = "TVアニメ「オーバーロードⅡ」ED",
+                duration = 290_000,
+            )
+        assertTrue(LyricLines.isLyricLine(lyric, base))
+        assertTrue(LyricLines.matchesSong(lyric, base))
+        assertEquals("MYTH & ROID", LyricLines.trueArtist(lyric, base))
+    }
+
+    @Test
+    fun `空格只放宽连接词——不是歌名-歌手结构仍不认`() {
+        val base = info(song = "HYDRA", artist = "MYTH & ROID", album = "专辑", duration = 290_000)
+        assertFalse(
+            LyricLines.isLyricLine(
+                info(song = "某句歌词", artist = "别的歌 - MYTH & ROID", album = "专辑"),
+                base,
+            ),
+        )
+    }
+
+    @Test
     fun `新形状专辑或画家对不上时不认`() {
         val base = info(song = "你快乐 所以我快乐", artist = "王菲", album = "情·菲·得意")
         assertFalse(

@@ -251,10 +251,9 @@ class Iap2BluetoothServer(
                 } catch (_: SecurityException) {
                     null
                 }
-            if (target != null &&
-                !BtSessionGate.targetSoftFallback &&
-                !TargetDevicePrefs.matches(target, peerAddress)
-            ) {
+            // 指定目标即严格绑定：连不上目标也不放开给其它已配对设备，
+            // 非目标连入一律拒绝（要换车请在「连接准备」改选目标或切自动）。
+            if (target != null && !TargetDevicePrefs.matches(target, peerAddress)) {
                 log(
                     "BT: 忽略非目标设备连入 name=$peerName addr=${peerAddress ?: "?"}" +
                         "（当前目标：「${target.name}」）",

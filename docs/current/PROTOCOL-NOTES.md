@@ -878,3 +878,15 @@ EIR 判定）→ 再开本开关试。奥迪 MIB3 固件 `CoWSupported: false`�
 **看日志判定**：`封面 id=N … 等车机在会话 2 上要图（不发 SETUP）` → 走的是接收方发起形态；
 `封面传输 START id=N 会话=2 → 已排队 M 块` → 车机真的要图了；
 `封面传输 SUCCESS id=N` → 图已到车机（此时仪表仍无图，就看 KI 固件的设计变型）。
+
+## §17 指定目标车机 = 严格绑定（2026-11-29）
+
+1.0.0 引入的「连续 2 轮失败 → 放开目标限制」软回退已**移除**：
+`TargetDevicePrefs` 里一旦指定了目标，`Iap2BluetoothClient.candidateDevices()` 永远只返回
+地址命中的那一台（未命中则空转等待），`Iap2BluetoothServer.acceptLoop()` 永远拒绝非目标连入。
+连不上就等它，或等它主动连入；不再遍历别的已配对设备，也不再受 `targetSoftFallback` 影响。
+
+- 换车方式：在「连接准备」里改选目标，或选「自动（不指定目标）」恢复逐个尝试。
+- 未指定目标时的候选仍过 `keepAsSoftCandidate()`（排除耳机/音箱和本轮已判非车机的设备）。
+- `BtSessionGate` 的 `targetSoftFallback`、`targetFailRounds`、`TARGET_FALLBACK_ROUNDS` 已删除；
+  旧的「连续 2 轮失败放开」描述只留在 `docs/archive/` 与 CHANGELOG 1.0.0 里，属历史记录。

@@ -18,6 +18,7 @@ import io.github.shaonialife.carptocar.iap2.Iap2MessageIds
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import io.github.shaonialife.carptocar.input.HidDescriptorSummary
 import io.github.shaonialife.carptocar.net.EndpointHosts
+import io.github.shaonialife.carptocar.net.TcpLiveness
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
 import io.github.shaonialife.carptocar.util.DeviceIdentity
 import io.github.shaonialife.carptocar.util.SessionTrace
@@ -798,10 +799,24 @@ class AirPlayClient(
     fun startFeedbackLoop() {
         Thread({
             var sent = 0
-            while (isSessionAlive()) {
+            var transportFailed = false
+            while (isSessionAlive() && !transportFailed) {
                 try {
-                    val (status, body) = request("POST", "/feedback", ByteArray(0))
+                    val (status, body) =
+                        request(
+                            "POST",
+                            "/feedback",
+                            ByteArray(0),
+                            timeoutMillis = if (AirPlayTransportOption.enhanced) 5_000 else 10_000,
+                        )
                     sent++
+                    // A6（增强开关）：非 200 视为控制通道失效，主动收掉 socket 让上层走重连。
+                    // 关掉时保持旧行为——只记日志，不打断会话。
+                    if (AirPlayTransportOption.enhanced && !isStatus200(status)) {
+                        log("AIRPLAY: feedback 非 200 [$status]——关闭控制 socket")
+                        transportFailed = true
+                        break
+                    }
                     if (sent <= 6 || sent % 30 == 0) {
                         log("AIRPLAY: feedback #$sent [$status]${if (body.isNotEmpty()) " body=${body.size}B" else ""}")
                     }
@@ -832,6 +847,7 @@ class AirPlayClient(
                     break
                 }
             }
+            if (transportFailed) runCatching { closeTransport(local = true) }
         }, "airplay-feedback").apply {
             isDaemon = true
             start()
@@ -1341,6 +1357,9 @@ class AirPlayClient(
     val phoneOwnsScreen: Boolean get() = resourceState.phoneOwnsScreen
     val phoneOwnsAudio: Boolean get() = resourceState.phoneOwnsAudio
     val phoneBorrowsAudio: Boolean get() = resourceState.phoneBorrowsAudio
+    /** 屏幕申请重试的门控：车机还借着屏 / takeConstraint 不允许时不要再抢。 */
+    val screenBorrowedByCar: Boolean get() = resourceState.screenBorrowedByCar
+    val screenTakeBlocked: Boolean get() = resourceState.screenTakeBlocked
     val resourceDescription: String get() = resourceState.describe()
 
     /** 车机在 `changeModes` 中完成主音频永久接管、受限借用（如静音）或归还时回调。 */
@@ -2096,6 +2115,8 @@ class AirPlayClient(
 
         private val writeLock = Any()
         private var writeCounter = 0L
+        /** APTransportPackage 序号（增强开关下写在偏移 20..28），与 ChaCha nonce 计数独立。 */
+        private var packageSequence = 1L
         private var writeFailureLogged = false
         /** 「一次写出里含多帧」只在首轮记一行：常态是否合并，一眼能看出来。 */
         @Volatile
@@ -2106,7 +2127,8 @@ class AirPlayClient(
          * （AirPlayIapTunnelStream 的 inbound=IapTunnel/TCP，outbound=事件通道），
          * 因此发送端必须把 iAP2 链路字节以「ChaCha 帧（2B LE 长度作 AAD + 密文 + 16B tag）
          * ⊃ APTransportPackage（4B BE 总长、偏移 16 处 type="comm"）」写进该 socket。
-         * 密钥与读取方向同源（OUTPUT 标签 = 手机→接收端方向，2026-08 对照源码确认）。
+         * 密钥默认与读取方向同源（OUTPUT 标签 = 手机→接收端方向，2026-08 对照源码确认）；
+     * 通道增强开关打开时改为 INPUT/OUTPUT 双密钥，见 [IapTunnelCompat.tunnelKeys]。
          * 返回是否写出（socket 关闭/异常返回 false，调用方仅记录一次）。
          */
         fun writeIapBytes(bytes: ByteArray): Boolean {
@@ -2128,20 +2150,43 @@ class AirPlayClient(
         }
 
         /** 把一段链路字节封成**一个** comm 包写出（[writeIapBytes] 的单包实现）。 */
-        private fun writeIapPackage(bytes: ByteArray): Boolean {
+        private fun writeIapPackage(bytes: ByteArray): Boolean = writeTransportPackage(bytes)
+
+        /**
+         * 32B APTransportPackage 统一封装。
+         *
+         * - 数据帧：偏移 16 写 `comm`；增强开关下偏移 20..28 写自增序号。
+         * - 保活帧：偏移 4 写 `sync`/`rply`，偏移 16 全 0，20..28 回填对端序号。
+         */
+        private fun writeTransportPackage(
+            payload: ByteArray,
+            keepaliveTag: String? = null,
+            echoSequence: ByteArray? = null,
+        ): Boolean {
             if (socket.isClosed || !socket.isConnected) return false
             return try {
-                val size = TUNNEL_PACKAGE_HEADER_BYTES + bytes.size
+                val size = TUNNEL_PACKAGE_HEADER_BYTES + payload.size
                 val plain = ByteArray(size)
                 plain[0] = (size ushr 24).toByte()
                 plain[1] = (size ushr 16).toByte()
                 plain[2] = (size ushr 8).toByte()
                 plain[3] = size.toByte()
-                plain[16] = 'c'.code.toByte()
-                plain[17] = 'o'.code.toByte()
-                plain[18] = 'm'.code.toByte()
-                plain[19] = 'm'.code.toByte()
-                bytes.copyInto(plain, TUNNEL_PACKAGE_HEADER_BYTES)
+                if (keepaliveTag != null) {
+                    keepaliveTag.toByteArray(Charsets.US_ASCII).copyInto(plain, 4)
+                } else {
+                    "comm".toByteArray(Charsets.US_ASCII).copyInto(plain, 16)
+                }
+                if (AirPlayTransportOption.enhanced && plain.size >= 28) {
+                    val sequence =
+                        if (echoSequence != null && echoSequence.size >= 8) {
+                            echoSequence.copyOfRange(0, 8)
+                        } else {
+                            ByteArray(8) { index -> (packageSequence ushr (56 - index * 8)).toByte() }
+                        }
+                    sequence.copyInto(plain, 20)
+                    if (echoSequence == null) packageSequence++
+                }
+                payload.copyInto(plain, TUNNEL_PACKAGE_HEADER_BYTES)
                 val aad =
                     byteArrayOf(
                         (size and 0xFF).toByte(),
@@ -2169,6 +2214,13 @@ class AirPlayClient(
                     log("$logPrefix: 写出失败 - ${error.message}")
                 }
                 false
+            }
+        }
+
+        /** 收到 32B `sync` 保活包：原样带回 8B 序号并以 `rply` 回包。 */
+        private fun writeKeepaliveReply(sequence: ByteArray) {
+            if (writeTransportPackage(ByteArray(0), keepaliveTag = "rply", echoSequence = sequence)) {
+                log("$logPrefix: 收到 sync 保活 → 回 rply（8B seq 原样带回）")
             }
         }
 
@@ -2232,6 +2284,14 @@ class AirPlayClient(
                         ((buffer[offset + 2].toInt() and 0xFF) shl 8) or
                         (buffer[offset + 3].toInt() and 0xFF)
                 if (size < 32 || buffer.size - offset < size) break
+                if (AirPlayTransportOption.enhanced) {
+                    val tag = String(buffer, offset + 4, 4, Charsets.US_ASCII)
+                    if (tag == "sync") {
+                        writeKeepaliveReply(buffer.copyOfRange(offset + 20, minOf(offset + 28, offset + size)))
+                        offset += size
+                        continue
+                    }
+                }
                 val messageType = String(buffer, offset + 16, 4, Charsets.US_ASCII)
                 if (messageType == "comm") {
                     val body = buffer.copyOfRange(offset + 32, offset + size)
@@ -2270,27 +2330,44 @@ class AirPlayClient(
      * SETUP type-130 iAP 隧道并连接车机 dataPort。失败返回 null（会话继续，触摸不可用）。
      * 手机→车机方向用 [sendIap]（事件通道 iAPSendMessage）。
      */
-    fun runIapTunnel(sessionKey: ByteArray?): IapTunnelClient? {
+    fun runIapTunnel(
+        sessionKey: ByteArray?,
+        enabledFeatures: List<String>? = null,
+    ): IapTunnelClient? {
         // 隧道 socket 用 DataStream 密钥加密，未配对会话没有共享密钥可派生 → 跳过。
         if (sessionKey == null) {
             log("TUNNEL: 未配对会话没有共享密钥——跳过 iAP 隧道（触摸不可用）")
             return null
         }
+        val enhanced = AirPlayTransportOption.enhanced
+        if (enhanced && !IapTunnelCompat.iapChannelAllowed(enabledFeatures, negotiatedInfo?.get("features"))) {
+            log("TUNNEL: 能力协商明确不含 iAPChannel——按门控跳过 type-130 隧道")
+            return null
+        }
         val host = receiverHost() ?: return null
         val seed = (System.currentTimeMillis() % 0x7FFF_FFFFL) + 1L
         val connectionId = java.security.SecureRandom().nextLong() and Long.MAX_VALUE or 1L
+        val streamSpec =
+            linkedMapOf<String, Any?>(
+                "type" to 130L,
+                "clientTypeUUID" to IAP_DATASTREAM_UUID,
+                "seed" to seed,
+                "streamConnectionID" to connectionId,
+            )
+        if (enhanced) {
+            // 外部规范补全的五个字段：只有开关打开时才发，老车机 SETUP 字节不变。
+            streamSpec["controlType"] = 2L
+            streamSpec["clientUUID"] = UUID.randomUUID().toString().uppercase()
+            streamSpec["channelID"] = IapTunnelCompat.channelId(
+                DeviceIdentity.cachedBluetoothMac() ?: DeviceIdentity.PLACEHOLDER_MAC,
+            )
+            streamSpec["wantsDedicatedSocket"] = true
+            streamSpec["sendMessageAsIs"] = true
+        }
         val body =
             BinaryPlist.encode(
                 linkedMapOf(
-                    "streams" to
-                        listOf(
-                            linkedMapOf<String, Any?>(
-                                "type" to 130L,
-                                "clientTypeUUID" to IAP_DATASTREAM_UUID,
-                                "seed" to seed,
-                                "streamConnectionID" to connectionId,
-                            ),
-                        ),
+                    "streams" to listOf(streamSpec),
                 ),
             )
         val (statusLine, responseBody) =
@@ -2320,12 +2397,14 @@ class AirPlayClient(
             log("TUNNEL: SETUP 应答无 dataPort（streams=$streams）")
             return null
         }
-        val key =
+        val sharedKey =
             AirPlayCrypto.hkdfSha512(
                 sessionKey,
                 "DataStream-Salt$seed".toByteArray(Charsets.US_ASCII),
                 "DataStream-Output-Encryption-Key".toByteArray(Charsets.US_ASCII),
             )
+        // 增强开关下收发各用独立密钥；关掉时依然共用 OUTPUT 密钥（旧行为）。
+        val keys = if (enhanced) IapTunnelCompat.tunnelKeys(sessionKey, seed) else sharedKey to sharedKey
         val tcp =
             try {
                 Socket()
@@ -2335,8 +2414,11 @@ class AirPlayClient(
         return try {
             tcp.tcpNoDelay = true
             tcp.connect(java.net.InetSocketAddress(host, dataPort), 5_000)
-            log("TUNNEL: ✓ iAP 隧道已建立 $host:$dataPort（seed=$seed）")
-            val client = IapTunnelClient(tcp, key)
+            if (AirPlayTransportOption.keepAlive) {
+                TcpLiveness.configure(tcp, "iap-tunnel") { line -> log(line) }
+            }
+            log("TUNNEL: ✓ iAP 隧道已建立 $host:$dataPort（seed=$seed，增强=$enhanced）")
+            val client = IapTunnelClient(tcp, keys.first, writeKey = keys.second)
             client.startReading()
             iapTunnel = client
             client
@@ -2461,6 +2543,13 @@ class AirPlayClient(
     var artworkSource: ((Int) -> ByteArray?)? = null
 
     /**
+     * 车机 CANCEL 封面传输的回调（入参 = transferId）。由 SessionController 注入，
+     * 用于清掉那一侧的封面状态，让同一张图换新 id 重传。见
+     * [VirtualIap2Link.onArtworkCancelled]。
+     */
+    var onArtworkCancelled: ((Int) -> Unit)? = null
+
+    /**
      * 通话状态提供者（iAP2 `CallState`：0=无通话、1=来电、2=拨出、3=通话中），
      * 供虚拟 iAP2 链路的 0x4155 CallStateUpdate 使用。
      *
@@ -2490,6 +2579,7 @@ class AirPlayClient(
                     it.onMediaKey = { keyCode -> onMediaKey?.invoke(keyCode) }
                     it.onHidKeysReleased = { usages -> onHidKeysReleased?.invoke(usages) }
                     it.onLocationSamples = { sentences -> onLocationSamples?.invoke(sentences) }
+                    it.onArtworkCancelled = { id -> onArtworkCancelled?.invoke(id) }
                     it.begin()
                     iapLink = it
                 }

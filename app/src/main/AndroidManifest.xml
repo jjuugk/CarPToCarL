@@ -53,7 +53,16 @@
          本 App 自用、不分发到 Play，不受其对该权限的政策限制。 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- 系统伴生设备 presence（Android 12+，主唤醒通道，2026-11-30）：
+         关联后系统直接绑定 CompanionDeviceService 投递 onDeviceAppeared，进程被杀/锁屏也能收到。
+         三项权限都是普通权限，安装即授予，不需要运行时弹框；真正的用户确认在
+         CompanionDeviceManager.associate() 的系统对话框里。 -->
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_RUN_IN_BACKGROUND" />
+    <uses-permission android:name="android.permission.REQUEST_COMPANION_START_FOREGROUND_SERVICES_FROM_BACKGROUND" />
+    <uses-permission android:name="android.permission.REQUEST_OBSERVE_COMPANION_DEVICE_PRESENCE" />
+
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
     <uses-feature android:name="android.hardware.wifi" android:required="false" />
 
     <queries>
@@ -107,22 +116,41 @@
             android:name=".service.NotificationActionReceiver"
             android:exported="false" />
 
-        <!-- 靠近车机自动启动（2026-10-30）：只听系统蓝牙 ACL 事件——车机进入范围后
-             自己回连手机时系统会投递 ACTION_ACL_CONNECTED，据此识别「车来了」。
-             这是静默检测的全部实现：不扫描、不轮询、无常驻服务、无常驻通知。
-             静态注册的用意是 App 没打开、进程没起来也能收到（系统投递时拉起进程）。
-
+        <!-- 靠近车机自动启动（2026-10-30，2026-11-30 拆分）：只收 ACL_CONNECTED，
+             由 CarApproachWake 统一判定并拉起界面。静态注册是为了进程被杀后系统能重新拉起它。
              exported 必须为 true：ACL_* 由系统蓝牙栈（独立进程）投递，exported="false"
-             只放行「同 uid」的广播，车机连上来时这条广播会被直接丢掉、表现为完全不触发。
-             该 action 在系统侧属 protected-broadcast，第三方应用无法伪造，故不担心被滥用。 -->
+             只放行同 uid 广播，车机连上来时会直接丢掉。该 action 属 protected-broadcast。
+             本组件随「靠近车机自动启动」开关动态启停（setComponentEnabledSetting）。 -->
         <receiver
             android:name=".bt.CarApproachReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- ACL_DISCONNECTED 必须常驻（2026-11-30）：它是车机远离 30 秒收摊的唯一
+             触发源。若跟着上面的自动启动开关一起禁用，用户关掉自动拉起后进程永远不收摊。
+             只处理断开，不拉界面；受保护广播同样无法被第三方伪造。 -->
+        <receiver
+            android:name=".bt.CarAclDisconnectReceiver"
+            android:exported="true">
+            <intent-filter>
                 <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
             </intent-filter>
         </receiver>
+
+        <!-- 系统伴生设备 presence（Android 12+ 主通道）：系统按 association 绑定本服务并
+             投递 onDeviceAppeared；回调仍走 CarApproachWake 拉前台，不做后台直连。
+             BIND_COMPANION_DEVICE_SERVICE 由系统签名权限保护，exported=true 是系统绑定所必需。 -->
+        <service
+            android:name=".bt.CarCompanionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_COMPANION_DEVICE_SERVICE">
+            <intent-filter>
+                <action android:name="android.companion.CompanionDeviceService" />
+            </intent-filter>
+        </service>
 
         <!-- 车机远离后的收摊闹钟（2026-10-30）：蓝牙断开 30 秒未回连 → 结束会话、
              停保活服务、退出进程。

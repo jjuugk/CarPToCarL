@@ -9,7 +9,7 @@
 | 手机与接收端 | 实测结果 |
 | --- | --- |
 | 国行 Galaxy S24 → DiPlay | `1.2.70-samsung-test3` 实测出画和触控正常。CarLife+ 实际码流与 DiPlay 触控视图均为 **2296×1080**，该轮未触发 720p 回退。 |
-| 国行 Galaxy S24 → Porsche Macan EV | `1.2.90-samsung-test5` 已收到本机引擎的 1280×720 首帧，车机侧尚未建立 iAP2 会话。`test6` 待实车复测。 |
+| 国行 Galaxy S24 → Porsche Macan EV | `1.2.90-samsung-test5` 已收到本机引擎的 1280×720 首帧，车机侧尚未建立 iAP2 会话。`test7` 待实车复测。 |
 
 DiPlay 成功的一轮从接收端连接到真实画面约 22 秒，其中本机 CarLife+ 引擎接通后约 2.3 秒收到首帧。具体时间以当次设备和连接状态为准。
 
@@ -19,7 +19,7 @@ DiPlay 成功的一轮从接收端连接到真实画面约 22 秒，其中本机
 - **按接收端尺寸初始化**。每次创建本机 CarLife+ 引擎会话时读取最近一次接收端通告的画布尺寸，包括同一次应用运行中的重连。没有记录时使用 1280×720。
 - **首帧超时回退**。三星设备已下发编码初始化、所申请的宽或高超过 1280×720、且约 10 秒仍未收到引擎帧时，本次引擎会话尝试一次 1280×720。触控继续使用接收端视图坐标。
 - **连接日志**。「复制日志」和导出日志可保留较早的关键事件，包括接收端通告尺寸、编码申请、引擎确认、引擎首帧、SPS 实际尺寸和提示帧。iAP2 协商中止时记录通道耗时、成功写入量、收到的字节数和对端帧数。
-- **独立测试包**。Debug 版为 `1.2.93-samsung-test6`，包名 `io.github.shaonialife.carptocar.samsungtest6`，可与 test5 和上游原版并存。首次打开需单独授权并配置目标车机。
+- **测试包**。Debug 版为 `1.2.97-samsung-test7`，包名 `io.github.shaonialife.carptocar.samsungtest4`。使用原三星测试签名构建的 APK 可覆盖 test4/test5 并保留配置，也可与 test6 和上游原版并存。GitHub Actions 的调试签名独立生成。
 
 ## 使用方法
 
@@ -27,6 +27,8 @@ DiPlay 成功的一轮从接收端连接到真实画面约 22 秒，其中本机
 2. 在手机中打开 **三星车联 → 百度 CarLife+ → 无线连接**。如果应用中显示「打开三星车联设置」，也可从该入口进入。
 3. 让 DiPlay 进入无线接收模式，用本应用启动连接。如果接收端先显示「已连接，但没有 CarLife 画面」，进入上述无线连接页并等待本机引擎出帧。
 4. 若仍停在提示页，通过应用的「复制日志」或「导出日志」查看本轮编码请求、确认回包和首帧记录。对外分享日志前请移除设备标识、蓝牙地址和网络信息。
+
+已指定目标车机时，应用只连接此设备。换车或用 DiPlay 做对照时，请在「连接准备」中改选接收端，或切到「自动（不指定目标）」。蓝牙可发现默认关闭。确需在车机上搜索新手机时，可在「连接准备」中开启蓝牙可发现，再手动点「启动连接」并确认系统弹窗。
 
 ## 构建 Debug APK
 
@@ -42,4 +44,4 @@ GitHub Actions 的 **Android Debug APK** 工作流会在 `main` 或 `samsung-ups
 
 ## 上游
 
-基于 [jjuugk/CarPToCarL `v1.2.93`](https://github.com/jjuugk/CarPToCarL/tree/v1.2.93)，包含 `v1.2.91` 的 Wi‑Fi iAP2、AirPlay 蓝牙交接和导航音频更新，以及 `v1.2.93` 的 CarLife 旋钮硬键支持（默认关闭）。详见 [上游变更记录](CHANGELOG.md) 和 [上游使用说明](https://github.com/jjuugk/CarPToCarL/blob/v1.2.93/README.md)。感谢上游作者以及 [CarDeck](https://github.com/shaonialife/cardeck) 项目。
+基于 [jjuugk/CarPToCarL `v1.2.97`](https://github.com/jjuugk/CarPToCarL/tree/v1.2.97)，包含 `v1.2.94` 的封面及 AirPlay 更新、`v1.2.95` 的还屏和目标设备绑定修复、`v1.2.96` 的导航箭头重传，以及 `v1.2.97` 的伴生设备唤醒和可发现设置。详见 [上游变更记录](CHANGELOG.md) 和 [上游使用说明](https://github.com/jjuugk/CarPToCarL/blob/v1.2.97/README.md)。感谢上游作者以及 [CarDeck](https://github.com/shaonialife/cardeck) 项目。

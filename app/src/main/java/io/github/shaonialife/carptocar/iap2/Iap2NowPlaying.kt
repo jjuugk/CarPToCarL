@@ -116,6 +116,7 @@ object Iap2NowPlaying {
     internal const val PLAYBACK_REPEAT = 0x0006
     internal const val PLAYBACK_APP_NAME = 0x0007
     internal const val PLAYBACK_APP_BUNDLE_ID = 0x0010
+    internal const val PLAYBACK_SPEED = 0x000C
 
     /** 组号：0 = media item，1 = playback。 */
     const val GROUP_MEDIA_ITEM = 0
@@ -129,6 +130,28 @@ object Iap2NowPlaying {
         np: CarPlayNowPlaying,
         requestedFields: Map<Int, Set<Int>>? = null,
     ): ByteArray = Iap2Csm.encode(Iap2MessageIds.NOW_PLAYING_UPDATE, body(np, requestedFields))
+
+    /**
+     * 450ms 进度心跳：只带 `GROUP_PLAYBACK`，**绝不带** `GROUP_MEDIA_ITEM` 与 `0x001A`。
+     *
+     * 车机若每 450ms 收到一次封面编号，会反复重新请求封面、卡片闪图——这是
+     * 外部规范反复强调的红线。只在封面协议 v2 开关下由链路层调用。
+     */
+    fun encodeHeartbeat(np: CarPlayNowPlaying): ByteArray =
+        Iap2Csm.encode(Iap2MessageIds.NOW_PLAYING_UPDATE, heartbeatBody(np))
+
+    /** 心跳帧的参数体（测试可直接校验字段构成）。 */
+    fun heartbeatBody(np: CarPlayNowPlaying): ByteArray {
+        val speed = if (np.status == STATUS_PLAYING) 100 else 0
+        val playback =
+            Iap2Csm.u8(PLAYBACK_STATUS, np.status) +
+                Iap2Csm.u32(PLAYBACK_ELAPSED, np.elapsedMs.toLong()) +
+                Iap2Csm.u8(PLAYBACK_SHUFFLE, np.shuffleMode) +
+                Iap2Csm.u8(PLAYBACK_REPEAT, np.repeatMode) +
+                Iap2Csm.string(PLAYBACK_APP_NAME, np.appName.orEmpty()) +
+                Iap2Csm.u16(PLAYBACK_SPEED, speed)
+        return Iap2Csm.param(GROUP_PLAYBACK, playback)
+    }
 
     /**
      * 只返回**参数体**（不含 `0x4040 | len | msgId` 帧头）。

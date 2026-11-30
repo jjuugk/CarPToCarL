@@ -16,6 +16,118 @@
 
 ---
 
+### 1.2.97 —— 2026-11-30（自动拉起通道重构，正式版）
+
+**一、自动拉起：两条通道，一个入口**
+
+- 新增 `bt/CarApproachWake`：ACL 广播与系统伴生设备 presence 统一做地址/节流/抑制判定，
+  命中后只拉 `MainActivity + EXTRA_CAR_APPROACH`，由前台走完整链路——后台直连虽能握手，
+  但出流那一段起不来（1.2.2 实车结论）。
+- 伴生设备（Android 12+）为主通道：设置页「增强发现（伴生设备唤醒）」显式申请系统关联后
+  `startObservingDevicePresence`，`onDeviceAppeared` 在冷启动/锁屏/进程被杀时都能收到；
+  API 31/32 与 33+ 双分支实现。未实车回归，先作为增强通道，ACL 广播继续兜底。
+- ACL 接收器拆分：`ACL_CONNECTED` 随「靠近车机自动启动」开关动态启停；`ACL_DISCONNECTED`
+  常驻保留 30 秒收摊，避免关掉自动拉起后进程永不退出。
+- 常驻通知与「被系统拦下」提示的 PendingIntent 补 `EXTRA_CAR_APPROACH`，点通知能重新武装自动连接。
+- 感谢群友提供的系统伴生设备拉起方案（Release 页附致谢图片）。
+
+**二、收摊不再「一次判定定终身」**
+
+- `CarIdleGuard.onTimeout()` 命中 `STREAMING` / `UI_VISIBLE` 时重排复查闹钟（10 秒 / 30 秒），
+  直到条件变成 `CLOSE` 才收摊。修复 `disableBluetooth` 交接断 ACL 后，10:12 判「仍在推流」
+  就不退出、10:15 会话结束也没人再启动计时，进程一直挂着的问题。
+
+**三、蓝牙可发现弹窗默认不再出现**
+
+- 新增 `bt/DiscoverableOption`（`bt_request_discoverable_v1`，默认关）；已配对车机按配对关系
+  回连即可，不需要手机回应 inquiry。
+- 只有手动点「启动连接」且开关打开时才请求系统可发现授权；自动拉起路径永不弹框。
+  权限授权后续跑沿用原始手动/自动来源，不会把自动路径误判成手动。
+
+**四、静默触发修复**
+
+- `car_approach_silent_ui` 的 1.2 秒退后台抽成 `scheduleSilentExit`，`onCreate`（冷启动）与
+  `onNewIntent`（任务栈复用，即第二次以后靠近的正常路径）都执行；用户正盯着界面时不弹走。
+  修复了「第一次静默、以后必弹界面」看起来像开关失效的问题。
+
+**五、工程**
+
+- 新增 `docs/current/auto-wake-channels.md`；现行文档索引 15→16 篇。
+- 全量 JVM 单测 1165 项通过；合规脚本通过；lint 相对基线零新增。
+
+### 1.2.96 —— 2026-11-29（导航箭头缓存修复，正式版）
+
+- **修「文字左转、箭头右转」**：车机 CANCEL 导航箭头图后，旧实现只清当前封面槽，
+  「相同箭头图不重复发送」又按旧指纹取回那个已作废编号，车机认为收过不再来要图，
+  屏幕上就一直挂着上一张成功收下的箭头（实车日志 16:03 两张图都 SUCCESS→CANCEL，
+  16:06 转回左转后再无任何箭头图传输）。
+- `onArtworkCancelled()` 命中导航封面时按编号剔掉指纹表条目，并立即补推一次 `0x5001`，
+  下一帧分配新编号、车机重新拉图。
+- 指纹表抽成纯数据类 `media/NavArtworkIdCache.kt`（`removeId`），新增 2 条 JVM 单测；
+  全量 1162 例通过。
+
+### 1.2.95 —— 2026-11-29（还屏竞争修复 + 目标车机严格绑定，正式版）
+
+**一、AirPlay 还屏后立刻反悔 / 概率性拿不回来**
+
+- `transferType=2`（归还）现在清掉未结束的借用者；此前只改永久归属，`entity` 仍判车机，
+  `reconcile()` 直接 return，车机不发第二次 `requestUI` 时画面永久回不来。
+- 屏幕申请发布撞上车机改判（`carRevision` 变化或 `status≠0`）时不再丢请求，300ms 有界重试 2 次。
+- 恢复挂载被拒（SETUP/RECORD 期间车机又改判，实车日志 20ms 内 RVC_END → POPUP）时重新排队请求，
+  不再干等下一条 `requestUI`。车机仍借屏（仅实验开关开启时尊重）或 `takeConstraint` 禁抢则放弃。
+- 常规模式 `requestUI` 的 `overrideBorrow` 行为逐字节不变。
+
+**二、蓝牙指定目标改为严格绑定**
+
+- 移除 1.0.0 引入的「连续 2 轮失败 → 放开目标限制」软回退（`targetSoftFallback`、
+  `targetFailRounds`、`TARGET_FALLBACK_ROUNDS`）。
+- 指定目标后出站只连该地址，未命中则空转等待；入站永远拒绝非目标设备。
+- 未指定目标时的候选过滤保持不变。换车需改选目标或切「自动（不指定目标）」；
+  代价是目标车不在窗口内会一直等（回到 1.0.0 之前的体感）。
+
+**三、工程**
+
+- `docs/current/PROTOCOL-NOTES.md` §17 记录严格绑定；全量 1160 例单测通过。
+
+### 1.2.94 —— 2026-11-29（封面协议对齐 + 承载通道增强，正式版）
+
+> 本版按外部《无线 CarPlay 专辑封面全链路设计规范》逐节核对，落地 P0 封面修复、
+> 两套默认开的实验增强，并修掉实车日志里「CANCEL 后封面永久不显示」的卡死。
+> 感谢群友反馈与提供规范/实车日志，让这些问题得以定位。
+
+**一、封面 P0 修复（直接生效，与开关无关）**
+
+- 切歌时先把旧 id 的排队/待确认分块从链路队列撤回，再排 CANCEL——旧分片不再排在 CANCEL 前继续发。
+- `0x5002` 退订：清 `nowPlayingSubscribed`、取消在途封面，停掉 1.5s 轮询的无效上报。
+- 封面超时改按 id 记账：空闲 5s / 总 30s，START 后重置总超时；去掉 `markUnsupported()`
+  的进程级全局拉黑，下一首新 id 照常传。
+- 车机 CANCEL 封面 → 回调 SessionController 清 `artworkKey/artworkBytes/artworkId`，
+  同一张图换新 id 重传；带 `ART_CANCEL_MAX_RETRIES=2` 防 CANCEL↔重传死循环。
+  修复 2026-11-29 宝马 G38 实车日志里 CANCEL id=7/9/1 后封面永久不显示的问题。
+- http(s) 封面下载走 `INTERNET+VALIDATED` 网络，2MB 上限、5s 超时、失败 2s 冷却。
+- `chunkLimit<=0` 立即中止回 FT_CANCEL；RST/Dead 清封面状态与 `unacknowledged`。
+
+**二、封面协议增强（默认开，设置页入口隐藏，连点标题 10 次解锁）**
+
+- `FT_SUCCESS` 手机侧回发、`FT_PAUSE/START` 续传、15ms 分片泵 + 背压、450ms playback-only
+  心跳、按车机 `maxLength` 动态分片（封顶 1800B）、SHA-256 去重。
+- 4 级黏性选台、中心正方形裁剪、≤600×600、JPEG 质量阶梯 82→70→58→46、≤256KB。
+
+**三、AirPlay 承载通道增强（默认开，同上隐藏；KeepAlive 可单独关）**
+
+- A1 type-130 SETUP 补 5 字段；A2 隧道 socket 独立 KeepAlive；A3 INPUT/OUTPUT 双密钥；
+  A4 数据帧写序号 + `sync/rply`；A5 裸 `0x4040` CSM 旁路并关封面；A6 `/feedback` 5s
+  超时 + 非 200 关 socket；A7 `iAPChannel` 能力门控（只在明确否定时拒绝）。
+
+**四、并发与工程**
+
+- D1：宿主 provider 回调挪到 `VirtualIap2Link.lock` 外（锁外快照 + 派发队列），消掉锁序反转。
+- D3：新增 5s 双线程并发压测；0x5001 ACK 开关（默认关，隐藏项之外单独可见）。
+
+全量单测 1158 项通过；合规脚本通过。外部规范原文已归档 `docs/archive/carplay-artwork-protocol-spec-20261128.md`。
+
+---
+
 ### 1.2.93 —— 2026-11-28（车机旋钮原生硬键支持，正式版）
 
 > 本版打通 CarLife `0x68008` 原生硬键链路。**默认行为不变**（旋钮仍把转动翻译成滑动、

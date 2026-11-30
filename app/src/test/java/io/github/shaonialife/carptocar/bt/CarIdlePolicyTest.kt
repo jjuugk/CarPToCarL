@@ -65,4 +65,21 @@ class CarIdlePolicyTest {
     fun `计时窗口是 30 秒`() {
         assertEquals(30_000L, CarIdlePolicy.IDLE_TIMEOUT_MILLIS)
     }
+
+    @Test
+    fun `推流时 10 秒后复查`() {
+        assertEquals(10_000L, CarIdlePolicy.recheckDelayMillis(verdict(streaming = true)))
+    }
+
+    @Test
+    fun `界面可见时 30 秒后复查`() {
+        assertEquals(30_000L, CarIdlePolicy.recheckDelayMillis(verdict(uiVisible = true)))
+    }
+
+    @Test
+    fun `回连与收摊都不再重排闹钟`() {
+        // 回连由 ACL_CONNECTED 路径接管计时；CLOSE 马上收摊，都不需要复查。
+        assertEquals(null, CarIdlePolicy.recheckDelayMillis(verdict(aclConnected = true)))
+        assertEquals(null, CarIdlePolicy.recheckDelayMillis(verdict()))
+    }
 }

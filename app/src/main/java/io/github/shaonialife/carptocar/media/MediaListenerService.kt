@@ -6,6 +6,7 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.service.notification.NotificationListenerService
+import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.SessionController
 
 /**
@@ -125,6 +126,9 @@ class MediaListenerService : NotificationListenerService() {
      *  封面字段滞后），空结果只保持 2 秒，之后重试直到封面就绪。 */
     private var artEmptyAt = 0L
 
+    /** 黏性选台：记住上次选中的控制器，列表重排时不轻易切走。 */
+    private var preferredControllerToken: android.media.session.MediaSession.Token? = null
+
     /** 封面 uri 解码专用单线程（串行；主线程不能做 IO/解码）。 */
     private val artExecutor =
         java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -184,10 +188,19 @@ class MediaListenerService : NotificationListenerService() {
                 MediaSessionsState.publish(null)
                 return
             }
+        // 黏性选台：优先保持上次正在播放的会话，避免播放器列表重排时被另一条
+        // 保活/缓存会话顶掉；其次才是首个 PLAYING / 上次选中的暂停会话 / 首个有元数据。
+        val previous = preferredControllerToken
+        val previousController = controllers.firstOrNull { it.sessionToken == previous }
         val picked =
-            controllers.firstOrNull {
-                it.playbackState?.state == PlaybackState.STATE_PLAYING
-            } ?: controllers.firstOrNull { it.metadata != null }
+            when {
+                previousController?.playbackState?.state == PlaybackState.STATE_PLAYING -> previousController
+                else ->
+                    controllers.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+                        ?: previousController
+                        ?: controllers.firstOrNull { it.metadata != null }
+            }
+        preferredControllerToken = picked?.sessionToken
         // 保存活跃会话控制器：供车机媒体键直投（transportControls）使用，
         // 不依赖 AudioManager 焦点路由（避免被 CarPToCarL 自身 AudioTrack 抢占）。
         MediaSessionsState.activeController = picked
@@ -241,7 +254,7 @@ class MediaListenerService : NotificationListenerService() {
             if (cachedArt != null) return cachedArt
             // 键没变但封面为空：2 秒内不重试（getBitmap 有成本），超后重提取——
             // app 在切歌后补封面（bitmap 键从无到有）靠这条路兜住
-            if (now - artEmptyAt < 2_000) return null
+            if (now - artEmptyAt < ArtworkDownloader.FAILURE_COOLDOWN_MILLIS) return null
         }
         lastArtKey = key
         cachedArt = null
@@ -257,16 +270,11 @@ class MediaListenerService : NotificationListenerService() {
         if (artUri != null) {
             // 解码在专用线程；就绪后不主动 refresh——periodicRefresh 下一轮（≤1s）拉取
             artExecutor.execute {
-                val bmp =
-                    runCatching {
-                        val input =
-                            if (artUri.startsWith("http")) {
-                                java.net.URL(artUri).openStream()
-                            } else {
-                                contentResolver.openInputStream(android.net.Uri.parse(artUri))
-                            }
-                        input?.use { android.graphics.BitmapFactory.decodeStream(it) }
-                    }.getOrNull()
+                val bytes = loadArtBytes(artUri)
+                if (bytes == null && key == lastArtKey) {
+                    artEmptyAt = android.os.SystemClock.elapsedRealtime()
+                }
+                val bmp = bytes?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size) }
                 if (bmp != null && key == lastArtKey) {
                     cachedArt = scaleArt(bmp)
                 }
@@ -275,14 +283,76 @@ class MediaListenerService : NotificationListenerService() {
         return null
     }
 
-    /** 封面缩到 ≤512px（卡片显示 ~120dp，控制内存）。 */
-    private fun scaleArt(src: android.graphics.Bitmap): android.graphics.Bitmap {
-        val maxSide = maxOf(src.width, src.height)
-        if (maxSide <= 512) return src
+    /**
+     * 找一条真正能上网的网络（通常是蜂窝）。
+     *
+     * 车机 AP 自己声明了「无公网」（`WifiCarPlayConnector` 会 remove INTERNET），
+     * 所以 http(s) 封面绝不能走默认网络——`URL.openStream()` 在投屏时必失败。
+     */
+    private fun validatedNetwork(): android.net.Network? {
+        val manager =
+            getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+                as? android.net.ConnectivityManager ?: return null
+        return runCatching {
+            manager.allNetworks.firstOrNull { network ->
+                manager.getNetworkCapabilities(network)?.let { caps ->
+                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                        caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                } == true
+            }
+        }.getOrNull()
+    }
+
+    /** 封面字节：http(s) 走 validated 网络 + 5s 超时，其它 scheme 走 ContentResolver。 */
+    private fun loadArtBytes(artUri: String): ByteArray? {
+        if (!artUri.startsWith("http", ignoreCase = true)) {
+            return ArtworkDownloader.read(artUri) { source ->
+                contentResolver.openInputStream(android.net.Uri.parse(source))
+            }
+        }
+        val network = validatedNetwork() ?: return null
+        return ArtworkDownloader.read(artUri) { source ->
+            val connection =
+                network.openConnection(java.net.URL(source)) as java.net.HttpURLConnection
+            connection.connectTimeout = ArtworkDownloader.TIMEOUT_MILLIS
+            connection.readTimeout = ArtworkDownloader.TIMEOUT_MILLIS
+            connection.inputStream
+        }
+    }
+
+    /** 封面缩到 ≤512px（卡片显示 ~120dp，控制内存）；v2 下先做中心正方形裁剪。 */
+    private fun scaleArt(input: android.graphics.Bitmap): android.graphics.Bitmap {
+        val src =
+            if (ArtworkProtocolOption.enabled &&
+                input.config == android.graphics.Bitmap.Config.HARDWARE
+            ) {
+                input.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+            } else {
+                input
+            }
+        val source =
+            if (ArtworkProtocolOption.enabled) {
+                val side = minOf(src.width, src.height)
+                if (src.width == side && src.height == side) {
+                    src
+                } else {
+                    android.graphics.Bitmap.createBitmap(
+                        src,
+                        (src.width - side) / 2,
+                        (src.height - side) / 2,
+                        side,
+                        side,
+                    )
+                }
+            } else {
+                src
+            }
+        val maxSide = maxOf(source.width, source.height)
+        if (maxSide <= 512) return source
         val sample =
             generateSequence(1) { it * 2 }.first { maxSide / it <= 512 }
         return android.graphics.Bitmap
-            .createScaledBitmap(src, src.width / sample, src.height / sample, true)
+            .createScaledBitmap(source, source.width / sample, source.height / sample, true)
     }
 }
 
