@@ -16,6 +16,45 @@
 
 ---
 
+### 1.2.97 —— 2026-11-30（自动拉起通道重构，正式版）
+
+**一、自动拉起：两条通道，一个入口**
+
+- 新增 `bt/CarApproachWake`：ACL 广播与系统伴生设备 presence 统一做地址/节流/抑制判定，
+  命中后只拉 `MainActivity + EXTRA_CAR_APPROACH`，由前台走完整链路——后台直连虽能握手，
+  但出流那一段起不来（1.2.2 实车结论）。
+- 伴生设备（Android 12+）为主通道：设置页「增强发现（伴生设备唤醒）」显式申请系统关联后
+  `startObservingDevicePresence`，`onDeviceAppeared` 在冷启动/锁屏/进程被杀时都能收到；
+  API 31/32 与 33+ 双分支实现。未实车回归，先作为增强通道，ACL 广播继续兜底。
+- ACL 接收器拆分：`ACL_CONNECTED` 随「靠近车机自动启动」开关动态启停；`ACL_DISCONNECTED`
+  常驻保留 30 秒收摊，避免关掉自动拉起后进程永不退出。
+- 常驻通知与「被系统拦下」提示的 PendingIntent 补 `EXTRA_CAR_APPROACH`，点通知能重新武装自动连接。
+- 感谢群友提供的系统伴生设备拉起方案（Release 页附致谢图片）。
+
+**二、收摊不再「一次判定定终身」**
+
+- `CarIdleGuard.onTimeout()` 命中 `STREAMING` / `UI_VISIBLE` 时重排复查闹钟（10 秒 / 30 秒），
+  直到条件变成 `CLOSE` 才收摊。修复 `disableBluetooth` 交接断 ACL 后，10:12 判「仍在推流」
+  就不退出、10:15 会话结束也没人再启动计时，进程一直挂着的问题。
+
+**三、蓝牙可发现弹窗默认不再出现**
+
+- 新增 `bt/DiscoverableOption`（`bt_request_discoverable_v1`，默认关）；已配对车机按配对关系
+  回连即可，不需要手机回应 inquiry。
+- 只有手动点「启动连接」且开关打开时才请求系统可发现授权；自动拉起路径永不弹框。
+  权限授权后续跑沿用原始手动/自动来源，不会把自动路径误判成手动。
+
+**四、静默触发修复**
+
+- `car_approach_silent_ui` 的 1.2 秒退后台抽成 `scheduleSilentExit`，`onCreate`（冷启动）与
+  `onNewIntent`（任务栈复用，即第二次以后靠近的正常路径）都执行；用户正盯着界面时不弹走。
+  修复了「第一次静默、以后必弹界面」看起来像开关失效的问题。
+
+**五、工程**
+
+- 新增 `docs/current/auto-wake-channels.md`；现行文档索引 15→16 篇。
+- 全量 JVM 单测 1165 项通过；合规脚本通过；lint 相对基线零新增。
+
 ### 1.2.96 —— 2026-11-29（导航箭头缓存修复，正式版）
 
 - **修「文字左转、箭头右转」**：车机 CANCEL 导航箭头图后，旧实现只清当前封面槽，
