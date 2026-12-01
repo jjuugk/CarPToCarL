@@ -16,6 +16,135 @@
 
 ---
 
+### 1.3.0 —— 2026-12-01（通话后音频不恢复的**根因**修复，正式版）
+
+**一、1.2.99 没修到根子上，这次补上判据本身**
+
+- 现场证据（AUDI 5810 / DELPHI，用户 10:37 导出的 1.2.99 日志）：
+  ```
+  [10:36:14.527] APPSTATE: 通话开始 → 报 PhoneCall=true
+  [10:36:14.661] modesChanged ... appStates=2:1,3:0,1:0 接受=true
+  [10:36:18.709] AUDIO: 音频模式 IN_CALL → NORMAL     ← 整份日志只有这一行
+  ```
+  此后**再没有任何 `APPSTATE` / `modesChanged`**。同期送帧电平 91%~100%、feedback
+  `sampleTime` 正常推进、连点五次「重启音频」都成功重建了 RTP 流——数据面完全正常，
+  车里就是没声音。车机一直以为还在通话中，把媒体输出压着。
+- 根因：`startCallWatcher` 拿 `inCall == audioInCallMode` 当短路条件，而 `audioInCallMode`
+  是「通话音频档**有没有切成功**」。这台车机声明了 telephony 档但格式位对不上
+  （`0x30000050`），`switchAudioScene` 必然失败 → `audioInCallMode` 恒为 `false`；
+  挂断时 `inCall` 也是 `false`，两者相等直接 `continue`，「通话结束」整块
+  （含 `appStateReporter.onCallActive(false)`）**从未执行过一次**。
+  「重启音频」只换 RTP 流、不动 appState，所以怎么点都救不回来。
+- 改动：
+  - 看门狗单独记 `reportedCall`（**已经报给车机**的通话态），分支判据改用它，
+    与「音频档切没切上」彻底解耦。
+  - 挂断时**无条件**先发 `PhoneCall=false`，再 `refreshVolume` / `resyncAnchor` / 解门禁。
+  - 未切过通话档时不再 `scheduleAudioRebuild()`：车机端从没为通话释放过音频输出设备，
+    重建只是白丢 2.5 秒声音。
+  - 看门狗线程退出时若仍在「上报通话中」则补一次撤销，避免下一轮会话被当成通话。
+  - `VirtualIap2Link.pushCallState` 补 `refreshHostSnapshots()`：原来直接读上一轮快照，
+    挂断后推的可能还是「通话中」。
+  - 启动时打一行「通话看门狗已启动（起始 mode=…，通话=是/否）」便于现场核对。
+- 单测 **1181 项通过**；默认报文**逐字节不变**，只多一条 `phoneCall=false` 的 `modesChanged`。
+- **未实车回归**。判据：下次通话结束后，下面三行应同时出现，之后音乐自动恢复——
+  ```
+  AUDIO: 通话结束——撤销 PhoneCall、重新核对车机音量并补同步包
+  APPSTATE: 通话结束 → 报 PhoneCall=false（发 modesChanged）
+  modesChanged … appStates=2:0 … 接受=true
+  ```
+
+### 1.2.99 —— 2026-12-01（通话后音频恢复 + 导航箭头卡住，正式版）
+
+**一、修「打完电话音频无法恢复，按了重启也不行」**
+
+- 现象：通话结束回到车上，画面正常、RTP 也在送，车机一点声音都没有；点「重启音频」也没用。
+- 根因在 `CarLifeAudioSink` 的**车机侧暂停门禁**：它一进 `pauseIndefinite` 就无限期丢弃 PCM，
+  能解除它的只有两条路——车机发 `transferType=4`（借用结束），或播放意图收到
+  `UNBORROWED_TO_PHONE`。通话场景**两条都走不到**：
+  1. 通话中车机把主音频**永久接管**（`transferType=1`），门禁无限期；而播放意图只记「借用」不记
+     「永久接管」，归还时判 `if (!pausedByCarAudioBorrow) return NONE`，直接不动作。
+  2. 通话结束车机只发 `transferType=2`（永久归属还给手机），旧代码只认 `4`——这次归还没有任何事件。
+  3. 「重启音频」只在「手机媒体会话不是播放态」时才解门禁；音乐还在播的那一支，重启完照样丢包。
+- 改动：
+  - `AirPlayResourceState`：音频 `transferType=2` 且**原本归车机**时上报 `UNBORROWED_TO_PHONE`
+    （在改归属**之前**判，否则永远判成「本来就在手机手里」；重复上报不会误判）。
+  - `CarPlayAudioIntent`：新增 `pausedByCarTake`，永久接管也记住「是它打断了播放」，归还时同样恢复；
+    **通话中归还只记录不动作**，避免在通话里重开媒体流把接收端的通话通路顶掉。
+  - `CarLifeAudioSink`：永久接管也给上限——`carAudioAcquired()` 为真（资源层确认主音频回到手机）
+    持续 5 秒即自动放行；车机真在放 FM / 通话时该条件恒假，门禁照拦，**不会双声**。
+  - `SessionController`：手动重启**无条件**解门禁（`releaseCarPauseGate`，只解门禁不补发播放键）；
+    通话结束若已持有主音频且门禁仍压着，立刻解一次；`rebuildAudioChannel` 被挡住时留一行原因
+    （以前是无日志 `return false`，现场完全看不出音频为什么没回来）。
+
+**二、修「导航箭头卡住不动」**
+
+- 车机 `SUCCESS` 之后紧跟的 `CANCEL` 是**收尾帧**，不是拒收（BMW MGU-81 实测 203/203 全为此形态）。
+  旧逻辑当拒收处理 → 立刻换新 id 重发 → 又是 `SUCCESS`+`CANCEL`，自激循环烧光 1..254 编号；
+  编号耗尽后 `0x5001` 一律抹掉 `artworkId`，箭头永久冻结。现在判
+  `artworkPendingId==0 && id==artworkDeliveredId` 即直接返回。
+- `nav_maneuver_rotate_v1` 的**身份键去掉剩余距离**：诱导是 1Hz 推的，距离每秒都在变，旧逻辑每条都换
+  `0x5202` 索引 → 车机每秒重定义一次 maneuver，仪表箭头反而停在旧条目上。现在只有
+  「转向类型 / 文案 / 路名」变化才换索引，同一次转向沿用旧索引。
+- 导航封面 `CANCEL` 重试上限 3，真换图 / 新会话归零，其它车机真拒收也不会再烧光编号。
+
+**三、验证与说明**
+
+- 单测 **1181 项全通过**（新增「永久接管归还后恢复」「通话中不恢复」「SUCCESS 后 CANCEL 不换编号」
+  等用例）。
+- 默认报文**逐字节不变**：`transferType=2` 只对「原本归车机」的音频上报；maneuver 索引轮换仍受
+  `nav_maneuver_rotate_v1` 控制（默认关）。
+- **未实车回归**：这两项都基于日志与单测推导，通话恢复与箭头卡住需要在实车上再确认一次；
+  判据见 [`docs/current/audio-channel-watchdog.md`](docs/current/audio-channel-watchdog.md)
+  的三条「解除暂停门禁」日志。
+
+### 1.2.98 —— 2026-11-30（方向盘语音键重写 + 手机麦克风，正式版）
+
+**一、方向盘语音键按规格重写**
+
+- 三个入口统一成一套状态机：AirPlay `requestSiri`（2 按下 / 3 松开，预热的 1 忽略）、
+  HID 消费页语音键（Usage `0xCF`）、iAP2 `0x6803 STOP_HID`（只静默清按住态，**不伪造松开**，
+  免得误发停止语音）。
+- 手势：按下**立即**启动（不再要求长按 500ms），同时开 60 秒租约；租约仍在活跃时再按 =
+  「再次按即关闭」直接发停止；松手只有按住时长落在 1.5s～15s（对讲 PTT）才发停止，短按不打断。
+- 下发链路：先走 **9340 触控通道** `0x68008` 的 `VR_START(0x21)` / `VR_STOP(0x22)`；
+  发完 800ms 内没等到引擎 `MD_MODULE_STATUS` 的 `语音=1`，再走 7240 命令通道补一条
+  `0x10066 HU_VOICE_CONTROL`。实车实测 touch 通道 **179～200ms** 就翻 `语音=1`，
+  1.2.78 把 `0x10066` 当主路径的做法正式撤销。
+
+**二、语音麦克风改走本机麦克风（车机麦证伪）**
+
+- 车机麦这条路实测三条证据全部走不通：① AirPlay `input=true` 是**假接受**——5 次 SETUP 全回 200
+  但响应里没有 `streamID`，`dataPort` 被换成车机自己的端口，8 秒内 `packets=0`，第 6 次直接 500；
+  ② 引擎自己**从不打开录音机**（语音态期间 `dumpsys audio` 的 Recording Activity 里没有它一条记录）；
+  ③ 手工灌进去的 `0x58001` 300 帧真实语音，引擎零回包、连 `0x10071` 准备握手都不发，3～6 秒自己退出语音态。
+- 因此删除设置页「车机麦克风上行（AMcar 实验）」开关与「麦克风来源」切换，
+  删掉 `AmcarMicUplinkOption`，偏好 `amcar_car_mic_uplink_v1` 不再使用。
+- 固定路径：引擎 `0x10024` → 本机录 16kHz 单声道 PCM16（20ms/640B 一帧）→ `0x58001`
+  写回 9242；`0x10023` 或引擎「语音=0」立即停麦。写回复用**视频那条 9242 连接**
+  （新开第二条只写不读的连接会让引擎整条丢弃）。
+
+**三、前台服务补 `microphone` 类型，且每个会话入口都拉起它**
+
+- 现象：`frames=50/s`、`接受=100%`、`路由=本机麦`，但 `峰值=0 RMS=0`，引擎 5 秒后退出语音态。
+  `dumpsys audio` 的 AppOps 直接给出判据：`Uid mode: RECORD_AUDIO: foreground`，
+  `allow` 的时间落在有声音那次、`rejectTime` 落在全 0 那次——**进程在后台时系统不报错，只把录音换成静音**。
+- Manifest 增 `FOREGROUND_SERVICE_MICROPHONE`，`CarPlayService` 的 `foregroundServiceType`
+  增 `microphone`；带该类型的启动被系统拒（Android 14 while-in-use）时退回不带它的组合，服务不会因此起不来。
+- **车机主动连入的会话（兼容模式挂机监听转正式会话）历史上不走 `connect()`，也就没有前台服务**——
+  所以「有时听得见、有时全 0」取决于当时 App 界面是否恰好可见。现在 `onPeerConnected`、
+  界面可见（`onResume`）、语音开麦三处都补拉一次 `ensureForegroundService`。
+- 诊断补齐：前台服务启动结果与实际 `types`、启动被拒原因、开麦前的服务状态、
+  连续 3 秒全 0 的判据，都进日志——下次不用再靠猜。
+
+**四、导航诊断卡 maneuver 索引轮换（默认关）**
+
+- 新增 `nav_maneuver_rotate_v1`：打开后 `0x5202` 当前条目索引在 2..255 轮换、`0x5201` 的 `0x0d`
+  同步引用，用于验证「内容变了但身份没变，车机只刷文字不重画箭头」；关掉逐字节保持旧行为。
+
+**五、工程**
+
+- 全量 JVM 单测 1176 项通过。
+
 ### 1.2.97 —— 2026-11-30（自动拉起通道重构，正式版）
 
 **一、自动拉起：两条通道，一个入口**

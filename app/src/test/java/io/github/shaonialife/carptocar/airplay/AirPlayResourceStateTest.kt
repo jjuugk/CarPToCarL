@@ -264,21 +264,65 @@ class AirPlayResourceStateTest {
     }
 
     @Test
-    fun `静音前没在播或车机永久切走音源时，归还不会误启动音乐`() {
+    fun `静音前没在播时，车机借用与归还都不会误启动音乐`() {
         val state = AirPlayResourceState()
         val intent = CarPlayAudioIntent()
         state.initialize(null)
         assertEquals(CarPlayAudioIntent.MediaCommand.NONE, intent.onCarAudioTransfer(state.applyCarChange(muteBorrow)!!))
         assertEquals(CarPlayAudioIntent.MediaCommand.NONE, intent.onCarAudioTransfer(state.applyCarChange(resource(2, 4))!!))
+    }
 
+    @Test
+    fun `车机永久接管后在播的音乐，主音频归还手机时恢复`() {
+        // 2026-12-01：用户反馈「打完电话音频不恢复」。通话时车机把主音频整个接管
+        // （transferType=1），结束后直接把永久归属还给手机（transferType=2），
+        // 旧实现只认 transferType=4，于是这一次归还**没有任何事件**，
+        // 播放意图停在 media=false、PCM 门禁无限期拦着 → 永久静音。
+        val state = AirPlayResourceState()
+        val intent = CarPlayAudioIntent()
+        state.initialize(null)
         intent.setPlayback(media = true, navigation = false)
-        val taken = state.applyCarChange(resource(2, 1, "takeConstraint" to 500))
+
+        val taken = state.applyCarChange(resource(2, 1, "takeConstraint" to 100))
         assertEquals(AirPlayResourceState.CarAudioTransfer.TAKEN_PERMANENTLY, taken)
+        assertFalse(state.phoneOwnsAudio)
         assertEquals(CarPlayAudioIntent.MediaCommand.PAUSE, intent.onCarAudioTransfer(taken!!))
+        assertFalse(intent.media)
+
+        // 归还：transferType=2
+        val returned = state.applyCarChange(resource(2, 2))
+        assertEquals(AirPlayResourceState.CarAudioTransfer.UNBORROWED_TO_PHONE, returned)
+        assertTrue(state.phoneOwnsAudio)
+        assertEquals(CarPlayAudioIntent.MediaCommand.RESUME, intent.onCarAudioTransfer(returned!!))
+        assertTrue(intent.media)
+    }
+
+    @Test
+    fun `主音频本来就在手机手里时，重复的 transferType=2 不算归还事件`() {
+        val state = AirPlayResourceState()
+        state.initialize(null)
+        assertTrue(state.phoneOwnsAudio)
+        assertEquals(null, state.applyCarChange(resource(2, 2)))
+    }
+
+    @Test
+    fun `通话中车机归还主音频不恢复播放，挂断后才由看门狗处理`() {
+        val state = AirPlayResourceState()
+        val intent = CarPlayAudioIntent()
+        state.initialize(null)
+        intent.setPlayback(media = true, navigation = false)
+
+        val taken = state.applyCarChange(resource(2, 1))
+        assertEquals(CarPlayAudioIntent.MediaCommand.PAUSE, intent.onCarAudioTransfer(taken!!))
+        val returned = state.applyCarChange(resource(2, 2))
         assertEquals(
+            "通话中归还：不恢复播放、也不重开媒体流",
             CarPlayAudioIntent.MediaCommand.NONE,
-            intent.onCarAudioTransfer(AirPlayResourceState.CarAudioTransfer.UNBORROWED_TO_PHONE),
+            intent.onCarAudioTransfer(returned!!, inCall = true),
         )
+        // 挂断后记忆还在，再来一次归还信号即恢复（门禁由通话看门狗统一解）
+        assertEquals(CarPlayAudioIntent.MediaCommand.RESUME, intent.onCarAudioTransfer(returned, inCall = false))
+        assertTrue(intent.media)
     }
 
     @Test

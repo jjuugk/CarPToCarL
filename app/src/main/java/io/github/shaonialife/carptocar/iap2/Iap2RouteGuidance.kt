@@ -64,6 +64,8 @@ object Iap2RouteGuidance {
         val maneuverType: Int,
         val description: String,
         val sourceName: String,
+        /** 0x5202 当前条目索引；默认固定 2，轮换开关打开后每条诱导换新值。 */
+        val maneuverIndex: Int = APPLE_MANEUVER_ACTIVE,
     )
 
     /** 无数据时给订阅的合法空体。 */
@@ -90,12 +92,32 @@ object Iap2RouteGuidance {
     private const val MAX_ROAD_BYTES = 64
     private const val MAX_COMPONENTS_PER_LINK = 4
 
+    /** 轮换索引上限：0x5201 的 0x0d 是 u16 对（0, index），留 2..255 足够一整程。 */
+    private const val MAX_MANEUVER_INDEX = 255
+
+    /** 默认关：关掉时逐字节保持旧行为（0x5202 索引恒为 0/2）。 */
+    @Volatile
+    private var rotateManeuverIndex = false
+
+    fun setManeuverRotation(enabled: Boolean) {
+        rotateManeuverIndex = enabled
+    }
+
     private val lock = Any()
     private val subscribed = EnumMap<Link, LinkedHashSet<Int>>(Link::class.java)
     private val lastUpdateSeq = mutableMapOf<Pair<Link, Int>, Int>()
     private val lastManeuverSeq = mutableMapOf<Pair<Link, Int>, Int>()
     private var current: Snapshot? = null
     private var sequence = 0
+    private var maneuverIndexCursor = 0
+
+    /**
+     * 上一次已分配索引的 maneuver 身份（转向类型 + 文案 + 路名）。
+     *
+     * 诱导本身是 1Hz 推的，剩余距离每秒都在变；只有「换转向 / 换路名」才算身份变化。
+     * 每条 1Hz 都换索引会让车机每秒重新定义一次 maneuver，仪表箭头反而停在旧条目上。
+     */
+    private var lastManeuverKey: String? = null
 
     /** 是否还在导航活跃期；只有它为 true 时才允许心跳刷新 DiPlay 的 30s 超时。 */
     private var routeActive = false
@@ -124,12 +146,46 @@ object Iap2RouteGuidance {
         install(clearSnapshot(), active = false)
     }
 
-    private fun install(snapshot: Snapshot, active: Boolean) {
+    private fun install(
+        snapshot: Snapshot,
+        active: Boolean,
+    ) {
         synchronized(lock) {
-            current = snapshot
+            // 2026-11-30：参照 docs/archive/封面延时诊断-20261129.md §3 的原则——
+            // nowPlayingKey() 把 artworkId 计入内容键，变化的内容必须同时改变身份键，
+            // 否则车机侧去重/缓存会把它当成同一条吞掉。0x5202 的 0x01 索引就是这条身份键：
+            // 固定用 2 时，转向内容变了但身份没变，车机只刷 0x5201 文字、不重画箭头。
+            //
+            // 2026-12-01 修正：身份键只含转向类型/文案/路名，**不含剩余距离**。
+            // 之前每条 1Hz 诱导都换索引，车机每秒收到一条「新」maneuver 定义，
+            // BMW MGU-81 上表现为仪表箭头一直停在旧索引的画面；同时 0x5201 引用的
+            // 索引必须跟着沿用，否则也会指回一个已经不再刷新的旧条目。
+            val previous = current
+            val maneuverKey =
+                if (snapshot.clear) {
+                    null
+                } else {
+                    "${snapshot.maneuverType}|${snapshot.description}|${snapshot.road}"
+                }
+            val rotationKey = if (rotateManeuverIndex) maneuverKey else null
+            val rotate = rotationKey != null && (previous == null || previous.clear || rotationKey != lastManeuverKey)
+            current =
+                when {
+                    !rotateManeuverIndex || snapshot.clear -> snapshot
+                    rotate -> snapshot.copy(maneuverIndex = nextManeuverIndexLocked())
+                    else -> snapshot.copy(maneuverIndex = previous?.maneuverIndex ?: APPLE_MANEUVER_ACTIVE)
+                }
+            lastManeuverKey = rotationKey
             routeActive = active
             sequence++
         }
+    }
+
+    /** 必须在 [lock] 内调用；索引 2..255 循环，相邻两次不会相同。 */
+    private fun nextManeuverIndexLocked(): Int {
+        val index = 2 + (maneuverIndexCursor % (MAX_MANEUVER_INDEX - 1))
+        maneuverIndexCursor++
+        return index
     }
 
     /**
@@ -199,7 +255,7 @@ object Iap2RouteGuidance {
                 if (!snapshot.clear && lastManeuverSeq[key] != sequence) {
                     lastManeuverSeq[key] = sequence
                     out += ROUTE_GUIDANCE_MANEUVER_UPDATE to encodeManeuver(snapshot, componentId, APPLE_MANEUVER_DEPART)
-                    out += ROUTE_GUIDANCE_MANEUVER_UPDATE to encodeManeuver(snapshot, componentId, APPLE_MANEUVER_ACTIVE)
+                    out += ROUTE_GUIDANCE_MANEUVER_UPDATE to encodeManeuver(snapshot, componentId, snapshot.maneuverIndex)
                 }
                 if (lastUpdateSeq[key] != sequence) {
                     lastUpdateSeq[key] = sequence
@@ -257,6 +313,8 @@ object Iap2RouteGuidance {
             current = null
             routeActive = false
             sequence = 0
+            maneuverIndexCursor = 0
+            lastManeuverKey = null
         }
     }
 
@@ -312,8 +370,9 @@ object Iap2RouteGuidance {
             Iap2Csm.string(0x03, "") +
             (if (snapshot.road.isEmpty()) ByteArray(0) else Iap2Csm.string(0x04, snapshot.road)) +
             Iap2Csm.u32(0x0a, snapshot.remainDistance.toLong()) +
-            // Apple 实测是 4 字节 00 00 00 02；DiPlay 按 u16 读前两字节得 0。
-            Iap2Csm.u32(0x0d, APPLE_MANEUVER_ACTIVE.toLong()) +
+            // Apple 实测是 4 字节（两个 u16：0 与当前条目索引）；DiPlay 按 u16 读前两字节得 0。
+            // 轮换开关打开后索引随每条诱导变化，必须与上面 0x5202 定义的索引一致。
+            Iap2Csm.u32(0x0d, snapshot.maneuverIndex.toLong()) +
             Iap2Csm.string(0x13, snapshot.sourceName) +
             Iap2Csm.u8(0x14, 1)
     }

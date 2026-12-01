@@ -9,7 +9,7 @@
 | 手机与接收端 | 实测结果 |
 | --- | --- |
 | 国行 Galaxy S24 → DiPlay | `1.2.70-samsung-test3` 实测出画和触控正常。CarLife+ 实际码流与 DiPlay 触控视图均为 **2296×1080**，该轮未触发 720p 回退。 |
-| 国行 Galaxy S24 → Porsche Macan EV | `1.2.90-samsung-test5` 已收到本机引擎的 1280×720 首帧，车机侧尚未建立 iAP2 会话。`test7` 待实车复测。 |
+| 国行 Galaxy S24 → Porsche Macan EV | `1.2.97-samsung-test7` 已收到本机引擎的 1280×720 首帧。两次实测均在首次 RFCOMM 写入时遇到 Broken pipe，iAP2 会话未建立。`test8` 待实车验证。 |
 
 DiPlay 成功的一轮从接收端连接到真实画面约 22 秒，其中本机 CarLife+ 引擎接通后约 2.3 秒收到首帧。具体时间以当次设备和连接状态为准。
 
@@ -19,7 +19,7 @@ DiPlay 成功的一轮从接收端连接到真实画面约 22 秒，其中本机
 - **按接收端尺寸初始化**。每次创建本机 CarLife+ 引擎会话时读取最近一次接收端通告的画布尺寸，包括同一次应用运行中的重连。没有记录时使用 1280×720。
 - **首帧超时回退**。三星设备已下发编码初始化、所申请的宽或高超过 1280×720、且约 10 秒仍未收到引擎帧时，本次引擎会话尝试一次 1280×720。触控继续使用接收端视图坐标。
 - **连接日志**。「复制日志」和导出日志可保留较早的关键事件，包括接收端通告尺寸、编码申请、引擎确认、引擎首帧、SPS 实际尺寸和提示帧。iAP2 协商中止时记录通道耗时、成功写入量、收到的字节数和对端帧数。
-- **测试包**。Debug 版为 `1.2.97-samsung-test7`，包名 `io.github.shaonialife.carptocar.samsungtest4`。使用原三星测试签名构建的 APK 可覆盖 test4/test5 并保留配置，也可与 test6 和上游原版并存。GitHub Actions 的调试签名独立生成。
+- **测试包**。Debug 版为 `1.3.0-samsung-test8`，包名 `io.github.shaonialife.carptocar.samsungtest8`。本版使用独立调试签名，可与 test7 并存。首次启动需单独授权并配置本机蓝牙地址和目标车机。
 
 ## 使用方法
 
@@ -44,4 +44,4 @@ GitHub Actions 的 **Android Debug APK** 工作流会在 `main` 或 `samsung-ups
 
 ## 上游
 
-基于 [jjuugk/CarPToCarL `v1.2.97`](https://github.com/jjuugk/CarPToCarL/tree/v1.2.97)，包含 `v1.2.94` 的封面及 AirPlay 更新、`v1.2.95` 的还屏和目标设备绑定修复、`v1.2.96` 的导航箭头重传，以及 `v1.2.97` 的伴生设备唤醒和可发现设置。详见 [上游变更记录](CHANGELOG.md) 和 [上游使用说明](https://github.com/jjuugk/CarPToCarL/blob/v1.2.97/README.md)。感谢上游作者以及 [CarDeck](https://github.com/shaonialife/cardeck) 项目。
+基于 [jjuugk/CarPToCarL `v1.3.0`](https://github.com/jjuugk/CarPToCarL/tree/v1.3.0)，包含 `v1.2.98` 的语音键和手机麦克风更新、`v1.2.99` 的导航箭头和主音频归还修复，以及 `v1.3.0` 的通话状态与音频恢复修复。详见 [上游变更记录](CHANGELOG.md) 和 [上游使用说明](https://github.com/jjuugk/CarPToCarL/blob/v1.3.0/README.md)。感谢上游作者以及 [CarDeck](https://github.com/shaonialife/cardeck) 项目。

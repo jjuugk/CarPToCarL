@@ -21,7 +21,7 @@ plugins {
  * 下面那段 `require` 就是这条规则的执行者：撞号时**构建立刻失败**，而不是等到
  * 发完版才发现号码犯忌。
  */
-val appVersionName = "1.2.97"
+val appVersionName = "1.3.0"
 require(!appVersionName.replace(".", "").contains("44")) {
     // 前面留一段 ASCII 前缀：Gradle 控制台按 GBK 输出时中文会成乱码，前缀至少能被人认出来。
     "[version] $appVersionName contains repeated 4 (44/444/4.4/4.44) —— " +
@@ -78,9 +78,9 @@ android {
             signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
         }
         debug {
-            // 沿用 test4/test5 的包名，同签名升级时保留三星测试配置。
-            applicationIdSuffix = ".samsungtest4"
-            versionNameSuffix = "-samsung-test7"
+            // 独立调试签名，允许与已安装的 test7 并存。
+            applicationIdSuffix = ".samsungtest8"
+            versionNameSuffix = "-samsung-test8"
             resValue("string", "app_name", "CarPToCarL Samsung Dev")
         }
     }

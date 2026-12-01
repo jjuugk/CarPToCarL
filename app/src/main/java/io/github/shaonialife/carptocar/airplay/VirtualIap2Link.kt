@@ -630,6 +630,9 @@ class VirtualIap2Link(
      * 正是这个顺序错的典型症状。
      */
     fun pushCallState() {
+        // 快照必须在拿锁之前刷新：provider 会回调宿主，锁内回调会造成锁序反转。
+        // 不刷新就会拿上一轮的值——「挂断后推的还是通话中」正是这么来的。
+        refreshHostSnapshots()
         synchronized(lock) {
             if (!mfiFinished || !mib3Identified) return
             if (!callStateSubscribed &&
@@ -1900,6 +1903,15 @@ class VirtualIap2Link(
         // 先于 id 校验处理：迟到的重复 CANCEL 也只记一行，不会误报「未知 id」。
         if (response.isCancel) {
             val id = response.transferId
+            // 有些车机（BMW MGU-81 实测，2026-12-01）在 FT_SUCCESS 之后还会补一条
+            // CANCEL 当作本次传输的收尾：图已经落盘，pending 已清空、deliveredId 就是它。
+            // 若照「拒收」处理，就会清掉宿主封面状态→下一条 0x5001 换新 id→
+            // SETUP→SUCCESS→CANCEL 无限循环，1..254 跑完后所有编号都被拉黑，
+            // 0x5001 一律抹掉 artworkId，导航箭头永久停在最后一张（现场 203 连击）。
+            if (artworkPendingId == 0 && id == artworkDeliveredId) {
+                log("IAPLINK: 封面 id=$id 在 SUCCESS 后收到 CANCEL——按收尾处理，图保留")
+                return
+            }
             val firstCancel = cancelledArtworkIds.add(id)
             if (firstCancel) {
                 log("IAPLINK: 封面传输 id=$id 被车机 CANCEL——撤回剩余分块，本轮不再宣告该封面")

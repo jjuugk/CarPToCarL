@@ -28,6 +28,7 @@ object NavCardRefreshOption {
     private const val PREFS_NAME = "settings"
     private const val KEY_INTERVAL = "nav_card_refresh_ms"
     private const val KEY_REUSE_ART = "nav_card_reuse_artwork"
+    private const val KEY_ROTATE_MANEUVER = "nav_maneuver_rotate_v1"
 
     /** 默认 3 秒。 */
     const val DEFAULT_MILLIS = 3_000L
@@ -51,10 +52,23 @@ object NavCardRefreshOption {
     var reuseArtwork: Boolean = true
         private set
 
+    /**
+     * 换转向时是否给 0x5202 的当前条目分配新索引（默认关，保持逐字节旧行为）。
+     *
+     * 与 [reuseArtwork] 是两条不同的身份键：前者管媒体卡片封面 id，这里管仪表
+     * maneuver 索引。关掉时索引恒为 2；打开后每条诱导换新索引，车机不会因
+     * 「内容变了、身份没变」而只刷文字不重画箭头。
+     */
+    @Volatile
+    var rotateManeuverIndex: Boolean = false
+        private set
+
     fun load(context: Context) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         intervalMillis = normalize(prefs.getLong(KEY_INTERVAL, DEFAULT_MILLIS))
         reuseArtwork = prefs.getBoolean(KEY_REUSE_ART, true)
+        rotateManeuverIndex = prefs.getBoolean(KEY_ROTATE_MANEUVER, false)
+        Iap2RouteGuidance.setManeuverRotation(rotateManeuverIndex)
     }
 
     fun saveInterval(
@@ -74,8 +88,16 @@ object NavCardRefreshOption {
         prefs(context).edit().putBoolean(KEY_REUSE_ART, value).apply()
     }
 
-    private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    fun saveRotateManeuverIndex(
+        context: Context,
+        value: Boolean,
+    ) {
+        rotateManeuverIndex = value
+        prefs(context).edit().putBoolean(KEY_ROTATE_MANEUVER, value).apply()
+        Iap2RouteGuidance.setManeuverRotation(value)
+    }
+
+    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     /** 落盘/加载时的兜底：越界夹到区间，非「不限」的对齐到整秒。 */
     fun normalize(value: Long): Long =
@@ -86,8 +108,7 @@ object NavCardRefreshOption {
             else -> (value / 1_000L) * 1_000L
         }
 
-    fun label(value: Long = intervalMillis): String =
-        if (value <= UNLIMITED) "不限" else "${value / 1_000} 秒"
+    fun label(value: Long = intervalMillis): String = if (value <= UNLIMITED) "不限" else "${value / 1_000} 秒"
 
     fun note(value: Long = intervalMillis): String =
         if (value <= UNLIMITED) {
@@ -103,5 +124,14 @@ object NavCardRefreshOption {
         } else {
             "关：每次刷新都换新编号，车机会重新拉一次箭头图。" +
                 "仅在「箭头图不跟着转向变化」时临时关掉排查，代价是图片反复传输。"
+        }
+
+    fun rotateManeuverNote(rotate: Boolean = rotateManeuverIndex): String =
+        if (rotate) {
+            "开：每次换转向给仪表 maneuver 分配新索引（0x5202 定义 + 0x5201 引用同步换），" +
+                "用于车机只刷文字不重画箭头的场景。"
+        } else {
+            "关（默认）：0x5202 当前条目索引恒为 2，保持原有逐字节行为。" +
+                "仅在仪表箭头卡住不跟着变时打开排查。"
         }
 }

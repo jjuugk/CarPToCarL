@@ -418,6 +418,9 @@ class AirPlayResourceState {
             val resource = resources[id] ?: return@forEach
             val transfer = (item["transferType"] as? Number)?.toInt()
             val wasBorrowed = resource.borrowers.isNotEmpty()
+            // 「这次是归还」要在改动归属**之前**判：transferType=2 会把手机侧状态直接改回
+            // ENTITY_PHONE，改完再看就永远是「本来就在手机手里」了。
+            val wasCarOwned = resource.entity == ENTITY_CAR
             val unborrowConstraint = (item["unborrowConstraint"] as? Number)?.toInt() ?: 100
             when (transfer) {
                 // 1 接管：车机成为永久归属方，并可能带一个接管约束
@@ -474,6 +477,12 @@ class AirPlayResourceState {
                     when {
                         transfer == 1 -> CarAudioTransfer.TAKEN_PERMANENTLY
                         transfer == 3 && unborrowConstraint >= 500 -> CarAudioTransfer.BORROWED_CONSTRAINED
+                        // 2 = 永久归属还给手机。旧实现只认 transferType=4（借用结束），于是
+                        // 「车机接管 → 通话结束 → 直接把永久归属还给手机」这一整类回收**没有
+                        // 任何事件**：CarPlayAudioIntent 记的「车机在放自己的东西」永远不会被
+                        // 撤销，PCM 门禁无限期拦着，用户听到的就是「打完电话再没声音」。
+                        // 只在音频**原本归车机**时上报，避免正常的重复上报被当成一次归还。
+                        transfer == 2 && wasCarOwned -> CarAudioTransfer.UNBORROWED_TO_PHONE
                         transfer == 4 && wasBorrowed && resource.entity == ENTITY_PHONE -> CarAudioTransfer.UNBORROWED_TO_PHONE
                         else -> audioTransfer
                     }

@@ -1,13 +1,21 @@
 package io.github.shaonialife.carptocar.carlife
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** 方控语音键状态机（AMcar 语义：1 按下 / 2 激活 / 3 松开，500ms 确认，60s 租约）。 */
+/**
+ * 方控语音键状态机（2026-11-30 规格）。
+ *
+ * 手势：按下立即启动；语音活跃时再按 = 关闭；松手只在 1.5s～15s 才发停止；
+ * 60s 租约兜底；START 后 800ms 无 `语音=1` 补 `0x10066`；`0x6803 STOP_HID` 只清按住态。
+ */
 class VoiceKeyRouterTest {
     private var now = 1_000L
     private val sent = mutableListOf<Int>()
+    private val fallbacks = mutableListOf<Long>()
+    private val ends = mutableListOf<Long>()
     private val logs = mutableListOf<String>()
     private val scheduled = mutableListOf<Pair<Long, () -> Unit>>()
 
@@ -15,110 +23,227 @@ class VoiceKeyRouterTest {
         VoiceKeyRouter(
             nowMillis = { now },
             send = { sent.add(it) },
+            sendVoiceControl = { fallbacks.add(now) },
             log = { logs.add(it) },
+            onVoiceEnd = { ends.add(now) },
             scheduleDelay = { delay, action -> scheduled.add(now + delay to action) },
         )
 
     private fun advance(ms: Long) {
         now += ms
-        scheduled
-            .filter { it.first <= now }
-            .forEach { it.second() }
-        scheduled.removeAll { it.first <= now }
+        var guard = 0
+        while (guard++ < 50) {
+            val due = scheduled.filter { it.first <= now }
+            if (due.isEmpty()) return
+            due.forEach { it.second() }
+            scheduled.removeAll { it.first <= now }
+        }
     }
 
-    private fun press() = router.onSiriAction(VoiceKeyRouter.SIRI_ACTION_PRESS)
+    private fun down() = router.onSiriAction(VoiceKeyRouter.SIRI_ACTION_DOWN)
 
-    private fun activate() = router.onSiriAction(VoiceKeyRouter.SIRI_ACTION_ACTIVATE)
+    private fun up() = router.onSiriAction(VoiceKeyRouter.SIRI_ACTION_UP)
 
-    private fun release() = router.onSiriAction(VoiceKeyRouter.SIRI_ACTION_RELEASE)
+    private fun engineVoice(active: Boolean) = router.onEngineVoice(active)
 
     @Test
-    fun prewarmOnlyRecordsPress() {
-        press()
+    fun prewarmIsIgnored() {
+        router.onSiriAction(VoiceKeyRouter.SIRI_ACTION_PREWARM)
         assertTrue(sent.isEmpty())
-        assertTrue(logs.last().contains("等待长按确认"))
+        assertTrue(logs.any { it.contains("预热") })
     }
 
     @Test
-    fun longPressStartsImmediately() {
-        press()
-        advance(VoiceKeyRouter.HOLD_MILLIS)
-        activate()
+    fun pressStartsImmediatelyWithoutHoldWait() {
+        down()
         assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
-        assertTrue(logs.last().contains("硬按键 33"))
     }
 
     @Test
-    fun earlyActivationIsDeferredUntilHoldComplete() {
-        press()
-        activate()
-        assertTrue(sent.isEmpty())
-        advance(VoiceKeyRouter.HOLD_MILLIS - 1)
-        assertTrue(sent.isEmpty())
-        advance(1)
-        assertEquals(1, sent.size)
+    fun fallbackVoiceControlAfter800msWithoutEngineVoice() {
+        down()
+        assertTrue(fallbacks.isEmpty())
+        advance(VoiceKeyRouter.FALLBACK_MILLIS)
+        assertEquals(1, fallbacks.size)
+        assertTrue(logs.any { it.contains("0x10066") })
     }
 
     @Test
-    fun releaseBeforeHoldCancelsPendingStart() {
-        press()
-        activate()
-        release()
-        advance(VoiceKeyRouter.HOLD_MILLIS + 100)
-        assertTrue(sent.isEmpty())
+    fun engineVoiceConfirmsAndCancelsFallback() {
+        down()
+        advance(300)
+        engineVoice(true)
+        advance(VoiceKeyRouter.FALLBACK_MILLIS + 100)
+        assertTrue(fallbacks.isEmpty())
+        assertTrue(logs.any { it.contains("启动已确认") })
     }
 
     @Test
-    fun releaseNeverSendsStop() {
-        press()
-        advance(2_000)
-        activate()
-        release()
+    fun secondPressWhileActiveClosesVoice() {
+        down()
+        advance(VoiceKeyRouter.FALLBACK_MILLIS)
+        engineVoice(true)
+        up() // 短按松开：不打断
+        advance(500)
+        down() // 再次按下 → 关闭
+        assertEquals(
+            listOf(CarLifeProtocol.HardKey.VR_START, CarLifeProtocol.HardKey.VR_STOP),
+            sent,
+        )
+        assertTrue(logs.any { it.contains("再次按即关闭") })
+    }
+
+    @Test
+    fun shortPressReleaseDoesNotStop() {
+        down()
+        engineVoice(true)
+        advance(1_000) // < 1.5s
+        up()
         assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
-        assertTrue(sent.none { it == CarLifeProtocol.HardKey.VR_STOP })
+        assertTrue(logs.any { it.contains("短按松开") })
+    }
+
+    @Test
+    fun pttWindowReleaseStopsAndNotifiesEnd() {
+        down()
+        engineVoice(true)
+        advance(3_000) // 1.5s ~ 15s 之间
+        up()
+        assertEquals(
+            listOf(CarLifeProtocol.HardKey.VR_START, CarLifeProtocol.HardKey.VR_STOP),
+            sent,
+        )
+        assertEquals(1, ends.size)
+    }
+
+    @Test
+    fun overLongPressReleaseDoesNotStop() {
+        down()
+        engineVoice(true)
+        advance(VoiceKeyRouter.STOP_MAX_HOLD_MILLIS + 1)
+        up()
+        assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
+        assertTrue(logs.any { it.contains("超长按") })
+    }
+
+    @Test
+    fun boundaryJustBelowMinHoldDoesNotStop() {
+        down()
+        engineVoice(true)
+        advance(VoiceKeyRouter.STOP_MIN_HOLD_MILLIS - 1)
+        up()
+        assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
+    }
+
+    @Test
+    fun boundaryAtMinHoldStops() {
+        down()
+        engineVoice(true)
+        advance(VoiceKeyRouter.STOP_MIN_HOLD_MILLIS)
+        up()
+        assertEquals(
+            listOf(CarLifeProtocol.HardKey.VR_START, CarLifeProtocol.HardKey.VR_STOP),
+            sent,
+        )
     }
 
     @Test
     fun leaseSendsStopWhenEngineGivesNoState() {
-        press()
-        advance(VoiceKeyRouter.HOLD_MILLIS)
-        activate()
+        down()
         advance(VoiceKeyRouter.LEASE_MILLIS)
         assertEquals(
             listOf(CarLifeProtocol.HardKey.VR_START, CarLifeProtocol.HardKey.VR_STOP),
             sent,
         )
-        assertTrue(logs.last().contains("租约到期"))
+        assertTrue(logs.any { it.contains("租约到期") })
     }
 
     @Test
-    fun newActivationInvalidatesOldLease() {
-        press()
-        advance(VoiceKeyRouter.HOLD_MILLIS)
-        activate()
-        press()
-        advance(VoiceKeyRouter.HOLD_MILLIS)
-        activate() // 上一轮先补 34，再发新的 33
+    fun engineVoiceRefreshesLease() {
+        down()
+        engineVoice(true)
+        advance(VoiceKeyRouter.LEASE_MILLIS - 5_000)
+        engineVoice(true) // 续租
+        advance(10_000) // 距第二次 VR=1 只有 10s，不该到期
+        assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
+        advance(VoiceKeyRouter.LEASE_MILLIS)
         assertEquals(
-            listOf(
-                CarLifeProtocol.HardKey.VR_START,
-                CarLifeProtocol.HardKey.VR_STOP,
-                CarLifeProtocol.HardKey.VR_START,
-            ),
+            listOf(CarLifeProtocol.HardKey.VR_START, CarLifeProtocol.HardKey.VR_STOP),
             sent,
         )
+    }
+
+    @Test
+    fun engineVoiceZeroEndsSessionWithoutStop() {
+        down()
+        engineVoice(true)
+        engineVoice(false)
+        advance(VoiceKeyRouter.LEASE_MILLIS + 1_000)
+        assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
+        assertTrue(logs.any { it.contains("语音会话结束") })
+    }
+
+    @Test
+    fun staleEngineVoiceZeroRightAfterStartIsIgnored() {
+        down()
+        advance(200)
+        engineVoice(false) // 启动后 200ms 的陈旧 语音=0
+        assertTrue(logs.any { it.contains("陈旧上报") })
+        // 仍然活跃：800ms 后补兜底，租约到点仍会停
+        advance(VoiceKeyRouter.FALLBACK_MILLIS)
+        assertEquals(1, fallbacks.size)
         advance(VoiceKeyRouter.LEASE_MILLIS)
-        // 只有第二轮自己的租约补 34；第一轮租约被令牌作废，
-        // 否则这里会多出一条（共 5 条 / 3 个 34）。
-        assertEquals(4, sent.size)
-        assertEquals(2, sent.count { it == CarLifeProtocol.HardKey.VR_STOP })
+        assertEquals(
+            listOf(CarLifeProtocol.HardKey.VR_START, CarLifeProtocol.HardKey.VR_STOP),
+            sent,
+        )
+    }
+
+    @Test
+    fun stopHidOnlyClearsPressedStateWithoutStop() {
+        down()
+        engineVoice(true)
+        advance(2_000)
+        router.onStopHid()
+        up()
+        assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
+        assertTrue(ends.isEmpty())
+        assertTrue(logs.any { it.contains("STOP_HID") })
+    }
+
+    @Test
+    fun stopHidWithoutPressIsNoOp() {
+        router.onStopHid()
+        assertTrue(sent.isEmpty())
+        assertEquals(0, logs.size)
+    }
+
+    @Test
+    fun hidPathUsesSameStateMachine() {
+        router.onHidDown("0x6802 0xCF")
+        assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
+        engineVoice(true)
+        advance(2_000)
+        router.onHidUp("0x6802 0xCF")
+        assertEquals(
+            listOf(CarLifeProtocol.HardKey.VR_START, CarLifeProtocol.HardKey.VR_STOP),
+            sent,
+        )
+        assertEquals(1, ends.size)
     }
 
     @Test
     fun releaseWithoutPressIsIgnored() {
-        release()
+        up()
         assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun repeatedDownWhileHeldIsIgnored() {
+        down()
+        down()
+        assertEquals(1, sent.size)
+        assertTrue(logs.any { it.contains("重复按下") })
     }
 
     @Test
@@ -131,47 +256,11 @@ class VoiceKeyRouterTest {
     }
 
     @Test
-    fun hidPathUsesSameStateMachine() {
-        router.onHidDown("0x6802 0xCF")
-        advance(VoiceKeyRouter.HOLD_MILLIS)
-        assertEquals(listOf(CarLifeProtocol.HardKey.VR_START), sent)
-        advance(2_000)
-        router.onHidUp("0x6802 0xCF")
-        assertEquals(1, sent.size)
-    }
-
-    @Test
-    fun realLogSequence() {
-        // 08:52:12.092=1 / 12.643=2 / 16.512=3 / 19.076=2 / 22.766=3 /
-        // 30.410=2 / 32.564=3 / 41.953=2 / 42.893=3
-        val sequence =
-            listOf(
-                1L to 1,
-                551L to 2,
-                3_869L to 3,
-                2_564L to 2,
-                3_690L to 3,
-                7_644L to 2,
-                2_154L to 3,
-                9_389L to 2,
-                940L to 3,
-            )
-        sequence.forEach { (delta, action) ->
-            advance(delta)
-            router.onSiriAction(action)
-        }
-        // 按 AMcar 原样：只有第一次带 action=1（按下），后续 2/3 成对时
-        // 补足长按的回调拿不到按下时刻，不会起识别——这是照抄保留的行为。
-        assertEquals(1, sent.count { it == CarLifeProtocol.HardKey.VR_START })
-        assertEquals(0, sent.count { it == CarLifeProtocol.HardKey.VR_STOP })
-    }
-
-    @Test
-    fun resetClearsPendingState() {
-        press()
-        activate()
+    fun resetClearsActiveLease() {
+        down()
+        engineVoice(true)
         router.reset()
-        advance(VoiceKeyRouter.HOLD_MILLIS + 100)
-        assertTrue(sent.isEmpty())
+        advance(VoiceKeyRouter.LEASE_MILLIS + 1_000)
+        assertFalse(sent.contains(CarLifeProtocol.HardKey.VR_STOP))
     }
 }

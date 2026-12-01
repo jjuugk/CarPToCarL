@@ -80,6 +80,17 @@ class AmcarCarMicReceiver private constructor(
     var silentPackets: Long = 0L
         private set
 
+    /**
+     * control 端口收到的数据报数。
+     *
+     * 车机若把 RTP 发错到 controlPort（有的实现把方向搞反），dataSocket 会一直是 0 包，
+     * 日志看起来和「车机根本没开麦」一模一样。这个计数用来把两者分开：
+     * **control=0 且 packets=0 → 车机没推**；**control>0 且 packets=0 → 发错端口**。
+     */
+    @Volatile
+    var controlPackets: Long = 0L
+        private set
+
     val ready: Boolean get() = !closed.get() && !dataSocket.isClosed
 
     @Synchronized
@@ -90,6 +101,36 @@ class AmcarCarMicReceiver private constructor(
                 isDaemon = true
                 start()
             }
+        Thread(::watchControl, "amcar-mic-control").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    /** 只数 control 端口有没有包，不解析（RTCP 或发错方向的 RTP 都能被看见）。 */
+    private fun watchControl() {
+        val buffer = ByteArray(2048)
+        while (!closed.get()) {
+            val datagram = DatagramPacket(buffer, buffer.size)
+            val got =
+                try {
+                    controlSocket.receive(datagram)
+                    true
+                } catch (_: SocketTimeoutException) {
+                    false
+                } catch (_: Exception) {
+                    return
+                }
+            if (!got) continue
+            val count = ++controlPackets
+            if (count <= 3L) {
+                val head = buffer.copyOf(minOf(24, datagram.length))
+                log(
+                    "CAR-MIC: control 端口收到 ${datagram.length}B head=" +
+                        head.joinToString(" ") { "%02x".format(it) },
+                )
+            }
+        }
     }
 
     private fun receive() {
@@ -192,6 +233,7 @@ class AmcarCarMicReceiver private constructor(
         log(
             "CAR-MIC: 接收结束 packets=$packets authenticated=$authenticatedPackets " +
                 "forwarded=$forwardedPackets silent=$silentPackets rejected=$rejected " +
+                "control=$controlPackets " +
                 "（stale=$stalePackets malformed=$malformedPackets auth=$unauthenticatedPackets）",
         )
     }
@@ -305,7 +347,7 @@ class AmcarCarMicReceiver private constructor(
             onForwarding: () -> Unit = {},
             onFailure: (String) -> Unit = {},
             clock: () -> Long = { System.nanoTime() / 1_000_000L },
-            firstPcmTimeoutMs: Long = 5_000L,
+            firstPcmTimeoutMs: Long = 8_000L,
             outputStallTimeoutMs: Long = 1_500L,
         ): AmcarCarMicReceiver {
             require(firstPcmTimeoutMs > 0 && outputStallTimeoutMs > 0)

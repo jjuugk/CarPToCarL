@@ -17,7 +17,6 @@ import io.github.shaonialife.carptocar.airplay.PairingMemory
 import io.github.shaonialife.carptocar.airplay.PostRecordWatch
 import io.github.shaonialife.carptocar.airplay.StreamOrderMemory
 import io.github.shaonialife.carptocar.airplay.VirtualIap2Link
-import io.github.shaonialife.carptocar.audio.AmcarCarMicReceiver
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioProfile
 import io.github.shaonialife.carptocar.audio.AudioProfileMemory
@@ -26,6 +25,7 @@ import io.github.shaonialife.carptocar.audio.AudioSender
 import io.github.shaonialife.carptocar.audio.AudioTuning
 import io.github.shaonialife.carptocar.audio.MicUplink
 import io.github.shaonialife.carptocar.audio.NavigationDucking
+import io.github.shaonialife.carptocar.audio.PhoneMicCapture
 import io.github.shaonialife.carptocar.airplay.AirPlaySessionPolicy
 import io.github.shaonialife.carptocar.bt.AudioGuardGate
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
@@ -41,7 +41,6 @@ import io.github.shaonialife.carptocar.carlife.CarLifeMediaInfo
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol
 import io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide
 import io.github.shaonialife.carptocar.carlife.LyricLines
-import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.AmcarMicWriter
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
@@ -110,7 +109,6 @@ import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
 import io.github.shaonialife.carptocar.session.ReconnectGate
 import io.github.shaonialife.carptocar.session.SessionAttemptGate
 import io.github.shaonialife.carptocar.session.VideoReadyGateOption
-import io.github.shaonialife.carptocar.session.VoiceSessionGate
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.ConnectBudget
 import io.github.shaonialife.carptocar.util.ConnectStage
@@ -155,6 +153,16 @@ private val ARTWORK_V2_QUALITY_STEPS = listOf(82, 70, 58, 46)
  * 歌名/歌词照常；下一首歌会重新计数。
  */
 private const val ART_CANCEL_MAX_RETRIES = 2
+
+/** 导航封面连续被 CANCEL 的重试上限：真换转向时归零，防止耗尽 1..254 编号空间。 */
+private const val NAV_ART_CANCEL_MAX_RETRIES = 3
+
+/**
+ * 手机麦开麦后多久内的「引擎语音=0」按陈旧上报忽略。
+ *
+ * 引擎在会话初期会连报几次 VR=0，若据此停麦，刚开的采集会被立刻收掉。
+ */
+private const val PHONE_MIC_STALE_MILLIS = 1_000L
 
 /**
  * 进程级会话中枢：**日志缓冲**与**会话管线所有权**的唯一持有者。
@@ -352,19 +360,18 @@ object SessionController {
     private const val SILENT_JOIN_MAX_MISSES = 2
 
     /**
-     * 车机麦克风上行开关（**本轮验证用**）。
+     * 车机麦克风上行探针（**已关闭**）。
      *
      * 打开后每轮会话：建音频流之前先绑一个本地 UDP 端口，把端口写进主音频 SETUP 的
      * `dataPort`（真 iPhone 要麦就是这个写法，不是另开 `input=true` 的流），
      * 建流成功后由 [MicUplink] 收包、解密、把 PCM 落成 wav 到 `下载/CarPToCarL`。
      *
-     * 验证内容只有一件：**车机到底推不推**。日志看 `MIC: …`，wav 用耳朵听。
-     * 通了之后再谈「灌进 CarLife 9242」——那一步引擎认不认注入还是未知。
-     *
-     * 风险控制：端口是**可选字段**，只在开关打开时出现；关掉就退回纯下行，
-     * 与 1.2.31 的行为完全一致。看到下行音频出问题就先把这里改 false。
+     * 2026-11-30 实车定谳：这台车机「假接受」输入流（SETUP 回 200 但无 `streamID`、
+     * `packets=0`，重复请求还回 500），车机根本不推麦克风。语音输入固定走手机麦
+     * （见 [startPhoneMic]），探针不再打开，免得白占一个端口、还让车机多收一份
+     * 它并不支持的端口声明。
      */
-    private const val MIC_UPLINK_ENABLED = true
+    private const val MIC_UPLINK_ENABLED = false
 
     /**
      * 导航播报独立流的 `audioType`（1.2.72 起固定，不提供设置项）。
@@ -530,8 +537,6 @@ object SessionController {
         appContext = context.applicationContext
         ensureSessionObjects(context.applicationContext)
         CarLifeHijack.navigationNowPlayingEnabled = DisplayPrefs.navigationNowPlaying(context)
-        // AMcar 式车机麦桥：默认关；偏好在这里读一次，关闭时报文逐字不变。
-        AmcarMicUplinkOption.load(context.applicationContext)
         // 封面协议 v2：默认关；打开才启用 SUCCESS 回发 / 15ms 分片泵 / 450ms 心跳等
         // 尚未实车逐项验证的行为，关闭时已通车型报文逐字节不变。
         ArtworkProtocolOption.load(context.applicationContext)
@@ -642,7 +647,18 @@ object SessionController {
     private fun installAppStateBridge() {
         if (appStateBridgeInstalled) return
         appStateBridgeInstalled = true
-        CarLifeHijack.onVoiceSession = { active -> appStateReporter.onEngineVoice(active) }
+        CarLifeHijack.onVoiceSession = { active ->
+            appStateReporter.onEngineVoice(active)
+            // 状态机同步引擎 `MD_MODULE_STATUS` 的 VR 模块：VR=1 确认启动并续租，
+            // VR=0 视为语音会话结束（只清状态，不补发停止）。
+            voiceKey.onEngineVoice(active)
+            // 引擎自己退出语音态时，手机麦也要跟着停：`0x10023` 不一定来
+            // （18:58 那次语音=0 之后仍写了 70 秒 PCM），再不收就是往 9242 灌废音频。
+            // 开麦后 1s 内的「语音=0」按陈旧上报忽略，避免刚起来就被自己关掉。
+            if (!active && phoneMic != null && phoneMicAge() >= PHONE_MIC_STALE_MILLIS) {
+                Bg.run("phone-mic-stop") { stopPhoneMic() }
+            }
+        }
         CarLifeHijack.onSpeechAudio = { appStateReporter.onSpeechAudio() }
         // AMcar 车机麦桥：引擎 0x10024/0x10023 才会走到这里，默认无消费者时是空操作。
         CarLifeHijack.onCarMicRequest = { active -> onCarMicRequest(active) }
@@ -658,7 +674,7 @@ object SessionController {
      * 真实动作全部委托回本类已有函数，所以装配前后**行为等价**——
      * 变的只是入口：手写的三段式变成「按 [Capability] 路由」。
      *
-     * 已收口：媒体键（→ [consumeMediaKeyByCar]）、语音键（→ [sendVoiceHardKey]）、
+     * 已收口：媒体键（→ [consumeMediaKeyByCar]）、语音键（→ [sendVoiceHardKeyOnTouch]）、
      * 触摸（→ `CarLifeHijack.handleTouch`）、播放意图（→ [applyPlaybackIntent]）。
      * 共同点：上游状态机（`VoiceKeyRouter` 的边沿判定与 PTT 收尾、`TouchRouter` 的槽位分流、
      * `AudioIntent` 的周期登记）都留在原处，只把**判定完的动作**投出来，所以换入口不改时序。
@@ -687,7 +703,7 @@ object SessionController {
         ProtocolRegistry.register(
             CarLifeModule(
                 onMediaKey = ::consumeMediaKeyByCar,
-                onVoiceKey = { keycode, _ -> sendVoiceHardKey(keycode) },
+                onVoiceKey = { keycode, _ -> sendVoiceHardKeyOnTouch(keycode) },
                 onTouch = { down, x, y, slot -> CarLifeHijack.handleTouch(slot, x, y, down) },
             ),
         )
@@ -1158,6 +1174,7 @@ object SessionController {
         // 指纹表同属「上一轮车机上下文」：新会话的编号空间从 1 重新开始，
         // 留着旧 id 只会让车机按编号去查它根本没有的缓存。
         navigationArtworks.clear()
+        navArtworkCancelRetries = 0
         frozenCardGuide = null
         artworkSeq = 0
         lastEncodedSource = null
@@ -1195,6 +1212,9 @@ object SessionController {
      */
     private var artworkCancelRetries = 0
 
+    /** 导航封面连续被车机 CANCEL 的次数；只有真换箭头/深底开关才归零。 */
+    private var navArtworkCancelRetries = 0
+
     private data class NavigationArtwork(
         val id: Int,
         /** 实际发给车机的字节（原样 PNG 或深底白箭头 JPEG，见 [NavigationIcon.toCardJpeg]）。 */
@@ -1229,6 +1249,7 @@ object SessionController {
         val fingerprint = "${if (dark) 1 else 0}#${png.size}#${png.contentHashCode()}"
         if (reuse) {
             navigationArtworks.get(fingerprint)?.let { (id, bytes) ->
+                if (navigationArtwork?.source?.contentEquals(png) == false) navArtworkCancelRetries = 0
                 navigationArtwork = NavigationArtwork(id, bytes, png, dark)
                 return id
             }
@@ -1237,6 +1258,9 @@ object SessionController {
         if (previous != null && previous.darkTile == dark && previous.source.contentEquals(png)) {
             return previous.id
         }
+        // 真换了箭头/深底开关：新一轮传输，重试额度重置。CANCEL 后 previous 为 null，
+        // 此时不能归零，否则「CANCEL→换 id→又 CANCEL」会无限循环。
+        if (previous != null) navArtworkCancelRetries = 0
         val converted = if (dark) NavigationIcon.toCardJpeg(png) else png
         val bytes = if (converted.isEmpty()) png else converted
         val id = allocateArtworkId(exclude = artworkId)
@@ -1333,13 +1357,27 @@ object SessionController {
         val retry =
             synchronized(this) {
                 if (navigationArtwork?.id == id) {
-                    navigationArtwork = null
                     // 关键：指纹表也必须按编号剔掉。只清当前槽的话，「相同箭头图不重复发送」
                     // 会按旧指纹取回同一个已作废编号，车机认为收过不再来要图，
                     // 屏幕上就一直挂着上一张成功收下的箭头（真车：文字左转、箭头右转）。
                     navigationArtworks.removeId(id)
-                    appendLog("ART: 导航封面 id=$id 被车机 CANCEL——清指纹表，下一帧换新编号重发")
-                    true
+                    if (navArtworkCancelRetries >= NAV_ART_CANCEL_MAX_RETRIES) {
+                        // 真车机若确实反复拒收同一张图，别把 1..254 全烧光：保留当前槽，
+                        // 下一次真转向时重试额度归零，那时自然会分配新编号。
+                        appendLog(
+                            "ART: 导航封面 id=$id 连续被车机 CANCEL $navArtworkCancelRetries 次" +
+                                "——停止换编号重传，等下次转向再试",
+                        )
+                        false
+                    } else {
+                        navArtworkCancelRetries++
+                        navigationArtwork = null
+                        appendLog(
+                            "ART: 导航封面 id=$id 被车机 CANCEL——清指纹表，下一帧换新编号重发" +
+                                "（第 $navArtworkCancelRetries/$NAV_ART_CANCEL_MAX_RETRIES 次）",
+                        )
+                        true
+                    }
                 } else if (id != artworkId || artworkId == 0) {
                     // 迟到应答（上一张图的 CANCEL）或非当前音乐封面：忽略，别误清新图状态。
                     appendLog("ART: 封面 id=$id 被 CANCEL——非当前封面 id=$artworkId，忽略")
@@ -1754,12 +1792,15 @@ object SessionController {
      * 语音键硬键下发。由 [VoiceKeyRouter] 在判定出「起/停识别」后调用，
      * 已经在 `carlife-cmd` 队列线程上——这里不再切线程。
      *
+     * **通道（2026-11-30 按用户规格改动）**：`0x68008` 统一走 **touch 通道（9340）**，
+     * 不再走 command 通道（7240）。依据同旋钮：开源车机端用 `writeCarlifeTouchMessage`
+     * 发硬键，而 command 通道在这台车机上实测「写出成功、引擎零反应」。
+     *
      * 与 [dispatchMediaKey] 同一套互斥双路径：装配了协议门面就走 Registry 的
-     * FIRST_MATCH（`CarLifeModule.onVoiceKey` 委托回 [sendVoiceHardKey]），
+     * FIRST_MATCH（`CarLifeModule.onVoiceKey` 委托回 [sendVoiceHardKeyOnTouch]），
      * 未装配直接调本地函数；两路共用同一份实现，不会重复下发。
      *
-     * 日志里的「已送达 / 未送达」只在 [CarLifeHijack.sendVoiceKey] 返回 false 时才有信息量，
-     * 它表示「socket 写失败」，不是「引擎收到了」——语音控制（0x10066）同样没有回执，
+     * 日志里的「已入队 / 未入队」只表示是否写进 touch worker 队列，**不代表引擎已接受**；
      * 唯一的凭据是引擎自己回的 `65574 … 语音=1`（见 [CarLifeProtocol.Module]）。
      */
     private fun dispatchVoiceHardKey(keycode: Int) {
@@ -1771,16 +1812,37 @@ object SessionController {
                         Delivery.FIRST_MATCH,
                     ).handled
             } else {
-                sendVoiceHardKey(keycode)
+                sendVoiceHardKeyOnTouch(keycode)
             }
         appendLog(
-            "CARLIFE: 车机语音键 0x%02X → 0x68008".format(keycode) +
-                if (ok) " 已送达" else " 未送达（CarLife 未接管）",
+            "CARLIFE: 车机语音键 0x%02X → 0x68008 touch 通道".format(keycode) +
+                if (ok) " 已入队" else " 未入队（CarLife 未接管）",
         )
     }
 
-    /** 语音硬键的唯一实现：门面委托与未装配路径都落在这里。 */
-    private fun sendVoiceHardKey(keycode: Int): Boolean = CarLifeHijack.sendVoiceKey(keycode)
+    /** 语音硬键的唯一实现：门面委托与未装配路径都落在这里（touch 通道 9340）。 */
+    private fun sendVoiceHardKeyOnTouch(keycode: Int): Boolean =
+        CarLifeHijack.sendVoiceKeyOnTouch(keycode)
+
+    /**
+     * 800ms 兜底：`VR_START` 发完没等到引擎 `语音=1` 时补一条 `0x10066`。
+     *
+     * 与硬键分两条通道是有意的——硬键走 touch（9340），语音控制走 command（7240），
+     * 引擎对两条通道的处置不同，互补才能覆盖「硬键被引擎判无效」的历史问题
+     * （见 [CarLifeProtocol.HU_VOICE_CONTROL] 注释）。
+     */
+    private fun sendVoiceControlFallback() {
+        val ok =
+            CarLifeHijack.sendVoiceControl(
+                CarLifeProtocol.VoiceControl.START_COMMAND,
+                CarLifeProtocol.VoiceControl.START_OPT,
+            )
+        appendLog(
+            "CARLIFE: 语音键 800ms 兜底 0x10066 command=${CarLifeProtocol.VoiceControl.START_COMMAND}" +
+                " opt=${CarLifeProtocol.VoiceControl.START_OPT} " +
+                if (ok) "已送达（等引擎「语音=1」）" else "未送达——控制通道不可用",
+        )
+    }
 
     // ---- 旋钮原生硬键实验（默认关，见 KnobHardKeyOption）----
 
@@ -1848,18 +1910,23 @@ object SessionController {
         )
 
     /**
-     * 车机语音键 → CarLife 硬键（0x68008）的状态机（1.2.22）。
+     * 车机语音键 → CarLife 语音的状态机。
      *
-     * 实测这台车的语音键走 AirPlay 事件通道 `requestSiri`（siriAction=2 按下 / 3 松开），
-     * 不是 iAP2 `0x6802` 的 HID `0xCF`；两条通路都收进同一个 [VoiceKeyRouter]，
-     * 由它做边沿触发和「长按才补 VR_STOP」的收尾判定。这里只负责把动作搬去
-     * [carLifeCommandSender]，不占 iAP2 收帧线程。
+     * 入口两路：AirPlay 事件通道 `requestSiri`（`2`=按下 / `3`=松开，`1` 预热忽略），
+     * 以及 HID 消费页 `0xCF` 兜底；两路都收进同一个 [VoiceKeyRouter]。
+     *
+     * 2026-11-30 按用户规格：按下立即启动（不再等 500ms）、语音活跃时再按 = 关闭、
+     * 松手只在 1.5s～15s 的 PTT 区间才发停止；`0x68008` 走 touch 通道（9340），
+     * START 后 800ms 未见引擎 `语音=1` 再补 `0x10066`。
      */
     private val voiceKey =
         VoiceKeyRouter(
-            // AMcar 语义：500ms 长按确认、松手不补结束键、60s 租约补发；
             // 这里拿到的已经是「判定完的动作」（VR_START/VR_STOP 硬键码），只负责下发。
             send = { keycode -> carLifeCommandSender.execute { dispatchVoiceHardKey(keycode) } },
+            // 800ms 兜底：0x10066 走命令通道，和硬键分两条路。
+            sendVoiceControl = {
+                carLifeCommandSender.execute { sendVoiceControlFallback() }
+            },
             log = ::appendLog,
             onVoiceEnd = {
                 // 等助手回答播完再重建音频（不能松手就拆，否则回答被掐掉）。
@@ -1872,103 +1939,130 @@ object SessionController {
             },
         )
 
-    // ---- AMcar 式车机麦克风桥（默认关，关闭时整条链不构造）----
+    // ---- 语音麦克风桥（只有手机麦一条路）----
 
-    /** 一次车机麦请求独占一份输入流资源，代次令牌防止旧 SETUP 污染新会话。 */
-    private val carMicGate = VoiceSessionGate<AmcarCarMicReceiver>()
-
-    /** 9242 写回器；只在实验开关打开且引擎真的请求车机麦时创建。 */
+    /** 9242 写回器；引擎请求麦克风时创建。 */
     @Volatile
     private var carMicWriter: AmcarMicWriter? = null
 
     /**
-     * 引擎请求（0x10024）/ 结束（0x10023）使用车机麦克风。
+     * 引擎请求（`0x10024`）/ 结束（`0x10023`）语音麦克风。
      *
-     * 关闭实验开关时这里直接返回；0x10023 在手机麦模式下也会到，因此结束分支
-     * 不能写「输入流已关闭」这种会误导排障的日志。
+     * 2026-11-30 实车定谳，车机麦这条路整体放弃：
+     * - AirPlay `input=true` 是**假接受**——5 次 SETUP 全回 200 但没有 `streamID`，
+     *   `dataPort` 被换成车机自己的端口，8 秒内 `packets=0`，第 6 次直接 500；
+     * - 引擎自己也从不打开录音机——语音态期间 `dumpsys audio` 的 Recording Activity
+     *   里没有它一条记录。
+     *
+     * 所以只保留手机麦：引擎发 `0x10024` → 本机录 16k 单声道 PCM → 按 `0x58001`
+     * 写回 9242（复用视频那条连接）。`0x10023` 或引擎「语音=0」都会停麦。
      */
     private fun onCarMicRequest(active: Boolean) {
         if (!active) {
-            val receiver = carMicGate.cancel()
-            carMicWriter?.record(false)
-            if (receiver != null) {
-                appendLog("CAR-MIC: 引擎结束识别——关闭输入流")
-                carMicSessionClient?.closeCarMicrophone(receiver)
-            }
-            carMicSessionClient = null
+            stopPhoneMic()
             return
         }
-        if (!AmcarMicUplinkOption.enabled || connectCancelled) return
-        val client = currentClient
-        if (client == null || client.cancelled || !client.sessionEstablished) {
-            appendLog("CAR-MIC: 引擎请求车机麦克风，但 AirPlay 会话未就绪——跳过")
-            return
-        }
-        val token = carMicGate.begin() ?: return
-        carMicSessionClient = client
-
-        fun isCurrent(): Boolean =
-            carMicGate.isCurrent(token) &&
-                currentClient === client &&
-                !connectCancelled &&
-                !client.cancelled &&
-                AmcarMicUplinkOption.enabled
-
-        fun failVoice(reason: String) {
-            if (!carMicGate.isCurrent(token)) return
-            val receiver = carMicGate.fail(token)
-            receiver?.close()
-            if (receiver != null) Bg.run("car-mic-failed") { client.closeCarMicrophone(receiver) }
-            appendLog("CAR-MIC: $reason；本次输入已停止，请在 CarWith 中确认麦克风来源")
-        }
-
-        Bg.run("car-mic-setup") {
-            if (!isCurrent()) return@run
-            val writer =
-                carMicWriter ?: CarLifeHijack.openMicWriter(
-                    closeSocket = { carMicWriter = null },
-                    failed = { failVoice("语音下游 socket 卡死") },
-                )?.also { carMicWriter = it }
-            if (writer == null) {
-                failVoice("VR(9242) 写回通道未就绪")
-                return@run
-            }
-            val secret = airplaySharedSecret
-            if (secret == null) {
-                failVoice("没有配对共享密钥，无法派生输入流密钥")
-                return@run
-            }
-            client.openCarMicrophone(
-                secret = secret,
-                output = { pcm -> carMicGate.offerIfCurrent(token) { isCurrent() && writer.offer(pcm) } },
-                isCurrent = ::isCurrent,
-                onPrepared = { receiver -> isCurrent() && carMicGate.attach(token, receiver) },
-                onReady = { isCurrent() && carMicGate.markWaiting(token) },
-                onForwarding = {
-                    if (isCurrent() && carMicGate.forwarding(token) { writer.record(true) }) {
-                        appendLog("CAR-MIC: ✓ 车机麦克风已接入 CarLife 9242（0x58001）")
-                    }
-                },
-                onFailure = { reason -> failVoice(reason) },
-            ) ?: failVoice("输入流 SETUP 未建立")
-        }
+        if (connectCancelled) return
+        startPhoneMic()
     }
 
-    @Volatile
-    private var carMicSessionClient: AirPlayClient? = null
+    /** 手机麦顶替的录音源；只在引擎语音态（`0x10024` ~ `0x10023`）之间存活。 */
+    private var phoneMic: PhoneMicCapture? = null
 
-    /** 会话退役时一并收掉 AMcar 车机麦桥；开关关着时全部是空操作。 */
+    /** 手机麦开麦时刻（[android.os.SystemClock.elapsedRealtime]），用于过滤陈旧「语音=0」。 */
+    @Volatile
+    private var phoneMicStartedAt = 0L
+
+    /**
+     * 手机麦克风就是唯一的语音输入源。
+     *
+     * 2026-11-30 实车定谳：车机侧不推麦（AirPlay 输入流假接受、`packets=0`），引擎自己
+     * 也不开录音机（`dumpsys audio` 无记录），语音态 3.6 秒后自动放弃。既然引擎要的是
+     * 「外部 PCM」，那就把手机麦录的 PCM 按 `0x58001` 喂进去——16kHz 单声道 PCM16LE，
+     * 20ms/帧。
+     *
+     * 不依赖 AirPlay 会话：只要 CarLife 引擎在线、9242 写通道能打开就能工作。
+     */
+    private fun startPhoneMic() {
+        if (phoneMic != null) return
+        // 开麦前先确认「带 microphone 类型的前台服务」在不在：不在的话进程一退后台，
+        // 系统会把录音数据换成全 0（不报错），这正是语音键「有时失灵」的表现。
+        appendLog("CAR-MIC: 前台服务状态=${foregroundServiceState()}")
+        appContext?.let { ensureForegroundService(it, "语音开麦") }
+        val writer =
+            carMicWriter ?: CarLifeHijack.openMicWriter(
+                closeSocket = { carMicWriter = null },
+                failed = { appendLog("CAR-MIC: 语音下游 socket 卡死，手机麦克风随之中止") },
+            )?.also { carMicWriter = it }
+        if (writer == null) {
+            appendLog("CAR-MIC: VR(9242) 写回通道未就绪——手机麦克风无法接入")
+            return
+        }
+        val capture =
+            PhoneMicCapture(
+                context = appContext,
+                onFrame = { pcm -> writer.offer(pcm) },
+                log = ::appendLog,
+                onError = { reason ->
+                    appendLog("CAR-MIC: $reason")
+                    // 读线程自己报错时不能在本线程 join 自己（close 会等 300ms），丢到后台收尾。
+                    Bg.run("phone-mic-stop") { stopPhoneMic() }
+                },
+            )
+        // 先置录制态再起采：AmcarMicWriter.offer 只收 recording=true 的帧，
+        // 顺序反过来会白丢开头几十毫秒（20ms/帧）。
+        writer.record(true)
+        if (!capture.start()) {
+            capture.close()
+            writer.record(false)
+            return
+        }
+        phoneMic = capture
+        phoneMicStartedAt = android.os.SystemClock.elapsedRealtime()
+        appendLog("CAR-MIC: ✓ 手机麦克风已接入 CarLife 9242（0x58001）")
+    }
+
+    private fun stopPhoneMic() {
+        val capture = phoneMic ?: return
+        phoneMic = null
+        phoneMicStartedAt = 0L
+        capture.close()
+        carMicWriter?.record(false)
+        appendLog("CAR-MIC: 结束识别——关闭手机麦克风")
+    }
+
+    /**
+     * 本应用前台服务的当前状态（只用于日志判定）。
+     *
+     * 录音全 0 时最需要的判据就是它：**服务根本没起来**，还是**起来了但没带 microphone 类型**
+     * （[CarPlayService] 会在启动被拒时另行落一行 types）。`getRunningServices` 在新系统上
+     * 只返回调用方自己的服务，正好够用。
+     */
+    @Suppress("DEPRECATION")
+    private fun foregroundServiceState(): String {
+        val context = appContext ?: return "未知（无 Context）"
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            ?: return "未知（拿不到 ActivityManager）"
+        val info =
+            runCatching { manager.getRunningServices(Int.MAX_VALUE) }.getOrNull()
+                ?.firstOrNull { it.service.className == CarPlayService::class.java.name }
+                ?: return "未运行——后台录音会被系统静音"
+        return if (info.foreground) "前台运行中 pid=${info.pid}" else "已启动但不在前台 pid=${info.pid}"
+    }
+
+    /** 手机麦已开多久；未开时为 [Long.MAX_VALUE]（视为不陈旧）。 */
+    private fun phoneMicAge(): Long =
+        if (phoneMicStartedAt == 0L) {
+            Long.MAX_VALUE
+        } else {
+            android.os.SystemClock.elapsedRealtime() - phoneMicStartedAt
+        }
+
+    /** 会话退役时一并收掉语音麦克风桥（手机麦 + 9242 写通道）。 */
     private fun closeAmcarMicBridge() {
-        val receiver = carMicGate.cancel()
+        stopPhoneMic()
         carMicWriter?.close()
         carMicWriter = null
-        if (receiver != null) {
-            carMicSessionClient?.closeCarMicrophone(receiver)
-        } else {
-            carMicSessionClient?.closeCarMicrophone()
-        }
-        carMicSessionClient = null
-        airplaySharedSecret = null
     }
 
     /**
@@ -2204,10 +2298,6 @@ object SessionController {
     @Volatile
     var micUplink: MicUplink? = null
 
-    /** 本会话的 AirPlay 配对共享密钥，AMcar 车机麦输入流用它派生 Input key。 */
-    @Volatile
-    private var airplaySharedSecret: ByteArray? = null
-
     @Volatile
     var currentClient: AirPlayClient? = null
 
@@ -2337,7 +2427,13 @@ object SessionController {
         transfer: AirPlayResourceState.CarAudioTransfer,
     ) {
         if (currentClient !== client || client.cancelled) return
-        when (audioIntent.onCarAudioTransfer(transfer, MediaSessionsState.nowPlaying?.playing == true)) {
+        when (
+            audioIntent.onCarAudioTransfer(
+                transfer,
+                MediaSessionsState.nowPlaying?.playing == true,
+                inCall = audioInCallMode || isCallMode(currentAudioMode()),
+            )
+        ) {
             CarPlayAudioIntent.MediaCommand.PAUSE -> {
                 appendLog("RESOURCE: 车机接管/静音借用主音频（$transfer）——暂停本机媒体播放")
                 // 媒体流待发的 PCM 一并丢掉：静音后不再漏出一截音乐
@@ -3292,6 +3388,11 @@ object SessionController {
                             idleListening = false
                             appendLog("BT: 兼容模式的挂机监听已转为正式会话")
                         }
+                        // 车机主动连入的会话不走 connect()，历史上也就没有前台服务——
+                        // 而 AppOps 对 RECORD_AUDIO 的模式是 foreground，进程一退后台录音
+                        // 直接被换成全 0（语音键「有时听得见、有时全 0」就是这个差别）。
+                        // 会话一起来就补前台服务，别等用户手动点「启动连接」。
+                        ensureForegroundService(context, "车机主动连入")
                     },
                 )
             bluetoothClient =
@@ -3389,6 +3490,31 @@ object SessionController {
             // 被自己挡掉、通知栏写成「蓝牙已连上车机」、靠近触发也判成已在跑。
             (bluetoothServer?.isRunning == true && !idleListening) ||
             bluetoothClient?.isRunning == true
+
+    /**
+     * 拉起带 `microphone` 类型的前台服务（幂等，重复调用只是多一次 onStartCommand）。
+     *
+     * **为什么每个会话入口都得调**：AppOps 对 `RECORD_AUDIO` 的模式是 `foreground`，
+     * 只有带 microphone 类型的前台服务才能让进程在**后台**继续拿到真实录音。
+     * 没有它时录音不报错、只返回全 0——语音键表现为「拉起了、引擎也进了语音态，
+     * 但一个字都听不见」，而把 App 切到前台又立刻正常，这就是「有时候失灵」的来源。
+     *
+     * 2026-11-30 日志实证：23:04 那次会话是车机主动连入（兼容模式挂机监听转正式会话），
+     * 全程没有 `CarPlayService`，`dumpsys audio` 的 AppOps 记着 `rejectTime` 与之对齐；
+     * 同一进程里 23:01 那几次（App 刚好在前台）峰值=1145 正常。
+     *
+     * 后台被拒不会抛给调用方（[CarPlayService.start] 自己吞并落日志）；
+     * 界面可见时再调一次就成（[MainActivity.onResume]），那是 Android 14
+     * while-in-use 限制最宽松的窗口。
+     */
+    fun ensureForegroundService(
+        context: Context,
+        reason: String,
+    ) {
+        appendLog("SVC: 补拉前台服务（$reason）")
+        runCatching { CarPlayService.start(context) }
+            .onFailure { appendLog("SVC: 补拉前台服务失败（$reason）——${it.javaClass.simpleName}") }
+    }
 
     /**
      * 是否**真的在推流**（画面已经在车机上跑）。
@@ -3491,8 +3617,7 @@ object SessionController {
         phaseHint = "蓝牙就绪，等待车机回连…"
         // 新会话 = 新的 NowPlaying 上下文：清去重键，否则同一首歌重连后不会被重推
         resetNowPlayingDedupe()
-        CarPlayService
-            .start(context)
+        ensureForegroundService(context, "连接启动")
         // 能力发布先于连接（catplay 的做法：CarPlayCtrlServer 在会话一开始就常驻广播
         // `_carplay-ctrl._tcp`，之后每 1s force_announce，收到车机邀请才建 AirPlay）。
         // 我们此前要等 0x5703 才注册，导致「车机发现手机」这一步总落在热点绑定之后，
@@ -5143,8 +5268,6 @@ object SessionController {
             appendLog("AUDIO: 明文会话（未配对）无共享密钥——跳过音频通道")
             return false
         }
-        // AMcar 车机麦桥的输入流密钥也从这份共享密钥派生，会话级保存。
-        airplaySharedSecret = sharedSecret
         if (host == null) {
             appendLog("AUDIO: 无接收端可用地址，跳过音频通道")
             return false
@@ -5479,6 +5602,11 @@ object SessionController {
         val sender = audioSender
         val pipelineReset = audioSender?.restartPipeline(reason) ?: false
         navAudioSender?.restartPipeline(reason)
+        // 手动重启的语义就是「我要声音回来」：**无条件**先解掉车机侧暂停门禁。
+        // 旧实现只在「手机上那条媒体会话不是播放态」时才恢复播放，于是「音乐在播 + 门禁卡死」
+        // 这一支（通话被车机永久接管后最常见的形态）重启完仍然按原样丢包，用户看到的是
+        // 「按了重启也不行」。这里只解门禁，不补发播放键。
+        if (resumePlayback) CarLifeHijack.releaseCarPauseGate("手动重启音频（$reason）")
         if (resumePlayback && MediaSessionsState.nowPlaying?.playing != true) {
             // 三连击的语义就是「我要声音回来」，所以这里无条件恢复一次播放；
             // 用户若本来就想暂停，自己再按一次暂停即可（比「重建完依然静音」可接受）。
@@ -5719,7 +5847,12 @@ object SessionController {
     @Synchronized
     fun rebuildAudioChannel(reason: String): Boolean {
         val client = currentClient ?: return false
-        if (!client.phoneOwnsAudio) return false
+        if (!client.phoneOwnsAudio) {
+            // 旧实现这里直接 return false，一行日志都没有：通话结束后车机迟迟不还主音频时，
+            // 日志里只剩「通话结束 2.5 秒后」这一条，看不出音频为什么没回来。
+            appendLog("AUDIO: $reason → 车机仍持有主音频，暂不重建音频流（它归还后会自动恢复）")
+            return false
+        }
         val secret = currentSharedSecret ?: return false
         val host = currentAudioHost ?: return false
         val profile = activeAudioProfile ?: return false
@@ -5978,81 +6111,123 @@ object SessionController {
                 as? android.media.AudioManager ?: return
         callWatcher =
             Thread {
-                var lastMode = manager.mode
-                // 起手先对齐一次：看门狗可能是在通话中途才起来的（切场景后重建 sender）
-                appStateReporter.onCallActive(isCallMode(lastMode))
-                // 目标状态与连续计数：mode 在通话建立/挂断的瞬间会抖几下（IN_CALL → NORMAL
-                // → IN_COMMUNICATION），只认「连续 2 秒同向」才动手，避免来回换流。
-                var pendingInCall = isCallMode(lastMode)
-                var pendingTicks = 0
-                var idleTicks = 0
-                while (true) {
-                    try {
-                        Thread.sleep(1_000)
-                    } catch (_: InterruptedException) {
-                        return@Thread
-                    }
-                    // 跟随字段而不是构造参数：换场景时 sender 会被整个换掉，
-                    // 看门狗得继续盯新的那条流，否则切换后这个线程直接退出。
-                    val sender = audioSender
-                    if (sender == null) {
-                        // 切换间隙（停旧 → 起新）也会短暂为 null：连续 3 次才算会话结束。
-                        if (++idleTicks >= 3) return@Thread
-                        continue
-                    }
-                    idleTicks = 0
-                    if (!sender.isRunning) return@Thread
-                    val mode = manager.mode
-                    if (mode != lastMode) {
-                        appendLog("AUDIO: 音频模式 ${audioModeName(lastMode)} → ${audioModeName(mode)}")
-                        lastMode = mode
-                    }
-                    val inCall = isCallMode(mode)
-                    if (inCall == audioInCallMode) {
-                        pendingTicks = 0
-                        continue
-                    }
-                    if (inCall != pendingInCall) {
-                        pendingInCall = inCall
-                        pendingTicks = 0
-                        continue
-                    }
-                    if (++pendingTicks < 2) continue
-                    pendingTicks = 0
-                    if (inCall) {
-                        appendLog("AUDIO: 进入通话（${audioModeName(mode)}）→ 换到通话音频档")
-                        // 车机的 PhoneCall 应用态：它据此切通话 UI（与我们切音频档是两件事）
-                        appStateReporter.onCallActive(true)
-                        val switched =
-                            runCatching { switchAudioScene(true, "进入通话") }.getOrElse {
-                                appendLog("AUDIO: 切换通话档异常 - ${it.message}")
-                                false
-                            }
-                        if (!switched) {
-                            appendLog("AUDIO: 通话档未切上——车机侧通话通路不会打开，通话声音仍在本机")
+                // 已经**报给车机**的通话态。它与 [audioInCallMode]（通话音频档切没切成功）
+                // 是两件完全不同的事，分支判据必须用这一个。
+                //
+                // 2026-12-01 实车定谳（AUDI 5810 / DELPHI，日志 10:36:14 → 10:37:43）：
+                // 车机声明了 telephony 档但格式位对不上 → switchAudioScene 失败 →
+                // audioInCallMode 恒为 false。旧代码拿 `inCall == audioInCallMode` 当短路条件，
+                // 挂断时两边都是 false 直接 continue，于是「通话结束」整块**永远不执行**，
+                // 包括 `appStateReporter.onCallActive(false)`。
+                // 车机就此停在 appStates=2:1（PhoneCall=true），把媒体输出一直压着：
+                // 数据照收、feedback 照走、送帧电平 91%~100%，车里就是没声音；按五次
+                // 「重启音频」也没用——重启只换 RTP 流，appState 还是「通话中」。
+                var reportedCall = false
+                try {
+                    var lastMode = manager.mode
+                    // 起手先对齐一次：看门狗可能是在通话中途才起来的（切场景后重建 sender）。
+                    // 上一只看门狗若在通话中断气，这里也会把陈旧的 PhoneCall=true 撤回来。
+                    reportedCall = isCallMode(lastMode)
+                    appStateReporter.onCallActive(reportedCall)
+                    appendLog(
+                        "AUDIO: 通话看门狗已启动（起始 mode=${audioModeName(lastMode)}" +
+                            "，通话=${if (reportedCall) "是" else "否"}）",
+                    )
+                    // 目标状态与连续计数：mode 在通话建立/挂断的瞬间会抖几下（IN_CALL → NORMAL
+                    // → IN_COMMUNICATION），只认「连续 2 秒同向」才动手，避免来回换流。
+                    var pendingInCall = reportedCall
+                    var pendingTicks = 0
+                    var idleTicks = 0
+                    while (true) {
+                        try {
+                            Thread.sleep(1_000)
+                        } catch (_: InterruptedException) {
+                            return@Thread
                         }
-                    } else {
-                        appendLog("AUDIO: 通话结束——重新核对车机音量并补同步包（车机常停在静音位）")
-                        appStateReporter.onCallActive(false)
-                        currentClient?.refreshVolume("通话结束")
-                        sender.resyncAnchor("通话结束")
-                        if (audioInCallMode) {
+                        // 跟随字段而不是构造参数：换场景时 sender 会被整个换掉，
+                        // 看门狗得继续盯新的那条流，否则切换后这个线程直接退出。
+                        val sender = audioSender
+                        if (sender == null) {
+                            // 切换间隙（停旧 → 起新）也会短暂为 null：连续 3 次才算会话结束。
+                            if (++idleTicks >= 3) return@Thread
+                            continue
+                        }
+                        idleTicks = 0
+                        if (!sender.isRunning) return@Thread
+                        val mode = manager.mode
+                        if (mode != lastMode) {
+                            appendLog("AUDIO: 音频模式 ${audioModeName(lastMode)} → ${audioModeName(mode)}")
+                            lastMode = mode
+                        }
+                        val inCall = isCallMode(mode)
+                        // 判据是「报给车机的状态」，不是「音频档切没切上」：两者分开之后，
+                        // 通话档切不上也不会再漏掉 PhoneCall=false。
+                        if (inCall == reportedCall) {
+                            pendingTicks = 0
+                            continue
+                        }
+                        if (inCall != pendingInCall) {
+                            pendingInCall = inCall
+                            pendingTicks = 0
+                            continue
+                        }
+                        if (++pendingTicks < 2) continue
+                        pendingTicks = 0
+                        reportedCall = inCall
+                        if (inCall) {
+                            appendLog("AUDIO: 进入通话（${audioModeName(mode)}）→ 报 PhoneCall=true 并尝试通话音频档")
+                            // 车机的 PhoneCall 应用态：它据此切通话 UI 并压掉媒体输出
+                            //（与我们切音频档是两件事，所以先报状态、再尽力切档）
+                            appStateReporter.onCallActive(true)
                             val switched =
-                                runCatching { switchAudioScene(false, "通话结束") }.getOrElse {
-                                    appendLog("AUDIO: 切回媒体档异常 - ${it.message}")
+                                runCatching { switchAudioScene(true, "进入通话") }.getOrElse {
+                                    appendLog("AUDIO: 切换通话档异常 - ${it.message}")
                                     false
                                 }
-                            if (switched) {
-                                runCatching { currentClient?.pushCallState() }
-                            } else {
-                                // 切不回去就按老办法重建媒体流：接收端在为通话释放过
-                                // 音频输出设备后，只有新建流才会重新打开。
-                                scheduleAudioRebuild()
+                            if (!switched) {
+                                appendLog("AUDIO: 通话档未切上——车机侧通话通路不会打开，通话声音仍在本机")
                             }
                         } else {
-                            // 没切过通话档（车机未声明 telephony / 切换失败）：仍按老办法重建。
-                            scheduleAudioRebuild()
+                            // ① 先撤 PhoneCall：车机收到 false 才会把被压掉的媒体输出放回来。
+                            //    这一步不能省，也不能等音频档——实车上正是它丢了才永久没声。
+                            appendLog("AUDIO: 通话结束——撤销 PhoneCall、重新核对车机音量并补同步包")
+                            appStateReporter.onCallActive(false)
+                            currentClient?.refreshVolume("通话结束")
+                            sender.resyncAnchor("通话结束")
+                            // 通话期间车机常把主音频整个接管，结束后只回 transferType=2（永久归属
+                            // 还给手机）而不发借用结束帧。门禁虽然会在 5 秒后自恢复，但这里立刻确认
+                            // 一次：主音频已经在我们手里，就没有「等它归还」的必要了。
+                            if (currentClient?.phoneOwnsAudio == true && CarLifeHijack.isCarPauseHeldByCar()) {
+                                CarLifeHijack.releaseCarPauseGate("通话结束，主音频已归还手机")
+                            }
+                            if (audioInCallMode) {
+                                val switched =
+                                    runCatching { switchAudioScene(false, "通话结束") }.getOrElse {
+                                        appendLog("AUDIO: 切回媒体档异常 - ${it.message}")
+                                        false
+                                    }
+                                if (switched) {
+                                    runCatching { currentClient?.pushCallState() }
+                                } else {
+                                    // 切不回去就按老办法重建媒体流：接收端在为通话释放过
+                                    // 音频输出设备后，只有新建流才会重新打开。
+                                    scheduleAudioRebuild()
+                                }
+                            } else {
+                                // 通话档从来没切上去（车机没声明 telephony / 切换失败）：
+                                // 车机端从没为通话释放过音频输出设备，重建媒体流只会白丢 2.5 秒
+                                // 声音——实车上连点五次「重启音频」都没救回来正是这个道理，
+                                // 缺的是上面那条 PhoneCall=false，不是一条新流。
+                                appendLog("AUDIO: 本轮未切通话档——不重建媒体流，仅重锚 RTP")
+                            }
                         }
+                    }
+                } finally {
+                    // 线程退出（会话收尾 / 音频流没了）时把「通话中」撤回来：
+                    // 否则车机会把下一整轮会话都当成通话中，媒体永远没声。
+                    if (reportedCall) {
+                        appendLog("AUDIO: 通话看门狗退出——撤销 PhoneCall（避免车机停在通话态）")
+                        runCatching { appStateReporter.onCallActive(false) }
                     }
                 }
             }.apply {
@@ -6061,6 +6236,13 @@ object SessionController {
                 start()
             }
     }
+
+    /** 当前 `AudioManager.mode`（取不到时按 NORMAL，宁可少做动作也不误判成通话）。 */
+    private fun currentAudioMode(): Int =
+        runCatching {
+            (appContext?.applicationContext?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.mode
+                ?: android.media.AudioManager.MODE_NORMAL
+        }.getOrDefault(android.media.AudioManager.MODE_NORMAL)
 
     private fun isCallMode(mode: Int): Boolean =
         mode == android.media.AudioManager.MODE_IN_CALL ||
@@ -7909,6 +8091,12 @@ object SessionController {
                                 val tunnel = client.runIapTunnel(sessionKey, setup.enabledFeatures)
                                 requireAttempt(attempt)
                                 tunnel?.onIapMessage = { frame ->
+                                    // iAP2 0x6803 STOP_HID：车机要求停 HID 上报。
+                                    // 只静默清按住态，**不当作松开**——那不是用户松手，
+                                    // 在这里补一条 VR_STOP 会把正在说的语音掐掉。
+                                    if (frame.messageId == Iap2MessageIds.STOP_HID) {
+                                        voiceKey.onStopHid()
+                                    }
                                     // 触摸证据采集：先全量记录，格式确认后接 TouchRouter
                                     if (frame.messageId != 0x0000) {
                                         val hex = frame.body.joinToString(" ") { "%02x".format(it) }

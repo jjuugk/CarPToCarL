@@ -50,7 +50,6 @@ import io.github.shaonialife.carptocar.bt.CarApproachWake
 import io.github.shaonialife.carptocar.bt.CarCompanionWake
 import io.github.shaonialife.carptocar.bt.DiscoverableOption
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
-import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
@@ -342,6 +341,12 @@ class MainActivity : AppCompatActivity() {
         val missing = mutableListOf<String>()
         if (!isGranted(Manifest.permission.BLUETOOTH_CONNECT)) {
             missing += Manifest.permission.BLUETOOTH_CONNECT
+        }
+        // 语音助手：引擎在语音态把麦克风外包给「车机」，而实测车机不推流，
+        // 只能由本机代录再按 0x58001 写回（见 SessionController.startPhoneMic）。
+        // 没有这条权限，语音键能拉起助手但一个字都听不到。
+        if (!isGranted(Manifest.permission.RECORD_AUDIO)) {
+            missing += Manifest.permission.RECORD_AUDIO
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (!isGranted(Manifest.permission.NEARBY_WIFI_DEVICES)) {
@@ -2161,6 +2166,23 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // 换转向时换 maneuver 索引（默认关）：内容与身份键同步变化，防止车机只刷文字不重画箭头。
+        val navManeuverRotateSwitch = findViewById<SwitchCompat>(R.id.switchNavManeuverRotate)
+        val navManeuverRotateNote = findViewById<TextView>(R.id.navManeuverRotateNote)
+        navManeuverRotateSwitch.isChecked = NavCardRefreshOption.rotateManeuverIndex
+        navManeuverRotateNote.text = NavCardRefreshOption.rotateManeuverNote()
+        navManeuverRotateSwitch.setOnCheckedChangeListener { _, checked ->
+            NavCardRefreshOption.saveRotateManeuverIndex(ctx, checked)
+            navManeuverRotateNote.text = NavCardRefreshOption.rotateManeuverNote()
+            snack(
+                if (checked) {
+                    "已开启：每次换转向换新 maneuver 索引，下一条诱导起生效"
+                } else {
+                    "已关闭：仪表 maneuver 索引恢复恒为 2"
+                },
+            )
+        }
+
         // 「使用手机高德地图获取导航数据」：打开即**替换** CarLife 0x10030，
         // 实时生效（SessionController 的拦截是运行时判断，不必重连）。
         val amapNaviSourceSwitch = findViewById<SwitchCompat>(R.id.switchAmapNaviSource)
@@ -2375,31 +2397,6 @@ class MainActivity : AppCompatActivity() {
             log("STREAM: 音频优先开关切到 ${AudioFirstOption.label}（下次连接起效）")
         }
 
-        // AMcar 式车机麦克风上行（默认关）。
-        val amcarMicSwitch = findViewById<SwitchCompat>(R.id.switchAmcarMicUplink)
-        val amcarMicNote = findViewById<TextView>(R.id.amcarMicUplinkNote)
-        amcarMicSwitch.isChecked = AmcarMicUplinkOption.enabled
-
-        fun refreshAmcarMicNote() {
-            amcarMicNote.text =
-                if (amcarMicSwitch.isChecked) {
-                    "已开启：引擎请求车机麦时开一路输入流，解密后写回 9242；请在 CarWith 里把麦克风来源切到「车机」。"
-                } else {
-                    "默认关。打开后引擎请求车机麦（0x10024）才开一路输入流，解密并降到 16k 后写回 9242；CarWith 的麦克风来源需手动选「车机」。"
-                }
-        }
-        refreshAmcarMicNote()
-        amcarMicSwitch.setOnCheckedChangeListener { _, checked ->
-            AmcarMicUplinkOption.save(ctx, checked)
-            refreshAmcarMicNote()
-            snack(
-                if (checked) {
-                    "已开启车机麦克风上行实验——下次连接生效"
-                } else {
-                    "已关闭车机麦克风上行——会话中途关闭会立刻停输入流"
-                },
-            )
-        }
         // 旋钮走 CarLife 原生硬键（debug 实验，默认关）。
         val knobHardKeyRow = findViewById<android.view.View>(R.id.rowKnobHardKey)
         val knobHardKeySwitch = findViewById<SwitchCompat>(R.id.switchKnobHardKey)
@@ -3562,6 +3559,12 @@ class MainActivity : AppCompatActivity() {
             CarCompanionWake.sync(this)
         }
         renderCompanionNote()
+        // 界面可见 = Android 14 对 microphone 类型前台服务最宽松的窗口：会话在跑就趁机补齐。
+        // 车机主动连入（兼容模式挂机监听转正式会话）不会经过 connect() 的启动点，
+        // 缺了这个服务时进程一退后台，录音就被系统换成全 0——语音键「有时候失灵」。
+        if (SessionController.isSessionRunning() || SessionController.sessionStarting) {
+            SessionController.ensureForegroundService(this, "界面可见")
+        }
         // 旋转/重建后尚未接受：用原截止时刻续弹（不重新等 10 秒）
         if (needsDisclaimerAtLaunch(
                 DisclaimerPrefs.acceptedVersion(this),

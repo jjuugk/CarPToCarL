@@ -95,3 +95,43 @@ CARLIFE: 媒体 音频通道连续 3 次重连仍无 PCM——停止重试（等
   为了一条数据流重走一遍 15 秒版本协商，代价远大于收益。
 - **不把「静音 PCM」当异常**：引擎推过来的全是零值样本是合法状态（音乐 App 在放
   但被静音），看门狗只看「有没有包」，不看电平。
+
+## 六、「打完电话音频不恢复，按重启也不行」（2026-12-01）
+
+现象：通话结束后车机侧一直没声音；手动「重启音频」（语音键三连击 / 界面按钮）也不管用。
+
+根因不在 AirPlay 链路，而在 `CarLifeAudioSink` 的**车机侧暂停门禁**——它一旦进入
+`pauseIndefinite` 就永远拦着 PCM，而解除它只有两条路：车机发 `transferType=4`（借用结束）
+或 `CarPlayAudioIntent` 收到 `UNBORROWED_TO_PHONE`。通话场景恰好两条都走不到：
+
+1. 通话时车机把主音频**永久接管**（`transferType=1`）→ `pauseMediaFromCar(autoRelease=false)`
+   → 门禁无限期；`CarPlayAudioIntent` 只记「借用」，永久接管不记，归还时 `if (!pausedByCarAudioBorrow) return NONE`。
+2. 通话结束车机**只发 `transferType=2`**（永久归属还给手机），旧代码只认 `4`，
+   这一次归还**完全没有事件** → 门禁永不解除、播放意图停在 `media=false`。
+3. 「重启」走 `restartAudioNow`，旧代码只在 `nowPlaying.playing != true` 时才解门禁；
+   音乐本来在播的那一支重启完照样丢包 → 用户看到「按了重启也不行」。
+   另外 `rebuildAudioChannel` 在车机持有主音频时**无日志返回 false**，现场无法归因。
+
+修法（四处，都是既有语义的收口，不改报文）：
+
+| 位置 | 改动 |
+| --- | --- |
+| `AirPlayResourceState.applyCarChangeLocked` | 音频收到 `transferType=2` 且原本归车机 → 上报 `UNBORROWED_TO_PHONE`（改归属**之前**判，否则永远判成「本来就在手机手里」） |
+| `CarPlayAudioIntent` | 新增 `pausedByCarTake`：永久接管也记住「是它打断的播放」，归还时同样 `RESUME`；通话中归还只记录不动作（不重开媒体流顶掉通话通路） |
+| `CarLifeAudioSink.shouldDropPaused` | 永久接管也给一个上限：`carAudioAcquired()` 为真（资源层确认主音频回到手机）持续 [CAR_TAKE_RELEASE_MS]=5s 即放行；车机真在放 FM 时该条件恒假，门禁照拦，不会双声 |
+| `SessionController` | 手动重启**无条件**解门禁（`CarLifeHijack.releaseCarPauseGate`，不补发播放键）；通话结束若已持有主音频且门禁仍被车机压着，立刻解一次；`rebuildAudioChannel` 被「车机持有主音频」挡住时留日志 |
+
+判据：
+
+```
+CARLIFE: 手动重启音频（…） → 解除车机侧暂停门禁，恢复放行 PCM
+CARLIFE: 车机接管后已归还主音频 5 秒——自动解除暂停门禁，恢复放行 PCM（车机没发借用结束信号，属漏通知自恢复）
+CARLIFE: 通话结束，主音频已归还手机 → 解除车机侧暂停门禁，恢复放行 PCM
+AUDIO: 通话结束 2 秒后 → 车机仍持有主音频，暂不重建音频流（它归还后会自动恢复）
+```
+
+前两条任一出现即为本次修复生效；第三条只有在通话期间车机真的接管过音频时才有意义。
+
+多车兼容：`transferType=2` 在 AIS 里就是「永久归属还给手机」，只对**原本归车机**的音频上报，
+重复上报不会误判；通话中不做动作，避免把接收端的通话通路顶掉。默认报文逐字节不变。
+

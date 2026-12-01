@@ -681,6 +681,22 @@ object CarLifeHijack {
         client?.sendHardKeyCode(keycode) ?: false
 
     /**
+     * 车机语音键 → `0x68008` 的 **touch 通道（9340）**版本（2026-11-30 起语音键默认走这条）。
+     *
+     * 与 [sendVoiceKey]（command 通道 7240）的区别同旋钮：[sendKnobHardKey] 的注释里
+     * 已定谳「0x68008 属 touch 类消息，走 command 通道写出成功但引擎不处理」。
+     */
+    fun sendVoiceKeyOnTouch(keycode: Int = CarLifeProtocol.HardKey.VR_START): Boolean =
+        client?.sendVoiceHardKeyOnTouch(keycode) ?: false
+
+    /**
+     * `0x10066 HU_VOICE_CONTROL`（命令通道）：发完 `VR_START` 800ms 内没等到引擎
+     * `语音=1` 时补一条启动指令，也是「硬键被引擎判无效」时的兜底。
+     */
+    fun sendVoiceControl(command: Int, opt: Int): Boolean =
+        client?.sendVoiceControl(command, opt) ?: false
+
+    /**
      * 旋钮硬键 → touch 通道（9340）。开源实证 0x68008 属 touch 类消息，
      * 之前走 command 通道 socket 写成功但引擎不处理，见
      * [CarLifeHuClient.sendKnobHardKeyOnTouch] 的定谳注释。仅旋钮 debug 用。
@@ -778,6 +794,30 @@ object CarLifeHijack {
             )
         }
         return wasPlaying
+    }
+
+    /**
+     * 当前 PCM 是否正被「车机侧暂停」拦着（通话/静音接管过主音频）。
+     *
+     * 只用于排障与「通话结束后要不要解门禁」这类判断，不参与发流决策。
+     */
+    fun isCarPauseHeldByCar(): Boolean = synchronized(audioPlaybackLock) { mediaPlayback.pauseHeldByCar }
+
+    /**
+     * 只解除「车机侧暂停」的 PCM 门禁，**不**向播放器补发任何按键。
+     *
+     * 与 [resumeMediaFromCar] 的区别：那个会真的按下播放键（适合「用户要声音回来」的
+     * 手动三连击/车机归还信号），本方法只做「别再丢 PCM 了」这件事。用于「用户按了重启、
+     * 但音乐本来就在播」的场景——旧实现里重启只在 `nowPlaying.playing != true` 时才解门禁，
+     * 于是「音乐在播 + 门禁卡死」这一支重启完仍然无声（2026-12-01 用户反馈「按了重启也不行」）。
+     */
+    fun releaseCarPauseGate(reason: String) {
+        synchronized(audioPlaybackLock) {
+            audioSink?.setPlaybackPaused(false)
+            mediaPlayback.onCarResume()
+            updateAudioPlayback(media = mediaPlayback.playing)
+        }
+        logSink?.invoke("CARLIFE: $reason → 解除车机侧暂停门禁，恢复放行 PCM")
     }
 
     /**
