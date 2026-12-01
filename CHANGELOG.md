@@ -16,6 +16,43 @@
 
 ---
 
+### 1.3.0 —— 2026-12-01（通话后音频不恢复的**根因**修复，正式版）
+
+**一、1.2.99 没修到根子上，这次补上判据本身**
+
+- 现场证据（AUDI 5810 / DELPHI，用户 10:37 导出的 1.2.99 日志）：
+  ```
+  [10:36:14.527] APPSTATE: 通话开始 → 报 PhoneCall=true
+  [10:36:14.661] modesChanged ... appStates=2:1,3:0,1:0 接受=true
+  [10:36:18.709] AUDIO: 音频模式 IN_CALL → NORMAL     ← 整份日志只有这一行
+  ```
+  此后**再没有任何 `APPSTATE` / `modesChanged`**。同期送帧电平 91%~100%、feedback
+  `sampleTime` 正常推进、连点五次「重启音频」都成功重建了 RTP 流——数据面完全正常，
+  车里就是没声音。车机一直以为还在通话中，把媒体输出压着。
+- 根因：`startCallWatcher` 拿 `inCall == audioInCallMode` 当短路条件，而 `audioInCallMode`
+  是「通话音频档**有没有切成功**」。这台车机声明了 telephony 档但格式位对不上
+  （`0x30000050`），`switchAudioScene` 必然失败 → `audioInCallMode` 恒为 `false`；
+  挂断时 `inCall` 也是 `false`，两者相等直接 `continue`，「通话结束」整块
+  （含 `appStateReporter.onCallActive(false)`）**从未执行过一次**。
+  「重启音频」只换 RTP 流、不动 appState，所以怎么点都救不回来。
+- 改动：
+  - 看门狗单独记 `reportedCall`（**已经报给车机**的通话态），分支判据改用它，
+    与「音频档切没切上」彻底解耦。
+  - 挂断时**无条件**先发 `PhoneCall=false`，再 `refreshVolume` / `resyncAnchor` / 解门禁。
+  - 未切过通话档时不再 `scheduleAudioRebuild()`：车机端从没为通话释放过音频输出设备，
+    重建只是白丢 2.5 秒声音。
+  - 看门狗线程退出时若仍在「上报通话中」则补一次撤销，避免下一轮会话被当成通话。
+  - `VirtualIap2Link.pushCallState` 补 `refreshHostSnapshots()`：原来直接读上一轮快照，
+    挂断后推的可能还是「通话中」。
+  - 启动时打一行「通话看门狗已启动（起始 mode=…，通话=是/否）」便于现场核对。
+- 单测 **1181 项通过**；默认报文**逐字节不变**，只多一条 `phoneCall=false` 的 `modesChanged`。
+- **未实车回归**。判据：下次通话结束后，下面三行应同时出现，之后音乐自动恢复——
+  ```
+  AUDIO: 通话结束——撤销 PhoneCall、重新核对车机音量并补同步包
+  APPSTATE: 通话结束 → 报 PhoneCall=false（发 modesChanged）
+  modesChanged … appStates=2:0 … 接受=true
+  ```
+
 ### 1.2.99 —— 2026-12-01（通话后音频恢复 + 导航箭头卡住，正式版）
 
 **一、修「打完电话音频无法恢复，按了重启也不行」**
