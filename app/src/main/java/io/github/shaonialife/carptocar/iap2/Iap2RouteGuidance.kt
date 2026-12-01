@@ -111,6 +111,14 @@ object Iap2RouteGuidance {
     private var sequence = 0
     private var maneuverIndexCursor = 0
 
+    /**
+     * 上一次已分配索引的 maneuver 身份（转向类型 + 文案 + 路名）。
+     *
+     * 诱导本身是 1Hz 推的，剩余距离每秒都在变；只有「换转向 / 换路名」才算身份变化。
+     * 每条 1Hz 都换索引会让车机每秒重新定义一次 maneuver，仪表箭头反而停在旧条目上。
+     */
+    private var lastManeuverKey: String? = null
+
     /** 是否还在导航活跃期；只有它为 true 时才允许心跳刷新 DiPlay 的 30s 超时。 */
     private var routeActive = false
 
@@ -147,12 +155,27 @@ object Iap2RouteGuidance {
             // nowPlayingKey() 把 artworkId 计入内容键，变化的内容必须同时改变身份键，
             // 否则车机侧去重/缓存会把它当成同一条吞掉。0x5202 的 0x01 索引就是这条身份键：
             // 固定用 2 时，转向内容变了但身份没变，车机只刷 0x5201 文字、不重画箭头。
-            current =
-                if (rotateManeuverIndex && !snapshot.clear) {
-                    snapshot.copy(maneuverIndex = nextManeuverIndexLocked())
+            //
+            // 2026-12-01 修正：身份键只含转向类型/文案/路名，**不含剩余距离**。
+            // 之前每条 1Hz 诱导都换索引，车机每秒收到一条「新」maneuver 定义，
+            // BMW MGU-81 上表现为仪表箭头一直停在旧索引的画面；同时 0x5201 引用的
+            // 索引必须跟着沿用，否则也会指回一个已经不再刷新的旧条目。
+            val previous = current
+            val maneuverKey =
+                if (snapshot.clear) {
+                    null
                 } else {
-                    snapshot
+                    "${snapshot.maneuverType}|${snapshot.description}|${snapshot.road}"
                 }
+            val rotationKey = if (rotateManeuverIndex) maneuverKey else null
+            val rotate = rotationKey != null && (previous == null || previous.clear || rotationKey != lastManeuverKey)
+            current =
+                when {
+                    !rotateManeuverIndex || snapshot.clear -> snapshot
+                    rotate -> snapshot.copy(maneuverIndex = nextManeuverIndexLocked())
+                    else -> snapshot.copy(maneuverIndex = previous?.maneuverIndex ?: APPLE_MANEUVER_ACTIVE)
+                }
+            lastManeuverKey = rotationKey
             routeActive = active
             sequence++
         }
@@ -291,6 +314,7 @@ object Iap2RouteGuidance {
             routeActive = false
             sequence = 0
             maneuverIndexCursor = 0
+            lastManeuverKey = null
         }
     }
 

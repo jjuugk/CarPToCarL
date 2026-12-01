@@ -154,6 +154,9 @@ private val ARTWORK_V2_QUALITY_STEPS = listOf(82, 70, 58, 46)
  */
 private const val ART_CANCEL_MAX_RETRIES = 2
 
+/** 导航封面连续被 CANCEL 的重试上限：真换转向时归零，防止耗尽 1..254 编号空间。 */
+private const val NAV_ART_CANCEL_MAX_RETRIES = 3
+
 /**
  * 手机麦开麦后多久内的「引擎语音=0」按陈旧上报忽略。
  *
@@ -1171,6 +1174,7 @@ object SessionController {
         // 指纹表同属「上一轮车机上下文」：新会话的编号空间从 1 重新开始，
         // 留着旧 id 只会让车机按编号去查它根本没有的缓存。
         navigationArtworks.clear()
+        navArtworkCancelRetries = 0
         frozenCardGuide = null
         artworkSeq = 0
         lastEncodedSource = null
@@ -1208,6 +1212,9 @@ object SessionController {
      */
     private var artworkCancelRetries = 0
 
+    /** 导航封面连续被车机 CANCEL 的次数；只有真换箭头/深底开关才归零。 */
+    private var navArtworkCancelRetries = 0
+
     private data class NavigationArtwork(
         val id: Int,
         /** 实际发给车机的字节（原样 PNG 或深底白箭头 JPEG，见 [NavigationIcon.toCardJpeg]）。 */
@@ -1242,6 +1249,7 @@ object SessionController {
         val fingerprint = "${if (dark) 1 else 0}#${png.size}#${png.contentHashCode()}"
         if (reuse) {
             navigationArtworks.get(fingerprint)?.let { (id, bytes) ->
+                if (navigationArtwork?.source?.contentEquals(png) == false) navArtworkCancelRetries = 0
                 navigationArtwork = NavigationArtwork(id, bytes, png, dark)
                 return id
             }
@@ -1250,6 +1258,9 @@ object SessionController {
         if (previous != null && previous.darkTile == dark && previous.source.contentEquals(png)) {
             return previous.id
         }
+        // 真换了箭头/深底开关：新一轮传输，重试额度重置。CANCEL 后 previous 为 null，
+        // 此时不能归零，否则「CANCEL→换 id→又 CANCEL」会无限循环。
+        if (previous != null) navArtworkCancelRetries = 0
         val converted = if (dark) NavigationIcon.toCardJpeg(png) else png
         val bytes = if (converted.isEmpty()) png else converted
         val id = allocateArtworkId(exclude = artworkId)
@@ -1346,13 +1357,27 @@ object SessionController {
         val retry =
             synchronized(this) {
                 if (navigationArtwork?.id == id) {
-                    navigationArtwork = null
                     // 关键：指纹表也必须按编号剔掉。只清当前槽的话，「相同箭头图不重复发送」
                     // 会按旧指纹取回同一个已作废编号，车机认为收过不再来要图，
                     // 屏幕上就一直挂着上一张成功收下的箭头（真车：文字左转、箭头右转）。
                     navigationArtworks.removeId(id)
-                    appendLog("ART: 导航封面 id=$id 被车机 CANCEL——清指纹表，下一帧换新编号重发")
-                    true
+                    if (navArtworkCancelRetries >= NAV_ART_CANCEL_MAX_RETRIES) {
+                        // 真车机若确实反复拒收同一张图，别把 1..254 全烧光：保留当前槽，
+                        // 下一次真转向时重试额度归零，那时自然会分配新编号。
+                        appendLog(
+                            "ART: 导航封面 id=$id 连续被车机 CANCEL $navArtworkCancelRetries 次" +
+                                "——停止换编号重传，等下次转向再试",
+                        )
+                        false
+                    } else {
+                        navArtworkCancelRetries++
+                        navigationArtwork = null
+                        appendLog(
+                            "ART: 导航封面 id=$id 被车机 CANCEL——清指纹表，下一帧换新编号重发" +
+                                "（第 $navArtworkCancelRetries/$NAV_ART_CANCEL_MAX_RETRIES 次）",
+                        )
+                        true
+                    }
                 } else if (id != artworkId || artworkId == 0) {
                     // 迟到应答（上一张图的 CANCEL）或非当前音乐封面：忽略，别误清新图状态。
                     appendLog("ART: 封面 id=$id 被 CANCEL——非当前封面 id=$artworkId，忽略")

@@ -1124,6 +1124,62 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun cancelAfterSuccessIsCompletionNotRejection() {
+        Iap2ArtworkSupport.reset()
+        try {
+            val h = Harness()
+            h.readyForSubscriptions()
+            val np = song("SUCCESS 后收尾").copy(artworkId = 6)
+            h.artwork = mapOf(6 to byteArrayOf(1, 2, 3))
+            h.nowPlaying = np
+            h.carSends(0x5000)
+            h.settle()
+
+            h.carSendsFileTransfer(byteArrayOf(6, Iap2ArtworkTransfer.CMD_START.toByte()))
+            h.carSendsFileTransfer(byteArrayOf(6, Iap2ArtworkTransfer.CMD_SUCCESS.toByte()))
+            h.settle()
+            assertTrue("前置条件：车机确实报了 SUCCESS", h.snapshotLogs().any { "封面传输 SUCCESS id=6" in it })
+            val setupsBeforeCancel = h.fileTransferPayloads().count { p ->
+                p.size >= 2 && p[1] == Iap2ArtworkTransfer.CMD_SETUP.toByte()
+            }
+
+            // MGU-81 实测：每张图 SUCCESS 后还会补一条 CANCEL 作收尾。
+            // 不能拉黑 id、不能回调宿主换新编号，否则 203 次后编号空间耗尽、箭头卡死。
+            h.carSendsFileTransfer(byteArrayOf(6, Iap2ArtworkTransfer.CMD_CANCEL.toByte()))
+            h.settle()
+            assertTrue(
+                "SUCCESS 后的 CANCEL 必须识别为收尾：actual=${h.snapshotLogs().filter { "CANCEL" in it }}",
+                h.snapshotLogs().any { "封面 id=6 在 SUCCESS 后收到 CANCEL" in it },
+            )
+            assertEquals(
+                "收尾 CANCEL 不得回调宿主清封面状态",
+                emptyList<Int>(),
+                h.cancelledArtworkIds,
+            )
+            assertEquals(
+                "收尾 CANCEL 不得触发新一轮 SETUP",
+                setupsBeforeCancel,
+                h.fileTransferPayloads().count { p ->
+                    p.size >= 2 && p[1] == Iap2ArtworkTransfer.CMD_SETUP.toByte()
+                },
+            )
+
+            assertTrue(h.link.pushNowPlaying())
+            repeat(4) { h.exchange() }
+            val raw = h.lastRawFrameOf(0x5001)!!
+            val top = Iap2Csm.parseParams(raw.copyOfRange(6, raw.size)).associateBy { it.id }
+            val media = Iap2Csm.parseParams(top.getValue(0).value).associateBy { it.id }
+            assertEquals(
+                "0x5001 仍须声明原编号，车机才会沿用已收下的图",
+                6,
+                media.getValue(Iap2NowPlaying.MEDIA_ARTWORK_ID).value[0].toInt() and 0xFF,
+            )
+        } finally {
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
     fun appleOidCertifiedChallengeLengthSurvivesLinkInterruptAndHealsStaleHardReject() {
         val identity = "OidCar OidModel tunnel"
         MfiLengthMemory.forget(null, identity)

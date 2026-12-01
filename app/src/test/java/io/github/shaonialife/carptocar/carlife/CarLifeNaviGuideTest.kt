@@ -187,6 +187,42 @@ class CarLifeNaviGuideTest {
     }
 
     @Test
+    fun `轮换开关打开时同一转向只推进距离不得换索引`() {
+        Iap2RouteGuidance.reset()
+        Iap2RouteGuidance.setManeuverRotation(true)
+        try {
+            Iap2RouteGuidance.onSubscribe(Iap2RouteGuidance.Link.TUNNEL)
+
+            fun publishAndReadIndex(turn: Int, remain: Int): Pair<Int, Int> {
+                Iap2RouteGuidance.publish(
+                    CarLifeNaviNextTurn(
+                        action = CarLifeNaviGuide.ACTION_UPDATE,
+                        nextTurn = turn,
+                        rawNextTurn = turn,
+                        roadName = "测试路",
+                        remainDistance = remain,
+                    ),
+                )
+                val frames = Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.TUNNEL)
+                assertEquals(3, frames.size)
+                val definition = Iap2Csm.parseParams(frames[1].second).first { it.id == 0x01 }
+                val reference = Iap2Csm.parseParams(frames[2].second).first { it.id == 0x0d }
+                return u16(definition.value) to u32(reference.value)
+            }
+
+            val first = publishAndReadIndex(CarLifeNaviGuide.LEFT_TURN, 100)
+            val sameTurnCloser = publishAndReadIndex(CarLifeNaviGuide.LEFT_TURN, 80)
+            assertEquals("距离变化不算换 maneuver，索引必须保持", first, sameTurnCloser)
+            val changedTurn = publishAndReadIndex(CarLifeNaviGuide.RIGHT_TURN, 60)
+            assertTrue("换转向才换索引", changedTurn.first != first.first)
+            assertEquals("0x5201 引用必须跟 0x5202 定义同步", changedTurn.first, changedTurn.second)
+        } finally {
+            Iap2RouteGuidance.setManeuverRotation(false)
+            Iap2RouteGuidance.reset()
+        }
+    }
+
+    @Test
     fun `轮换开关关闭时索引保持固定 2`() {
         Iap2RouteGuidance.reset()
         Iap2RouteGuidance.setManeuverRotation(false)
