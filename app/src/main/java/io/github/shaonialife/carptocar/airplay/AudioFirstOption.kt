@@ -7,7 +7,7 @@ import android.content.Context
  *
  * 打开后本轮会话强制走 [StreamOrderMemory.Order.AUDIO_FIRST]：
  * 屏幕 SETUP → 连数据口 → **音频 SETUP** → **一次 RECORD** 同时激活视频+音频，
- * 之后再加入的流一律不再补发 RECORD（`RecordBudget.restrictToSingle()`）。
+ * 激活成功后，再加入的流不再补发 RECORD。
  *
  * 为什么需要它：项目本来靠「已知型号白名单 + 失败后自动学习」按接收端记忆顺序，
  * 但有一类接收端在**补发 RECORD 的同一毫秒**就 `control EOF`（奔驰 MBUX，2026-11-26

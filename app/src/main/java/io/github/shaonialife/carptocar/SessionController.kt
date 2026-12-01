@@ -8326,8 +8326,8 @@ object SessionController {
                                 // 会话级 RECORD 只该有一次：对「重复 RECORD 过敏」的接收端，第二次
                                 // RECORD 会让它关掉自己的 AirPlay 服务（宝马 iD6：一放声音车机重启；
                                 // JYBOX-80：0x4301 直接置 0）。判定口径与顺序记忆同一套——已知型号
-                                // 快路径，或已经学过「音频优先」。收紧后 AirPlayClient.record() 对后续
-                                // 调用直接返回成功（见 RecordBudget），奥迪 MIB3 不受影响。
+                                // 快路径，或已经学过「音频优先」。收紧后，只有 RECORD 确认成功才
+                                // 省略后续 RECORD；奥迪 MIB3 不受影响。
                                 val avoidRepeatRecord =
                                     forcedAudioFirst ||
                                         StreamOrderMemory.matchesKnown(receiverIdentity) ||
