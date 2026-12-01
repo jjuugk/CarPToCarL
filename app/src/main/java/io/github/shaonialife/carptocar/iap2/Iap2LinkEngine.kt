@@ -35,7 +35,7 @@ class Iap2LinkEngine(
      * 10 次（30 秒）既留出抗抖动的余量，也不会把整轮 60 秒预算耗光。
      */
     private val maxRetransmissions: Int = 10,
-    /** Wi-Fi 隧道底层已有 TCP 保序重传，但仍需保留基于 ACK 的流控窗口。 */
+    /** Wi-Fi 隧道允许用业务帧捎带 ACK；只有对端协商 noAck 时才跳过 ACK 账本。 */
     private val reliableTransport: Boolean = false,
     private val declaredWindow: Int = PHONE_DECLARED_MAX_OUTGOING,
 ) {
@@ -56,6 +56,10 @@ class Iap2LinkEngine(
         val maxAcknowledgements: Int,
         val sessions: List<SessionDescriptor>,
     ) {
+        internal val noAck: Boolean
+            get() = retransmissionTimeoutMillis == 0 && acknowledgementTimeoutMillis == 0 &&
+                maxRetransmissions == 0 && maxAcknowledgements == 0
+
         fun encode(): ByteArray {
             val out = ByteArrayOutputStream(10 + sessions.size * 3)
             out.write(SYNCHRONIZATION_VERSION)
@@ -111,7 +115,7 @@ class Iap2LinkEngine(
     }
 
     private class Packet(
-        var sequence: Int,
+        var sequence: Int = 0,
         val payload: ByteArray,
         var retransmissions: Int = 0,
         var deadlineMillis: Long = 0,
@@ -134,7 +138,11 @@ class Iap2LinkEngine(
          * 因为重传发生在 [retransmitDue] 里、那时已经没有调用方上下文了。
          */
         val sessionId: Int? = null,
+        val payloadOffset: Int = 0,
+        var payloadEnd: Int = payload.size,
     )
+
+    private val noAck: Boolean get() = peerSynchronization?.noAck == true
 
     var state: State = State.IDLE
         private set
@@ -560,8 +568,8 @@ class Iap2LinkEngine(
     }
 
     /**
-     * 排入一个完整的控制会话载荷。窗口满时进入积压队列，由 ACK 或 pump 驱动重试。
-     * 返回 false 仅代表链路已死。
+     * 排入一个完整的 CSM。发送时按协商载荷上限切片，同一条 CSM 的切片始终连续入链。
+     * 窗口满时进入积压队列，由 ACK 驱动继续发送。返回 false 代表链路已死。
      *
      * [awaitAck]=false：发后不管——不计入未确认清单、不重传，**链路不会因它未被 ACK
      * 而死亡**。用于 Audi 实测中「接受但从不 ACK」的消息（0x4E0E 传输标识：车机对
@@ -600,22 +608,21 @@ class Iap2LinkEngine(
         dropWhenExhausted: Boolean,
     ): Boolean {
         if (state == State.DEAD) return false
-        val limit = (peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
-        if (limit <= 0 || bytes.size > limit) {
-            die("control payload ${bytes.size} exceeds negotiated limit $limit")
+        val limit = maxPayloadBytes
+        if (limit <= 0 || (sessionId != null && bytes.size > limit)) {
+            die("session ${sessionId ?: controlSessionId()} payload ${bytes.size} exceeds negotiated limit $limit")
             return false
         }
         sendBacklog +=
             Packet(
-                0,
-                bytes.copyOf(),
+                payload = bytes.copyOf(),
                 awaitAck = awaitAck,
                 retransmitLimit = retransmitLimit,
                 dropWhenExhausted = dropWhenExhausted,
                 sessionId = sessionId,
             )
         drainSendWindow(nowMillis)
-        return true
+        return !isDead
     }
 
     /**
@@ -643,13 +650,9 @@ class Iap2LinkEngine(
         }
     }
 
-    /**
-     * 对端 SYN 声明的单个链路帧能承载的最大载荷字节数。
-     *
-     * 封面分片必须再扣掉 2B `[transferId][flags]`，并封顶 1800B（外部规范 v2），
-     * 但只有开关打开时才参与分片计算——老车机固定 2000B 的字节路径不动。
-     */
-    fun maxFilePayload(): Int = ((peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1).coerceAtLeast(0)
+    /** 对端 SYN 声明的每帧载荷上限：扣除 9B 帧头和 1B 载荷校验。 */
+    internal val maxPayloadBytes: Int
+        get() = (peerSynchronization?.maxLength ?: 0xFFFF) - HEADER_BYTES - 1
 
     /**
      * 分片泵发送前的背压门：链路 NORMAL、无排队帧、在途未确认控制帧未满窗。
@@ -658,10 +661,7 @@ class Iap2LinkEngine(
      */
     fun canSendFileNow(): Boolean {
         if (state != State.NORMAL || sendBacklog.isNotEmpty()) return false
-        val peer = peerSynchronization ?: return true
-        if (peer.maxRetransmissions <= 0) return true
-        val last = lastSentAcknowledged ?: return true
-        return sequenceDistance(sentSequence, last) < effectiveSendWindow(peer)
+        return noAck || outstandingForSendWindow() < effectiveSendWindow(peerSynchronization)
     }
 
     // ---- 接收解析 ----
@@ -821,24 +821,26 @@ class Iap2LinkEngine(
         if (isDataFrame) {
             // DETECT 会作废上一周期链路参数，紧随其后的旧数据帧不再上抛
             if (peerSynchronization == null) return
+            val negotiatedFileId = peerFileTransferSession?.id
             // 控制消息的会话 ID：本国表 10 或采纳表（Audi=1；测试台两者一致）
-            if (sessionId == SESSION_CONTROL || sessionId == adoptedPeerControlSessionId) {
+            if (sessionId == controlSessionId() || (sessionId == SESSION_CONTROL && sessionId != negotiatedFileId)) {
                 // 收到对端的数据即代表对端认为链路可用；ACK 帧若丢失/被跳过，这里兜底进入 NORMAL
                 completeNegotiationIfPending(nowMillis)
                 handleData(sequence, payload!!)
-            } else if (sessionId == SESSION_EA) {
+            } else if (sessionId == SESSION_EA && sessionId != negotiatedFileId) {
                 // EA（ExternalAccessory）会话数据：已移除 EA 业务消费，但 iAP2 序号是整条链路
                 // 共享的，必须推进 lastReceivedInOrder 再按链路策略确认，避免后续帧 ack 停滞。
                 if (acceptInboundSequence(sequence)) {
                     sendAcknowledgement()
                 }
-            } else if ((sessionId == SESSION_FILE_TRANSFER || sessionId == artworkSessionId) &&
-                onFileTransferData != null
+            } else if (sessionId == negotiatedFileId ||
+                (onFileTransferData != null && (sessionId == SESSION_FILE_TRANSFER || sessionId == artworkSessionId))
             ) {
                 // 封面文件传输：车机在文件传输会话上的 START / SUCCESS / FAILURE。
                 // **不只看 12 号**：奥迪只声明 {1:control, 2:data}，封面走 2 号；
                 // iAP2 序号跨会话共享，必须推进 lastReceivedInOrder（否则后续帧携带陈旧 ack），
                 // 并在回调前登记 ACK：若回调在 START 上立即发块，数据帧会自动捎带最新 ack。
+                // 蓝牙侧即使不消费文件，也要确认已协商文件会话的帧，不能让发送窗口卡在该序号。
                 completeNegotiationIfPending(nowMillis)
                 if (acceptInboundSequence(sequence)) {
                     sendAcknowledgement()
@@ -984,9 +986,17 @@ class Iap2LinkEngine(
         onSynchronizationEchoSent?.invoke()
     }
 
-    /** 采纳对端 sync 里的重传节拍（见 [peerRetransmissionTimeoutMillis]）。 */
+    /** 采纳对端重传节拍；noAck 仅保留线上序号，不维护业务帧确认账本。 */
     private fun adoptPeerTimings(sync: SynchronizationPayload) {
         peerRetransmissionTimeoutMillis = sync.retransmissionTimeoutMillis.toLong().takeIf { it > 0 }
+        if (sync.noAck) {
+            lastSentAcknowledged = null
+            unacknowledged.clear()
+            retransmitDeadline = null
+            pendingAcknowledgement = false
+            heldSinceMillis = null
+            stallWarned = false
+        }
     }
 
     /**
@@ -1006,6 +1016,7 @@ class Iap2LinkEngine(
         nowMillis: Long,
     ) {
         completeNegotiationIfPending(nowMillis)
+        if (noAck) return
         drainSendWindow(nowMillis)
         // `ack` 的语义各家不一：有的实现指「期望的下一个序号」，有的指「缺的第一个」。
         // 两种都兼容——先找 seq 正好等于 ack 的未确认包，找不到再取 ack 之后最近的那个。
@@ -1021,7 +1032,7 @@ class Iap2LinkEngine(
             return
         }
         target.deadlineMillis = nowMillis + retransmissionDelayMillis()
-        writePacket(target.payload, target.sequence, CONTROL_ACKNOWLEDGEMENT, controlSessionId())
+        writeDataPacket(target)
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
     }
 
@@ -1030,6 +1041,7 @@ class Iap2LinkEngine(
         nowMillis: Long,
     ) {
         completeNegotiationIfPending(nowMillis)
+        if (noAck) return
         lastSentAcknowledged = acknowledgement
         val window = (peerSynchronization?.maxOutgoing ?: maxOutgoing) + ACK_SLACK
         unacknowledged.removeAll { sequenceDistance(it.sequence, acknowledgement) !in 1..window }
@@ -1070,30 +1082,18 @@ class Iap2LinkEngine(
      *
      * 对端声明多少就收多少单：别克 BUICK_3138 声明 5，我们回显 0x7F 后一次连发 7 帧
      * （2026-11-10 18:34 日志 seq 97~103），车机对这 7 帧一条 ACK 都没回。
-     *
-     * 唯一例外是**零重传对端**（`maxRetransmissions=0`，隧道侧隐式确认）：它根本不回
-     * ACK，套小窗口会让 backlog 永久卡死，所以仍按本方值。这条守卫不能省——2026-11-10
-     * 早上按 maxOutgoing 限流时漏了它，MIB3 隧道突发整段被削、7 个用例挂掉。
-     *
+     * 四个计时/确认参数全为零的可靠传输不进入这个窗口（见 [noAck]）。
+     * 2026-11-10 实测：把等待 ACK 的小窗口套到隧道上曾截断 MIB3 的整轮突发。
      * 已知风险：**奥迪 MMI 4260 也声明 5**，而它 2026-11-09 两轮是 7 帧连发
      * （seq 77~83、89~95）连上的；改成按 5 发之后，那 7 帧会切成 5+2、中间要等车机
      * ACK。若哪天「奥迪忽然连不上」，先回到这里看是不是这一步引起的。
      */
-    /**
-     * 对端在 SYN 中声明零重传且零累积确认（`maxRetransmissions == 0 && maxAcknowledgements == 0`，
-     * 即无线 CarPlay Wi-Fi iAP2 的可靠底层传输档）。此类对端在 NORMAL 态不运行累积 ACK 定时器，
-     * 也不会发送独立 9B 空 ACK；向其发送独立 9B 空 ACK 会触发 BMW MGU-93 立即重置/断开 Wi-Fi iAP2
-     * 链路（2026-11-24~27 16/16 轮实车定谳），改为仅在后续数据帧头捎带最新 ack。
-     */
-    internal fun isZeroAckReliablePeer(peer: SynchronizationPayload?): Boolean =
-        peer != null && peer.maxRetransmissions == 0 && peer.maxAcknowledgements == 0
-
     private fun effectiveSendWindow(peer: SynchronizationPayload?): Int =
-        if (peer != null && peer.maxRetransmissions > 0) {
-            minOf(declaredMaxOutgoing, peer.maxOutgoing.coerceAtLeast(1))
-        } else {
-            declaredMaxOutgoing
-        }
+        minOf(declaredMaxOutgoing, peer?.maxOutgoing?.coerceAtLeast(1) ?: declaredMaxOutgoing)
+
+    // Until the peer sends its first ACK, count the data frames we actually placed in flight.
+    private fun outstandingForSendWindow(): Int =
+        lastSentAcknowledged?.let { sequenceDistance(sentSequence, it) } ?: unacknowledged.size
 
     /**
      * 记录「窗口满 → 停发等 ACK」的起点，同一段停发只回调一次。
@@ -1126,36 +1126,48 @@ class Iap2LinkEngine(
 
     private fun drainSendWindow(nowMillis: Long) {
         if (state != State.NORMAL) return
+        val peer = peerSynchronization
+        val noAck = peer?.noAck == true
+        val window = if (noAck) 0 else effectiveSendWindow(peer)
+        val limit = maxPayloadBytes
         while (sendBacklog.isNotEmpty()) {
             val packet = sendBacklog.first()
-            val peer = peerSynchronization
-            val window = effectiveSendWindow(peer)
-            val windowFull =
-                lastSentAcknowledged != null &&
-                    sequenceDistance(sentSequence, lastSentAcknowledged!!) >= window
-            // **发后不管的帧不受窗口约束**：它们本来就不进 `unacknowledged` 账本、
-            // 不重传、也不指望 ACK，让它们占用「未确认配额」毫无意义——反而会出事：
-            // 对端一旦停止 ACK（2026-11-15 奥迪 MIB3：18:04:45 之后车机不再回 ACK，
-            // 车机把 iAP2 搬到了 WiFi 隧道），连续 `window` 条 0x5001（发后不管）就能
-            // 把窗口永久顶死，此后连真需要 ACK 的帧也发不出去，而日志里只有一行
-            // 「对端窗口 5 帧 … holding 等 ACK」，整份日志再没有一次发送。
+            val windowFull = !noAck && outstandingForSendWindow() >= window
+            // 发后不管的帧可以越过满窗；奥迪 MIB3 转到 Wi-Fi 后曾不再给蓝牙链路回 ACK。
             if (windowFull && packet.awaitAck) {
                 noteWindowHold(window, peer, nowMillis)
                 return
             }
-            if (!windowFull) noteWindowRelease(window, nowMillis)
+            if (!noAck && !windowFull) noteWindowRelease(window, nowMillis)
             sendBacklog.removeFirst()
+            val payloadSize = packet.payloadEnd - packet.payloadOffset
+            if (limit <= 0 || (packet.sessionId != null && payloadSize > limit)) {
+                // A message may have been queued before the peer's limit was known.
+                die("session ${packet.sessionId ?: controlSessionId()} payload $payloadSize exceeds negotiated limit $limit")
+                return
+            }
+            if (payloadSize > limit) {
+                val fragmentEnd = packet.payloadOffset + limit
+                // Prepend the remainder so a later CSM cannot slip between fragments.
+                sendBacklog.addFirst(
+                    Packet(
+                        payload = packet.payload,
+                        awaitAck = packet.awaitAck,
+                        retransmitLimit = packet.retransmitLimit,
+                        dropWhenExhausted = packet.dropWhenExhausted,
+                        payloadOffset = fragmentEnd,
+                        payloadEnd = packet.payloadEnd,
+                    ),
+                )
+                packet.payloadEnd = fragmentEnd
+            }
             sentSequence = nextSequence(sentSequence)
             packet.sequence = sentSequence
+            writeDataPacket(packet)
+            if (noAck || !packet.awaitAck) continue
             packet.deadlineMillis = nowMillis + retransmissionDelayMillis()
-            writePacket(packet.payload, packet.sequence, CONTROL_ACKNOWLEDGEMENT, packet.sessionId ?: controlSessionId())
-            if (!packet.awaitAck) continue // 发后不管：不追踪、不重传（见 sendControl 注释）
-            if (peer == null || peer.maxRetransmissions > 0) {
-                unacknowledged += packet
-                retransmitDeadline = packet.deadlineMillis
-            } else {
-                lastSentAcknowledged = sentSequence
-            }
+            unacknowledged += packet
+            retransmitDeadline = packet.deadlineMillis
         }
     }
 
@@ -1174,9 +1186,7 @@ class Iap2LinkEngine(
             val sessions = adoptedPeerSessions
             if (sessions.isEmpty()) return SESSION_FILE_TRANSFER
             val control = controlSessionId()
-            sessions
-                .firstOrNull { it.kind == FILE_TRANSFER_KIND && it.id != control }
-                ?.let { return it.id }
+            peerFileTransferSession?.let { return it.id }
             sessions
                 .firstOrNull { it.kind != CONTROL_KIND && it.id != control }
                 ?.let { return it.id }
@@ -1186,15 +1196,15 @@ class Iap2LinkEngine(
     /**
      * 对端是否**明确**声明了文件传输会话。
      *
-     * 假 = 这台车是「接收方发起」形态（奥迪）：不要抢发 SETUP，只把编号写进 0x5001，
+     * null = 这台车是「接收方发起」形态（奥迪）：不要抢发 SETUP，只把编号写进 0x5001，
      * 等车机在数据会话上回 `START` 再发块 —— 真 iPhone 在奥迪上就是这么走的
      * （`iphone-ref-1015` §3.4 里奥迪侧没有任何 SETUP 帧，只有车机先发的
      * `80 01` / `81 01`）。
      */
-    val peerDeclaresFileTransfer: Boolean
+    internal val peerFileTransferSession: SessionDescriptor?
         get() {
             val control = controlSessionId()
-            return adoptedPeerSessions.any { it.kind == FILE_TRANSFER_KIND && it.id != control }
+            return adoptedPeerSessions.firstOrNull { it.kind == FILE_TRANSFER_KIND && it.id != control }
         }
 
     private fun retransmitDue(nowMillis: Long) {
@@ -1205,7 +1215,7 @@ class Iap2LinkEngine(
             if (!abandonIfDisposable(next)) die("packet ${next.sequence} not acknowledged")
             return
         }
-        writePacket(next.payload, next.sequence, CONTROL_ACKNOWLEDGEMENT, next.sessionId ?: controlSessionId())
+        writeDataPacket(next)
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
     }
 
@@ -1229,7 +1239,7 @@ class Iap2LinkEngine(
         unacknowledged.remove(target)
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
         onFrameAbandoned?.invoke(
-            "帧 seq=${target.sequence}（${target.payload.size}B）重传 ${target.retransmissions} 次仍未被确认——" +
+            "帧 seq=${target.sequence}（${target.payloadEnd - target.payloadOffset}B）重传 ${target.retransmissions} 次仍未被确认——" +
                 "已放弃这一帧，链路保持",
         )
         return true
@@ -1256,7 +1266,9 @@ class Iap2LinkEngine(
     }
 
     private fun sendAcknowledgement() {
-        if (state == State.NORMAL && isZeroAckReliablePeer(peerSynchronization)) {
+        // BMW MGU-93（2026-11-24~27，16/16 轮）收到业务期独立 9B ACK 后立即断链；
+        // noAck 仍在后续数据帧捎带已收序号，协商期 ACK 不受此限制。
+        if (state == State.NORMAL && noAck) {
             return
         }
         if (reliableTransport) {
@@ -1268,24 +1280,37 @@ class Iap2LinkEngine(
 
     private fun flushPendingAcknowledgement() {
         if (!pendingAcknowledgement) return
-        if (state == State.NORMAL && isZeroAckReliablePeer(peerSynchronization)) {
+        if (state == State.NORMAL && noAck) {
             pendingAcknowledgement = false
             return
         }
         writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
     }
 
+    private fun writeDataPacket(packet: Packet) =
+        writePacket(
+            packet.payload,
+            packet.sequence,
+            CONTROL_ACKNOWLEDGEMENT,
+            packet.sessionId ?: controlSessionId(),
+            packet.payloadOffset,
+            packet.payloadEnd,
+        )
+
     private fun writePacket(
         payload: ByteArray?,
         sequence: Int,
         control: Int,
         sessionId: Int,
+        payloadOffset: Int = 0,
+        payloadEnd: Int = payload?.size ?: 0,
     ) {
         if (state == State.DEAD) return
         // CSM 应答帧自带确认位，无需再单独发一帧空 ACK
         if (control and CONTROL_ACKNOWLEDGEMENT != 0) pendingAcknowledgement = false
-        onFrameSent?.invoke(control, sequence, lastReceivedInOrder, sessionId, payload?.size ?: 0)
-        val length = payload?.size?.plus(HEADER_BYTES + 1) ?: HEADER_BYTES
+        val payloadSize = payloadEnd - payloadOffset
+        onFrameSent?.invoke(control, sequence, lastReceivedInOrder, sessionId, payloadSize)
+        val length = if (payload == null) HEADER_BYTES else HEADER_BYTES + payloadSize + 1
         val frame = ByteArray(length)
         frame[0] = 0xFF.toByte()
         frame[1] = 0x5A
@@ -1299,9 +1324,9 @@ class Iap2LinkEngine(
         for (index in 0 until HEADER_BYTES - 1) sum += u8(frame[index])
         frame[HEADER_BYTES - 1] = (-sum and 0xFF).toByte()
         if (payload != null) {
-            payload.copyInto(frame, HEADER_BYTES)
+            payload.copyInto(frame, HEADER_BYTES, payloadOffset, payloadEnd)
             var payloadSum = 0
-            payload.forEach { payloadSum += u8(it) }
+            for (index in payloadOffset until payloadEnd) payloadSum += u8(payload[index])
             frame[frame.size - 1] = (-payloadSum and 0xFF).toByte()
         }
         appendOutput(frame)

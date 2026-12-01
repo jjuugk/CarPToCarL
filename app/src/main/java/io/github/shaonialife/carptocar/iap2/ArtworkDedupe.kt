@@ -17,50 +17,58 @@ package io.github.shaonialife.carptocar.iap2
  *
  * 每一次换编号都等于告诉车机「还有一张新封面要来」，19 次全是空头支票。
  *
- * ## 判据（两条，任一成立就算同一张图）
- *
- * 1. **源图是同一个对象**（[key]）——播放器不换图时 `MediaSession` 交回来的
- *    `Bitmap` 实例不变，这一条连编码都省了。
- * 2. **压出来的字节完全一致**（[shouldReuseId]）——有些播放器每次都给新实例，
- *    这时用字节比对兜底（25KB 的一次 `contentEquals`，比重新编码+重传便宜得多）。
- *
- * 两条都不成立才是真的换了图，才分配新编号（车机按编号缓存，只有换编号它才重新要图）。
+ * 同一源图的编码结果由调用方缓存；播放器若换了源图实例，再按实际字节判断是否换图。
+ * 重试换的是传输编号，不是图片身份。即使这张图不再宣告编号，也要记住它的字节；
+ * 否则周期补推或暂时拿不到源图都可能让已耗尽重试额度的封面重新开始传输。
  */
-object ArtworkDedupe {
-    /**
-     * 封面来源键。
-     *
-     * @param title 当前标题（**可能是一句歌词**，因此只在没有位图时才拿它兜底）
-     * @param artist 当前画家
-     * @param art 系统媒体会话给的封面位图（可以是任意对象，这里只要身份）
-     */
-    fun key(
-        title: String?,
-        artist: String?,
-        art: Any?,
-    ): String =
-        if (art != null) {
-            // 位图身份 = 「还是这张图」。歌词行改变不了它，所以整首歌共用一个键。
-            "art#${System.identityHashCode(art)}"
-        } else {
-            // 没有位图：编码结果必然是 null，键怎么变都不会分配编号，沿用旧语义即可。
-            "meta#${title.orEmpty()}#${artist.orEmpty()}"
-        }
+internal class ArtworkDedupe(private val allocateId: () -> Int) {
+    private class Transfer(val id: Int, val bytes: ByteArray)
 
-    /**
-     * 新压出来的字节和上一张**一模一样**时，沿用上一张的编号（不重传、不换 id）。
-     *
-     * @param previousBytes 上一张已声明出去的封面字节（null = 还没有过）
-     * @param previousId 上一张的编号（0 = 上一轮没有封面）
-     * @param fresh 这次刚压出来的字节
-     */
-    fun shouldReuseId(
-        previousBytes: ByteArray?,
-        previousId: Int,
-        fresh: ByteArray,
-    ): Boolean {
-        if (previousId !in 1..0xFF) return false
-        if (previousBytes == null || previousBytes.isEmpty()) return false
-        return previousBytes.contentEquals(fresh)
+    internal enum class Cancellation { IGNORED, RETRY, EXHAUSTED }
+
+    /** 调用方串行修改；文件传输 provider 从同一个快照按编号取字节。 */
+    @Volatile
+    private var transfer: Transfer? = null
+    private var lastBytes: ByteArray? = null
+    private var cancellations = 0
+
+    val currentId: Int
+        get() = transfer?.id ?: 0
+
+    fun bytesFor(id: Int): ByteArray? = transfer?.takeIf { it.id == id }?.bytes
+
+    fun offer(bytes: ByteArray?): Int? {
+        if (bytes == null || bytes.isEmpty()) return null
+        val previous = lastBytes
+        if (bytes !== previous) {
+            lastBytes = bytes
+            if (previous == null || !previous.contentEquals(bytes)) {
+                cancellations = 0
+                return declare(bytes)
+            }
+        }
+        if (cancellations > MAX_RETRIES) return null
+        return transfer?.id ?: declare(bytes)
+    }
+
+    private fun declare(bytes: ByteArray): Int =
+        allocateId().also { transfer = Transfer(it, bytes) }
+
+    fun cancel(id: Int): Cancellation {
+        if (transfer?.id != id) return Cancellation.IGNORED
+        transfer = null
+        cancellations++
+        return if (cancellations <= MAX_RETRIES) Cancellation.RETRY else Cancellation.EXHAUSTED
+    }
+
+    fun reset() {
+        transfer = null
+        lastBytes = null
+        cancellations = 0
+    }
+
+    private companion object {
+        // HYDRA 拒收时也要继续发歌名/歌词，不能陷入 CANCEL ↔ SETUP 循环。
+        const val MAX_RETRIES = 2
     }
 }

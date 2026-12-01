@@ -64,6 +64,7 @@ object Iap2MessageIds {
     const val START_ROUTE_GUIDANCE_UPDATES = 0x5200
     const val START_POWER_UPDATES = 0xAE00
     const val START_COMMUNICATIONS_UPDATES = 0x4157
+    const val STOP_COMMUNICATIONS_UPDATES = 0x4159
     const val START_CALL_STATE_UPDATES = 0x4154
     const val STOP_CALL_STATE_UPDATES = 0x4156
     const val START_LIST_UPDATES = 0x4170
@@ -113,6 +114,7 @@ object Iap2MessageIds {
             START_ROUTE_GUIDANCE_UPDATES -> "StartRouteGuidanceUpdates"
             START_POWER_UPDATES -> "StartPowerUpdates"
             START_COMMUNICATIONS_UPDATES -> "StartCommunicationsUpdates"
+            STOP_COMMUNICATIONS_UPDATES -> "StopCommunicationsUpdates"
             START_CALL_STATE_UPDATES -> "StartCallStateUpdates"
             STOP_CALL_STATE_UPDATES -> "StopCallStateUpdates"
             START_LIST_UPDATES -> "StartListUpdates"

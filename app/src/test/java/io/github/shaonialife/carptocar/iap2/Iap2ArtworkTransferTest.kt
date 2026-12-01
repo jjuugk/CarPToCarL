@@ -15,21 +15,11 @@ import org.junit.Test
  */
 class Iap2ArtworkTransferTest {
     @Test
-    fun setupCarriesIdSizeAndFileType() {
-        // 用 Int 范围内、四个字节都非零的值：u64 高 4 字节必须是 0（文件大小按 Int 传）
-        val datagram = Iap2ArtworkTransfer.setup(transferId = 7, size = 0x01020304)
-        assertEquals("SETUP 必须是 12 字节定长", 12, datagram.size)
-        assertEquals(7, datagram[0].toInt() and 0xFF)
-        assertEquals(Iap2ArtworkTransfer.CMD_SETUP, datagram[1].toInt() and 0xFF)
-        // u64 大端：高字节在前
-        val size =
-            (2 until 10).fold(0L) { acc, index -> (acc shl 8) or (datagram[index].toLong() and 0xFF) }
-        assertEquals(0x01020304L, size)
-        assertEquals(
-            "文件类型固定 0x0002 = Now Playing Artwork（车机据此选落盘槽位）",
-            Iap2ArtworkTransfer.FILE_TYPE_NOW_PLAYING_ARTWORK,
-            ((datagram[10].toInt() and 0xFF) shl 8) or (datagram[11].toInt() and 0xFF),
-        )
+    fun setupUsesVersionedWireLayout() {
+        val v1 = byteArrayOf(7, 0x04, 0, 0, 0, 0, 0x01, 0x02, 0x03, 0x04)
+        val v2 = v1 + byteArrayOf(0x00, 0x02)
+        assertArrayEquals(v1, Iap2ArtworkTransfer.setup(transferId = 7, size = 0x01020304, sessionVersion = 1))
+        assertArrayEquals(v2, Iap2ArtworkTransfer.setup(transferId = 7, size = 0x01020304, sessionVersion = 2))
     }
 
     @Test
@@ -99,11 +89,11 @@ class Iap2ArtworkTransferTest {
 
     @Test(expected = IllegalArgumentException::class)
     fun transferIdZeroIsRejected() {
-        Iap2ArtworkTransfer.setup(0, 100)
+        Iap2ArtworkTransfer.setup(0, 100, sessionVersion = 2)
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun transferIdBeyondByteIsRejected() {
-        Iap2ArtworkTransfer.setup(256, 100)
+        Iap2ArtworkTransfer.setup(256, 100, sessionVersion = 2)
     }
 }

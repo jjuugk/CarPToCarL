@@ -64,8 +64,11 @@ class Iap2LinkChannel(
     var peerDataFrameCount: Int = 0
         private set
 
+    internal val usesCumulativeAck: Boolean
+        get() = synchronized(lock) { engine.peerSynchronization?.noAck != true }
+
     /**
-     * 对端已确认到的我方序号（null = 本轮一次 ACK 都没收到过）。
+     * 在使用累计 ACK 的链路上，对端已确认到的我方序号（null = 尚未收到 ACK）。
      *
      * 会话层用「发送前后的水位差」判断某一帧到底有没有被读走：水位不动 = 车机已经不读
      * 这条链路（2026-11-11 21:12 别克 E2LB：0x4300 之后三档全被丢弃，ack 停在 43，
@@ -156,9 +159,9 @@ class Iap2LinkChannel(
     }
 
     /** 对端协商的最大控制载荷（已扣除帧头与校验和），协商前为 null。 */
-    fun peerMaxControlPayload(): Int? = synchronized(lock) { engine.peerSynchronization?.maxLength?.minus(Iap2LinkEngine.HEADER_BYTES + 1) }
+    fun peerMaxControlPayload(): Int? = synchronized(lock) { engine.peerSynchronization?.let { engine.maxPayloadBytes } }
 
-    /** 排入一个完整控制载荷；链路已死返回 false。窗口满时内部积压，由 ACK 驱动发出。 */
+    /** 排入一条完整 CSM；引擎按协商上限切片，窗口满时由 ACK 驱动续发。 */
     fun sendControl(
         bytes: ByteArray,
         awaitAck: Boolean = true,

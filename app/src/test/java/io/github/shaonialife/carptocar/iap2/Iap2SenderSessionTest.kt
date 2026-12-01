@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.iap2
 
+import io.github.shaonialife.carptocar.transport.DuplexStream
 import io.github.shaonialife.carptocar.transport.Iap2LinkChannel
 import io.github.shaonialife.carptocar.transport.InMemoryStreamPair
 import org.junit.Assert.assertEquals
@@ -157,13 +158,19 @@ class Iap2SenderSessionTest {
      * 车机屏「无法连接到 CarPlay 请重试」——本用例锁住新的不拆链行为。
      */
     @Test
-    fun newProtocolCarWithoutCredentialsKeepsLinkForLateStartSession() {
-        val pair = InMemoryStreamPair()
-        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone")
-        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory")
-        val accessory = MockAccessory(accessoryChannel, newProtocol = true, lateStartSession = true)
+    fun newProtocolCarWithoutCredentialsKeepsLinkForLateStartSession() = checkLateStartSession()
 
-        val accessoryThread = Thread({ accessory.run() }, "mock-accessory")
+    @Test
+    fun noAckPeerWithoutCredentialsKeepsLinkForLateStartSession() = checkLateStartSession(noAck = true)
+
+    private fun checkLateStartSession(noAck: Boolean = false) {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(if (noAck) pair.sideA.advertisingNoAck() else pair.sideA, name = "phone")
+        val accessoryChannel = Iap2LinkChannel(if (noAck) pair.sideB.advertisingNoAck() else pair.sideB, name = "accessory")
+        val accessory = MockAccessory(accessoryChannel, newProtocol = true, lateStartSession = true)
+        val phaseOneDone = if (noAck) CountDownLatch(1) else null
+
+        val accessoryThread = Thread({ accessory.run(phaseOneDone) }, "mock-accessory")
         accessoryThread.isDaemon = true
         accessoryThread.start()
 
@@ -180,24 +187,44 @@ class Iap2SenderSessionTest {
                 },
             )
 
-        val endpoint = session.run(timeoutMillis = 20_000L)
-        // 没有任何 AP 信息，但车机声明会发 0x4301 —— 返回空端点而不是抛异常
-        assertEquals("", endpoint.ssid)
+        val pumpThread = Thread({ session.pumpIncomingForever() }, "phone-pump").apply { isDaemon = true }
+        try {
+            val endpoint = session.run(timeoutMillis = if (noAck) 3_000L else 20_000L)
+            // 没有任何 AP 信息，但车机声明会发 0x4301 —— 返回空端点而不是抛异常
+            assertEquals("", endpoint.ssid)
+            phaseOneDone?.countDown()
 
-        val pumpThread = Thread({ session.pumpIncomingForever() }, "phone-pump")
-        pumpThread.isDaemon = true
-        pumpThread.start()
-        assertTrue("晚到 0x4301 未在 10s 内经 onEndpointUpdate 回调", updateLatch.await(10, TimeUnit.SECONDS))
-        val late = updates.get()
-        assertNotNull(late)
-        assertEquals("MockAP", late!!.ssid)
-        assertEquals("secret-passphrase", late.passphrase)
-        assertEquals(49152, late.airPlayPort)
-
-        phoneChannel.close()
-        accessoryChannel.close()
-        pumpThread.join(2_000)
+            pumpThread.start()
+            assertTrue("晚到 0x4301 未经 onEndpointUpdate 回调", updateLatch.await(if (noAck) 3 else 10, TimeUnit.SECONDS))
+            val late = updates.get()
+            assertNotNull(late)
+            assertEquals("MockAP", late!!.ssid)
+            assertEquals("secret-passphrase", late.passphrase)
+            assertEquals(49152, late.airPlayPort)
+        } finally {
+            phoneChannel.close()
+            accessoryChannel.close()
+            accessoryThread.interrupt()
+            pumpThread.join(2_000)
+        }
     }
+
+    /** Negotiate four-zero timing on the wire, without changing either link's production defaults. */
+    private fun DuplexStream.advertisingNoAck(): DuplexStream =
+        object : DuplexStream by this {
+            override fun write(bytes: ByteArray) {
+                for (frame in Iap2LinkPacket.splitFrames(bytes)) {
+                    val packet = Iap2LinkPacket.decode(frame)
+                    val wire = if (packet?.isSyn == true) {
+                        packet.payload.fill(0, fromIndex = 4, toIndex = 10)
+                        Iap2LinkPacket.encode(packet)
+                    } else {
+                        frame
+                    }
+                    this@advertisingNoAck.write(wire)
+                }
+            }
+        }
 
     /**
      * 宝马 MGU iD8.5（2026-11-15 实车日志）：新协议车机、发送清单 14 项里**没有 0x4301**、
@@ -596,7 +623,7 @@ class Iap2SenderSessionTest {
          */
         val receivedIds = java.util.concurrent.CopyOnWriteArrayList<Int>()
 
-        fun run() {
+        fun run(releaseLateStartSession: CountDownLatch? = null) {
             check(channel.awaitReady(10_000)) { "mock link not ready" }
 
             expect(Iap2MessageIds.START_IDENTIFICATION)
@@ -755,7 +782,11 @@ class Iap2SenderSessionTest {
                 // 判据见 assertUndeclaredFramesCut。
                 // 窗口给够 8.6 秒（> 新协议 0x4301 的 8s 等待窗），期间把收到的帧都记下来，
                 // 窗口过后再补发 0x4301——这样才真正落在「Phase 1 已结束、晚到补发」的时序上。
-                assertUndeclaredFramesCut(8_600)
+                if (releaseLateStartSession == null) {
+                    assertUndeclaredFramesCut(8_600)
+                } else {
+                    check(releaseLateStartSession.await(5, TimeUnit.SECONDS)) { "Phase 1 did not complete" }
+                }
                 sendStartSession()
             } else {
                 expect(Iap2MessageIds.DEVICE_TRANSPORT_IDENTIFIER)
@@ -845,13 +876,7 @@ class Iap2SenderSessionTest {
                     else -> body.reduce { acc, bytes -> acc + bytes }
                 }
             val frame = Iap2Csm.encode(messageId, joined)
-            var offset = 0
-            val limit = channel.peerMaxControlPayload() ?: 2048
-            while (offset < frame.size) {
-                val end = minOf(offset + limit, frame.size)
-                check(channel.sendControl(frame.copyOfRange(offset, end))) { "mock send failed" }
-                offset = end
-            }
+            check(channel.sendControl(frame)) { "mock send failed" }
         }
 
         /**

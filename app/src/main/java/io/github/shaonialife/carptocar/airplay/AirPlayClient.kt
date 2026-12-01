@@ -2101,7 +2101,7 @@ class AirPlayClient(
         private val readKey: ByteArray,
         private val logPrefix: String = "TUNNEL",
         private val writeKey: ByteArray = readKey,
-    ) {
+    ) : VirtualIap2Link.TunnelWriter {
         @Volatile
         var messageCount = 0
             private set
@@ -2131,7 +2131,7 @@ class AirPlayClient(
      * 通道增强开关打开时改为 INPUT/OUTPUT 双密钥，见 [IapTunnelCompat.tunnelKeys]。
          * 返回是否写出（socket 关闭/异常返回 false，调用方仅记录一次）。
          */
-        fun writeIapBytes(bytes: ByteArray): Boolean {
+        override fun writeIapBytes(bytes: ByteArray): Boolean {
             if (socket.isClosed || !socket.isConnected || bytes.isEmpty()) return false
             // **一帧一个传输单元**：链路引擎的输出缓冲里常常连着好几帧（SYN 标记 + 应答 +
             // 数据帧），合成一个包写出去会让按「一次传输一个 iAP2 包」解析的接收端错位，
