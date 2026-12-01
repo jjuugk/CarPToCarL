@@ -2393,7 +2393,13 @@ object SessionController {
         transfer: AirPlayResourceState.CarAudioTransfer,
     ) {
         if (currentClient !== client || client.cancelled) return
-        when (audioIntent.onCarAudioTransfer(transfer, MediaSessionsState.nowPlaying?.playing == true)) {
+        when (
+            audioIntent.onCarAudioTransfer(
+                transfer,
+                MediaSessionsState.nowPlaying?.playing == true,
+                inCall = audioInCallMode || isCallMode(currentAudioMode()),
+            )
+        ) {
             CarPlayAudioIntent.MediaCommand.PAUSE -> {
                 appendLog("RESOURCE: 车机接管/静音借用主音频（$transfer）——暂停本机媒体播放")
                 // 媒体流待发的 PCM 一并丢掉：静音后不再漏出一截音乐
@@ -5562,6 +5568,11 @@ object SessionController {
         val sender = audioSender
         val pipelineReset = audioSender?.restartPipeline(reason) ?: false
         navAudioSender?.restartPipeline(reason)
+        // 手动重启的语义就是「我要声音回来」：**无条件**先解掉车机侧暂停门禁。
+        // 旧实现只在「手机上那条媒体会话不是播放态」时才恢复播放，于是「音乐在播 + 门禁卡死」
+        // 这一支（通话被车机永久接管后最常见的形态）重启完仍然按原样丢包，用户看到的是
+        // 「按了重启也不行」。这里只解门禁，不补发播放键。
+        if (resumePlayback) CarLifeHijack.releaseCarPauseGate("手动重启音频（$reason）")
         if (resumePlayback && MediaSessionsState.nowPlaying?.playing != true) {
             // 三连击的语义就是「我要声音回来」，所以这里无条件恢复一次播放；
             // 用户若本来就想暂停，自己再按一次暂停即可（比「重建完依然静音」可接受）。
@@ -5802,7 +5813,12 @@ object SessionController {
     @Synchronized
     fun rebuildAudioChannel(reason: String): Boolean {
         val client = currentClient ?: return false
-        if (!client.phoneOwnsAudio) return false
+        if (!client.phoneOwnsAudio) {
+            // 旧实现这里直接 return false，一行日志都没有：通话结束后车机迟迟不还主音频时，
+            // 日志里只剩「通话结束 2.5 秒后」这一条，看不出音频为什么没回来。
+            appendLog("AUDIO: $reason → 车机仍持有主音频，暂不重建音频流（它归还后会自动恢复）")
+            return false
+        }
         val secret = currentSharedSecret ?: return false
         val host = currentAudioHost ?: return false
         val profile = activeAudioProfile ?: return false
@@ -6119,6 +6135,12 @@ object SessionController {
                         appStateReporter.onCallActive(false)
                         currentClient?.refreshVolume("通话结束")
                         sender.resyncAnchor("通话结束")
+                        // 通话期间车机常把主音频整个接管，结束后只回 transferType=2（永久归属
+                        // 还给手机）而不发借用结束帧。门禁虽然会在 5 秒后自恢复，但这里立刻确认
+                        // 一次：主音频已经在我们手里，就没有「等它归还」的必要了。
+                        if (currentClient?.phoneOwnsAudio == true && CarLifeHijack.isCarPauseHeldByCar()) {
+                            CarLifeHijack.releaseCarPauseGate("通话结束，主音频已归还手机")
+                        }
                         if (audioInCallMode) {
                             val switched =
                                 runCatching { switchAudioScene(false, "通话结束") }.getOrElse {
@@ -6144,6 +6166,13 @@ object SessionController {
                 start()
             }
     }
+
+    /** 当前 `AudioManager.mode`（取不到时按 NORMAL，宁可少做动作也不误判成通话）。 */
+    private fun currentAudioMode(): Int =
+        runCatching {
+            (appContext?.applicationContext?.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager)?.mode
+                ?: android.media.AudioManager.MODE_NORMAL
+        }.getOrDefault(android.media.AudioManager.MODE_NORMAL)
 
     private fun isCallMode(mode: Int): Boolean =
         mode == android.media.AudioManager.MODE_IN_CALL ||

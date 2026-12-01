@@ -51,19 +51,25 @@ class CarBorrowPauseAutoReleaseTest {
     }
 
     @Test
-    fun `permanent take never auto releases even when main audio reacquired`() {
+    fun `permanent take holds while car owns audio, releases only after main audio returns`() {
         val clock = AtomicLong(1_000L)
-        val acquired = AtomicBoolean(true)
+        val acquired = AtomicBoolean(false)
         val sink = sink(clock, acquired)
 
-        // 永久接管（切原车 FM）：indefinite 但 autoRelease=false
+        // 永久接管（切原车 FM / 通话拿走主音频）：indefinite 且 autoRelease=false
         sink.setPlaybackPaused(true, indefinite = true, autoRelease = false)
 
-        // 即便主音频显示已持有、时间远超窗口，也必须继续拦——否则与车机 FM 双声
-        assertTrue(
-            "永久接管永不自恢复",
-            sink.shouldDropPaused(1_000L + 60_000L),
-        )
+        // 车机还在放自己的音源（主音频不在手机手里）：必须一直拦，否则双声
+        assertTrue("车机仍持音频时必须继续拦", sink.shouldDropPaused(1_000L + 60_000L))
+
+        // 车机把主音频还回来了，但走的是「漏通知」路径（没有借用结束帧）：
+        // 5 秒后自恢复，这正是「打完电话再没声音、重启也没用」的出口。
+        acquired.set(true)
+        assertTrue("窗口内仍要拦，给车机留切换时间", sink.shouldDropPaused(1_000L + 4_999L))
+        assertFalse("主音频归还后必须自恢复", sink.shouldDropPaused(1_000L + 5_000L))
+        // 解除是持久的
+        acquired.set(false)
+        assertFalse("自恢复后保持放行", sink.shouldDropPaused(1_000L + 90_000L))
     }
 
     @Test

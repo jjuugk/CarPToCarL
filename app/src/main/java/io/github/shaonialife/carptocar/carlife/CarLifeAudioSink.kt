@@ -180,22 +180,37 @@ internal class CarLifeAudioSink(
     /**
      * 当前这包 PCM 是否该按「暂停残留」丢掉。
      *
-     * 车机侧永久暂停默认无限拦；仅当本次暂停被标记为「临时借用」（[pauseAutoRelease]）时，
-     * 超时且资源层确认主音频已归还才自动解除——给一个永远不来的归还通知留自恢复出口。
+     * 车机侧暂停一律拦到「资源层确认主音频回到手机」为止，但**必须留一个自恢复出口**：
+     * 车机漏发归还通知（或只发 `transferType=2`、没有借用结束那一帧）时，无限拦就是
+     * 永久静音——2026-12-01 用户反馈的「打完电话音频不恢复，按重启也不行」正是这条。
+     * 两个档位的上限不同：
+     *
+     * - 临时借用 [pauseAutoRelease]：`unborrowConstraint<500`，车机常在 100ms 内归还但漏通知，
+     *   只要资源层已确认主音频在手机手里，[CAR_BORROW_RELEASE_MS] 后即放行；
+     * - 永久接管（切原车 FM / 通话）：车机真在放自己的音源时 `carAudioAcquired()` 恒为 false，
+     *   门禁照拦；只有它把主音频**确实还回来**之后才在 [CAR_TAKE_RELEASE_MS] 后放行，
+     *   因此不会出现「与车机 FM 双声」的风险。
      */
     internal fun shouldDropPaused(now: Long): Boolean {
         if (!playbackPaused) return false
         if (pauseIndefinite) {
-            if (pauseAutoRelease) {
-                val since = pausedSince
-                if (since > 0L && now - since >= CAR_BORROW_RELEASE_MS && carAudioAcquired()) {
+            val since = pausedSince
+            if (since > 0L && carAudioAcquired()) {
+                val ceiling = if (pauseAutoRelease) CAR_BORROW_RELEASE_MS else CAR_TAKE_RELEASE_MS
+                if (now - since >= ceiling) {
+                    val borrow = pauseAutoRelease
                     playbackPaused = false
                     pauseIndefinite = false
                     pauseAutoRelease = false
                     pausedSince = 0L
                     log(
-                        "CARLIFE: 车机临时借用超时且主音频已归还——自动解除暂停门禁，恢复放行 PCM" +
-                            "（此前一直在丢弃，若此时有声即为自恢复生效）",
+                        if (borrow) {
+                            "CARLIFE: 车机临时借用超时且主音频已归还——自动解除暂停门禁，恢复放行 PCM" +
+                                "（此前一直在丢弃，若此时有声即为自恢复生效）"
+                        } else {
+                            "CARLIFE: 车机接管后已归还主音频 ${ceiling / 1000} 秒——自动解除暂停门禁，" +
+                                "恢复放行 PCM（车机没发借用结束信号，属漏通知自恢复）"
+                        },
                     )
                     return false
                 }
@@ -396,6 +411,16 @@ internal class CarLifeAudioSink(
          * 就把 PCM 放出去（那样会与车机原生音源双声）。
          */
         const val CAR_BORROW_RELEASE_MS = 2_000L
+
+        /**
+         * 车机「永久接管」自恢复窗口（5 秒）。
+         *
+         * 只在 `carAudioAcquired()` 为真（资源层确认主音频已回到手机）时才计时：车机真在放
+         * 自己的 FM/通话时这个条件永远不成立，门禁照拦，不会双声。留这个出口是因为通话
+         * 结束后车机常常只回 `transferType=2`（永久归属还给手机）而不发借用结束帧，旧实现
+         * 会让累加了几万包的 PCM 一直被丢弃 → 用户听到的是「打完电话再也没声音，重启也没用」。
+         */
+        const val CAR_TAKE_RELEASE_MS = 5_000L
 
         /** 电平统计的「非零」门限（约 -66dBFS，低于它的样本算静音底噪）。 */
         const val SILENCE_FLOOR = 16

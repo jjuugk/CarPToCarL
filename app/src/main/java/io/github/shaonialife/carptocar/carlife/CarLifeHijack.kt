@@ -811,6 +811,30 @@ object CarLifeHijack {
     }
 
     /**
+     * 当前 PCM 是否正被「车机侧暂停」拦着（通话/静音接管过主音频）。
+     *
+     * 只用于排障与「通话结束后要不要解门禁」这类判断，不参与发流决策。
+     */
+    fun isCarPauseHeldByCar(): Boolean = synchronized(audioPlaybackLock) { mediaPlayback.pauseHeldByCar }
+
+    /**
+     * 只解除「车机侧暂停」的 PCM 门禁，**不**向播放器补发任何按键。
+     *
+     * 与 [resumeMediaFromCar] 的区别：那个会真的按下播放键（适合「用户要声音回来」的
+     * 手动三连击/车机归还信号），本方法只做「别再丢 PCM 了」这件事。用于「用户按了重启、
+     * 但音乐本来就在播」的场景——旧实现里重启只在 `nowPlaying.playing != true` 时才解门禁，
+     * 于是「音乐在播 + 门禁卡死」这一支重启完仍然无声（2026-12-01 用户反馈「按了重启也不行」）。
+     */
+    fun releaseCarPauseGate(reason: String) {
+        synchronized(audioPlaybackLock) {
+            audioSink?.setPlaybackPaused(false)
+            mediaPlayback.onCarResume()
+            updateAudioPlayback(media = mediaPlayback.playing)
+        }
+        logSink?.invoke("CARLIFE: $reason → 解除车机侧暂停门禁，恢复放行 PCM")
+    }
+
+    /**
      * 车机解除静音归还主音频时恢复此前被静音暂停的媒体播放。
      */
     fun resumeMediaFromCar(reason: String): Boolean {
