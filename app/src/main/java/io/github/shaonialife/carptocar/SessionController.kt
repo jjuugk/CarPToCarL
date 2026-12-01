@@ -6102,87 +6102,123 @@ object SessionController {
                 as? android.media.AudioManager ?: return
         callWatcher =
             Thread {
-                var lastMode = manager.mode
-                // 起手先对齐一次：看门狗可能是在通话中途才起来的（切场景后重建 sender）
-                appStateReporter.onCallActive(isCallMode(lastMode))
-                // 目标状态与连续计数：mode 在通话建立/挂断的瞬间会抖几下（IN_CALL → NORMAL
-                // → IN_COMMUNICATION），只认「连续 2 秒同向」才动手，避免来回换流。
-                var pendingInCall = isCallMode(lastMode)
-                var pendingTicks = 0
-                var idleTicks = 0
-                while (true) {
-                    try {
-                        Thread.sleep(1_000)
-                    } catch (_: InterruptedException) {
-                        return@Thread
-                    }
-                    // 跟随字段而不是构造参数：换场景时 sender 会被整个换掉，
-                    // 看门狗得继续盯新的那条流，否则切换后这个线程直接退出。
-                    val sender = audioSender
-                    if (sender == null) {
-                        // 切换间隙（停旧 → 起新）也会短暂为 null：连续 3 次才算会话结束。
-                        if (++idleTicks >= 3) return@Thread
-                        continue
-                    }
-                    idleTicks = 0
-                    if (!sender.isRunning) return@Thread
-                    val mode = manager.mode
-                    if (mode != lastMode) {
-                        appendLog("AUDIO: 音频模式 ${audioModeName(lastMode)} → ${audioModeName(mode)}")
-                        lastMode = mode
-                    }
-                    val inCall = isCallMode(mode)
-                    if (inCall == audioInCallMode) {
-                        pendingTicks = 0
-                        continue
-                    }
-                    if (inCall != pendingInCall) {
-                        pendingInCall = inCall
-                        pendingTicks = 0
-                        continue
-                    }
-                    if (++pendingTicks < 2) continue
-                    pendingTicks = 0
-                    if (inCall) {
-                        appendLog("AUDIO: 进入通话（${audioModeName(mode)}）→ 换到通话音频档")
-                        // 车机的 PhoneCall 应用态：它据此切通话 UI（与我们切音频档是两件事）
-                        appStateReporter.onCallActive(true)
-                        val switched =
-                            runCatching { switchAudioScene(true, "进入通话") }.getOrElse {
-                                appendLog("AUDIO: 切换通话档异常 - ${it.message}")
-                                false
-                            }
-                        if (!switched) {
-                            appendLog("AUDIO: 通话档未切上——车机侧通话通路不会打开，通话声音仍在本机")
+                // 已经**报给车机**的通话态。它与 [audioInCallMode]（通话音频档切没切成功）
+                // 是两件完全不同的事，分支判据必须用这一个。
+                //
+                // 2026-12-01 实车定谳（AUDI 5810 / DELPHI，日志 10:36:14 → 10:37:43）：
+                // 车机声明了 telephony 档但格式位对不上 → switchAudioScene 失败 →
+                // audioInCallMode 恒为 false。旧代码拿 `inCall == audioInCallMode` 当短路条件，
+                // 挂断时两边都是 false 直接 continue，于是「通话结束」整块**永远不执行**，
+                // 包括 `appStateReporter.onCallActive(false)`。
+                // 车机就此停在 appStates=2:1（PhoneCall=true），把媒体输出一直压着：
+                // 数据照收、feedback 照走、送帧电平 91%~100%，车里就是没声音；按五次
+                // 「重启音频」也没用——重启只换 RTP 流，appState 还是「通话中」。
+                var reportedCall = false
+                try {
+                    var lastMode = manager.mode
+                    // 起手先对齐一次：看门狗可能是在通话中途才起来的（切场景后重建 sender）。
+                    // 上一只看门狗若在通话中断气，这里也会把陈旧的 PhoneCall=true 撤回来。
+                    reportedCall = isCallMode(lastMode)
+                    appStateReporter.onCallActive(reportedCall)
+                    appendLog(
+                        "AUDIO: 通话看门狗已启动（起始 mode=${audioModeName(lastMode)}" +
+                            "，通话=${if (reportedCall) "是" else "否"}）",
+                    )
+                    // 目标状态与连续计数：mode 在通话建立/挂断的瞬间会抖几下（IN_CALL → NORMAL
+                    // → IN_COMMUNICATION），只认「连续 2 秒同向」才动手，避免来回换流。
+                    var pendingInCall = reportedCall
+                    var pendingTicks = 0
+                    var idleTicks = 0
+                    while (true) {
+                        try {
+                            Thread.sleep(1_000)
+                        } catch (_: InterruptedException) {
+                            return@Thread
                         }
-                    } else {
-                        appendLog("AUDIO: 通话结束——重新核对车机音量并补同步包（车机常停在静音位）")
-                        appStateReporter.onCallActive(false)
-                        currentClient?.refreshVolume("通话结束")
-                        sender.resyncAnchor("通话结束")
-                        // 通话期间车机常把主音频整个接管，结束后只回 transferType=2（永久归属
-                        // 还给手机）而不发借用结束帧。门禁虽然会在 5 秒后自恢复，但这里立刻确认
-                        // 一次：主音频已经在我们手里，就没有「等它归还」的必要了。
-                        if (currentClient?.phoneOwnsAudio == true && CarLifeHijack.isCarPauseHeldByCar()) {
-                            CarLifeHijack.releaseCarPauseGate("通话结束，主音频已归还手机")
+                        // 跟随字段而不是构造参数：换场景时 sender 会被整个换掉，
+                        // 看门狗得继续盯新的那条流，否则切换后这个线程直接退出。
+                        val sender = audioSender
+                        if (sender == null) {
+                            // 切换间隙（停旧 → 起新）也会短暂为 null：连续 3 次才算会话结束。
+                            if (++idleTicks >= 3) return@Thread
+                            continue
                         }
-                        if (audioInCallMode) {
+                        idleTicks = 0
+                        if (!sender.isRunning) return@Thread
+                        val mode = manager.mode
+                        if (mode != lastMode) {
+                            appendLog("AUDIO: 音频模式 ${audioModeName(lastMode)} → ${audioModeName(mode)}")
+                            lastMode = mode
+                        }
+                        val inCall = isCallMode(mode)
+                        // 判据是「报给车机的状态」，不是「音频档切没切上」：两者分开之后，
+                        // 通话档切不上也不会再漏掉 PhoneCall=false。
+                        if (inCall == reportedCall) {
+                            pendingTicks = 0
+                            continue
+                        }
+                        if (inCall != pendingInCall) {
+                            pendingInCall = inCall
+                            pendingTicks = 0
+                            continue
+                        }
+                        if (++pendingTicks < 2) continue
+                        pendingTicks = 0
+                        reportedCall = inCall
+                        if (inCall) {
+                            appendLog("AUDIO: 进入通话（${audioModeName(mode)}）→ 报 PhoneCall=true 并尝试通话音频档")
+                            // 车机的 PhoneCall 应用态：它据此切通话 UI 并压掉媒体输出
+                            //（与我们切音频档是两件事，所以先报状态、再尽力切档）
+                            appStateReporter.onCallActive(true)
                             val switched =
-                                runCatching { switchAudioScene(false, "通话结束") }.getOrElse {
-                                    appendLog("AUDIO: 切回媒体档异常 - ${it.message}")
+                                runCatching { switchAudioScene(true, "进入通话") }.getOrElse {
+                                    appendLog("AUDIO: 切换通话档异常 - ${it.message}")
                                     false
                                 }
-                            if (switched) {
-                                runCatching { currentClient?.pushCallState() }
-                            } else {
-                                // 切不回去就按老办法重建媒体流：接收端在为通话释放过
-                                // 音频输出设备后，只有新建流才会重新打开。
-                                scheduleAudioRebuild()
+                            if (!switched) {
+                                appendLog("AUDIO: 通话档未切上——车机侧通话通路不会打开，通话声音仍在本机")
                             }
                         } else {
-                            // 没切过通话档（车机未声明 telephony / 切换失败）：仍按老办法重建。
-                            scheduleAudioRebuild()
+                            // ① 先撤 PhoneCall：车机收到 false 才会把被压掉的媒体输出放回来。
+                            //    这一步不能省，也不能等音频档——实车上正是它丢了才永久没声。
+                            appendLog("AUDIO: 通话结束——撤销 PhoneCall、重新核对车机音量并补同步包")
+                            appStateReporter.onCallActive(false)
+                            currentClient?.refreshVolume("通话结束")
+                            sender.resyncAnchor("通话结束")
+                            // 通话期间车机常把主音频整个接管，结束后只回 transferType=2（永久归属
+                            // 还给手机）而不发借用结束帧。门禁虽然会在 5 秒后自恢复，但这里立刻确认
+                            // 一次：主音频已经在我们手里，就没有「等它归还」的必要了。
+                            if (currentClient?.phoneOwnsAudio == true && CarLifeHijack.isCarPauseHeldByCar()) {
+                                CarLifeHijack.releaseCarPauseGate("通话结束，主音频已归还手机")
+                            }
+                            if (audioInCallMode) {
+                                val switched =
+                                    runCatching { switchAudioScene(false, "通话结束") }.getOrElse {
+                                        appendLog("AUDIO: 切回媒体档异常 - ${it.message}")
+                                        false
+                                    }
+                                if (switched) {
+                                    runCatching { currentClient?.pushCallState() }
+                                } else {
+                                    // 切不回去就按老办法重建媒体流：接收端在为通话释放过
+                                    // 音频输出设备后，只有新建流才会重新打开。
+                                    scheduleAudioRebuild()
+                                }
+                            } else {
+                                // 通话档从来没切上去（车机没声明 telephony / 切换失败）：
+                                // 车机端从没为通话释放过音频输出设备，重建媒体流只会白丢 2.5 秒
+                                // 声音——实车上连点五次「重启音频」都没救回来正是这个道理，
+                                // 缺的是上面那条 PhoneCall=false，不是一条新流。
+                                appendLog("AUDIO: 本轮未切通话档——不重建媒体流，仅重锚 RTP")
+                            }
                         }
+                    }
+                } finally {
+                    // 线程退出（会话收尾 / 音频流没了）时把「通话中」撤回来：
+                    // 否则车机会把下一整轮会话都当成通话中，媒体永远没声。
+                    if (reportedCall) {
+                        appendLog("AUDIO: 通话看门狗退出——撤销 PhoneCall（避免车机停在通话态）")
+                        runCatching { appStateReporter.onCallActive(false) }
                     }
                 }
             }.apply {

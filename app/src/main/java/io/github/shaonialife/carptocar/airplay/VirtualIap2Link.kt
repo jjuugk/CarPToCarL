@@ -630,6 +630,9 @@ class VirtualIap2Link(
      * 正是这个顺序错的典型症状。
      */
     fun pushCallState() {
+        // 快照必须在拿锁之前刷新：provider 会回调宿主，锁内回调会造成锁序反转。
+        // 不刷新就会拿上一轮的值——「挂断后推的还是通话中」正是这么来的。
+        refreshHostSnapshots()
         synchronized(lock) {
             if (!mfiFinished || !mib3Identified) return
             if (!callStateSubscribed &&
