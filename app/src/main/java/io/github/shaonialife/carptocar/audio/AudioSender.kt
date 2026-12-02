@@ -7,6 +7,7 @@ import android.media.AudioRecord
 import android.media.projection.MediaProjection
 import io.github.shaonialife.carptocar.airplay.AirPlayCrypto
 import io.github.shaonialife.carptocar.airplay.TimingServer
+import io.github.shaonialife.carptocar.util.ScreenStateDiag
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -1383,9 +1384,12 @@ class AudioSender(
                 if (skippedSamples > 0L) {
                     timestamp += skippedSamples
                     markerPending = true
+                    // 息屏卡顿诊断（2026-12-02）：停顿行自带屏幕/锁状态快照，
+                    // 一次导出即可判断是锁屏冻结、音频线程单独停顿，还是锁没拿到。
+                    // ScreenStateDiag.inlineSnapshot 只用 System.nanoTime，JVM 单测安全。
                     log(
                         "AUDIO: 静音停顿 ${gapMs}ms 后续播——RTP 时间轴推进 +$skippedSamples 样本并重置 Marker" +
-                            "（防落后车机缓冲窗）",
+                            "（防落后车机缓冲窗）[DIAG] ${ScreenStateDiag.inlineSnapshot()}",
                     )
                 }
             }

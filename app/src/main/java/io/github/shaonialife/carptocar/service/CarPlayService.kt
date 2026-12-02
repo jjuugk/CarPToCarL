@@ -17,6 +17,7 @@ import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.bt.CarIdleGuard
 import io.github.shaonialife.carptocar.util.DebugFileLog
+import io.github.shaonialife.carptocar.util.ScreenStateDiag
 
 /**
  * 前台保活服务：连接建立期间以 connectedDevice 类型常驻，
@@ -176,10 +177,11 @@ class CarPlayService : Service() {
                     // 拆链归因要靠这一笔才不冤枉音频档（见 ProcFreeze 注释）。
                     ProcFreeze.noteDetected()
                     val seconds = frozen / 1_000
-                    val stalled = freezeWatch.stallMillis(frozen) / 1_000
+                    val stallMillis = freezeWatch.stallMillis(frozen)
                     SessionController.appendLog(
-                        "PROC: 进程被系统冻结 $seconds 秒（心跳中断 ${stalled}s）——" +
-                            "冻结期间不发帧、不回 keepAlive，车机多半已按超时撤掉会话",
+                        "PROC: 进程被系统冻结 ${frozen}ms（≈$seconds 秒，心跳中断 ${stallMillis}ms）——" +
+                            "冻结期间不发帧、不回 keepAlive，车机多半已按超时撤掉会话" +
+                            " [DIAG] ${ScreenStateDiag.inlineSnapshot()}",
                     )
                     // 短暂迟到（< 10s）只记录不惊动：会话通常没受伤，重建反而多一次断链
                     if (frozen >= FreezeWatch.RECOVER_MIN_FROZEN_MS) {
@@ -197,7 +199,11 @@ class CarPlayService : Service() {
      * WiFi 低延迟锁阻止无线进入激进省电（否则接收端 20s 内判死拆链）。
      */
     private fun acquireLocks() {
-        if (wakeLock?.isHeld == true && wifiLock?.isHeld == true) return
+        if (wakeLock?.isHeld == true && wifiLock?.isHeld == true) {
+            // 两把锁都在：只同步状态供音频停顿行读取，不重复刷日志。
+            ScreenStateDiag.onLocksChanged(cpu = true, wifi = true)
+            return
+        }
         val power = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
         wakeLock =
             power.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "CarPlaySender:session").apply {
@@ -214,6 +220,12 @@ class CarPlayService : Service() {
                     setReferenceCounted(false)
                     acquire()
                 }
+        // 息屏诊断（2026-12-02）：把「锁有没有真的拿到」记成一行 DIAG，
+        // 与屏幕广播、音频停顿行对齐。读 isHeld 而不是写死 true——
+        // 若某把锁申请失败，日志要如实反映，否则会误判成「锁在但 ROM 无视」。
+        val cpuHeld = wakeLock?.isHeld == true
+        val wifiHeld = wifiLock?.isHeld == true
+        ScreenStateDiag.onLocksChanged(applicationContext, cpu = cpuHeld, wifi = wifiHeld)
     }
 
     private fun releaseLocks() {
@@ -221,6 +233,8 @@ class CarPlayService : Service() {
         wakeLock = null
         runCatching { wifiLock?.release() }
         wifiLock = null
+        // 服务销毁后不再持有锁：同步给诊断状态，避免音频收尾日志误报 HELD。
+        ScreenStateDiag.onLocksChanged(cpu = false, wifi = false)
     }
 
     override fun onStartCommand(

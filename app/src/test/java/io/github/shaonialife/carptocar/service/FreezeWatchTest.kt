@@ -9,7 +9,9 @@ import org.junit.Test
  *
  * 要守住的三条底线：
  * 1. **正常心跳不能被误判成冻结**——否则每 3 秒刷一行 PROC，日志又回到看不清的状态；
- * 2. 主线程偶尔跑重活（1~2 秒迟到）也不能报，真正的冻结是「几十秒到几分钟」；
+ * 2. 主线程偶尔跑重活（1 秒多点迟到）不能报；真正的冻结是「几十秒到几分钟」，
+ *    但 2026-12-02 的息屏卡顿证实 3 秒量级也要记下来（否则连 PROC 行都没有），
+ *    因此阈值从「迟到 3s」降到「迟到 1.5s」；重建仍由 10s 门槛控制；
  * 3. 冻结时长要算对（相邻 tick 间隔减去一个正常周期），因为恢复动作按它分级。
  */
 class FreezeWatchTest {
@@ -25,11 +27,23 @@ class FreezeWatchTest {
     }
 
     @Test
-    fun `心跳抖动到接近 4 秒仍不报`() {
+    fun `一秒多的心跳抖动不报`() {
         val watch = FreezeWatch()
         watch.tick(0L)
-        // 间隔 3.9s → 迟到 2.9s，未达 3s 阈值
-        assertEquals(0L, watch.tick(3_900L))
+        // 间隔 2.4s → 迟到 1.4s，未达 1.5s 阈值
+        assertEquals(0L, watch.tick(2_400L))
+    }
+
+    @Test
+    fun `息屏那种三秒停顿现在要报出来`() {
+        val watch = FreezeWatch()
+        watch.tick(0L)
+        // 2026-12-02 日志里 23 次停顿都是 3.05~3.35s：
+        // 间隔 3.2s → 迟到 2.2s，旧 3s 阈值漏掉、新 1.5s 阈值必须记为冻结。
+        val frozen = watch.tick(3_200L)
+        assertEquals(2_200L, frozen)
+        // 但不足 10s，不触发会话重建——只多一行诊断证据
+        assertTrue(frozen < FreezeWatch.RECOVER_MIN_FROZEN_MS)
     }
 
     @Test
