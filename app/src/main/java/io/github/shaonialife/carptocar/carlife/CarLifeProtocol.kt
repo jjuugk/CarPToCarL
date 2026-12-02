@@ -420,8 +420,11 @@ internal object CarLifeProtocol {
      * 其它              → 什么都不置
      * ```
      * 两个标志作用不同：
-     * - `NewVehicleVersion=true` → `MediaFormatUtils` 上报 `res_accuracy=true`
-     *   （高精度分辨率直通），`CarlifeScreenUtil` 走「新车机」宽屏适配分支；
+     * - `NewVehicleVersion=true` → 手机端 `MediaFormatUtils` 会**自己**算出
+     *   `res_accuracy=true` 并上报车联宿主（高精度分辨率直通），`CarlifeScreenUtil`
+     *   走「新车机」宽屏适配分支。注意 `res_accuracy` **不是车机端协议字段**，
+     *   车机端不发送它，只能通过版本 3.2 + 98386 的 DISABLE_RESOLUTION_OPTION=1
+     *   间接满足手机端的两个前置判据；
      * - `VehicleSDK=true` → 强制 RSA/AES SDK 鉴权、永不下发 65611，会话静默挂死。
      *
      * 所以发 3.2 正是用户要的平衡点：**拿到 3.2 的分辨率解锁，又不触发 4.0 的强制鉴权**，
@@ -429,12 +432,9 @@ internal object CarLifeProtocol {
      *
      * 历史：原报 3.0（major=3,minor=0），两个标志都不置，res_accuracy 恒 false。
      * 旧注释把 "(3,2) 会走加密鉴权" 写错了——那只是 NewVehicleVersion，不是 VehicleSDK。
-     */
-    /**
-     * 协议版本候选阶梯（2026-12-02）：3.2 → 3.0 → 2.0 → 1.0。
      *
-     * 首选 3.2（拿 res_accuracy + 新车机宽屏分支，不触发 4.0 强制鉴权）；
-     * 若某台手机的引擎对 3.2 不回 MD_VERSION_MATCH，逐级降级到兼容档。
+     * 协议版本候选阶梯（2026-12-02）：3.2 → 3.0 → 2.0 → 1.0。
+     * 首选 3.2，若某台手机引擎对 3.2 不回 MD_VERSION_MATCH，逐级降级到兼容档。
      * 全程 `CONTENT_ENCRYPTION=0` 明文，不引入任何 RSA/AES 开销。
      */
     val PROTOCOL_VERSION_LADDER =
