@@ -431,7 +431,28 @@ internal object CarLifeProtocol {
      * 历史：原报 3.0（major=3,minor=0），两个标志都不置，res_accuracy 恒 false。
      * 旧注释把 "(3,2) 会走加密鉴权" 写错了——那只是 NewVehicleVersion，不是 VehicleSDK。
      */
-    fun protocolVersion(): ByteArray = pbVarint(1, 3) + pbVarint(2, 2)
+    /**
+     * 协议版本候选阶梯（2026-12-02）：3.2 → 3.0 → 2.0 → 1.0。
+     *
+     * 首选 3.2（拿 res_accuracy + 新车机宽屏分支，不触发 4.0 强制鉴权）；
+     * 若某台手机的引擎对 3.2 不回 MD_VERSION_MATCH，逐级降级到兼容档。
+     * 全程 `CONTENT_ENCRYPTION=0` 明文，不引入任何 RSA/AES 开销。
+     */
+    val PROTOCOL_VERSION_LADDER =
+        arrayOf(
+            3 to 2,
+            3 to 0,
+            2 to 0,
+            1 to 0,
+        )
+
+    fun protocolVersion(): ByteArray = protocolVersion(3, 2)
+
+    /** 指定 (major, minor) 的版本协商载荷 `CarlifeProtocolVersion{1:major, 2:minor}`。 */
+    fun protocolVersion(
+        major: Int,
+        minor: Int,
+    ): ByteArray = pbVarint(1, major) + pbVarint(2, minor)
 
     fun statisticsInfo(): ByteArray =
         pbString(1, "12345678") + // cuid
@@ -440,9 +461,13 @@ internal object CarLifeProtocol {
             pbString(4, "20029999") // channel
 
     /**
-     * 车机设备信息。字段号必须与官方车机版 `CarlifeDeviceInfoProto` 一致：
-     * 1 os, 2 board, 3 bootloader, 4 brand, 5 cpuAbi, 6 cpuAbi2, 7 device, 8 display…
+     * 车机设备信息（98307 HU_INFO）。字段号必须与官方车机版 `CarlifeDeviceInfoProto` 一致：
+     * 1 os, 2 board, 3 bootloader, 4 brand, 5 cpuAbi, 6 cpuAbi2, 7 device, 8 display,
+     * 13 manufacturer, 14 model, 19 release, 20 sdk, 21 sdkInt, 23 btaddress, 24 carlifeversion。
+     *
      * 早期按猜测把字符串写进 sdkInt 等整型位，对端 protobuf 解析抛异常后静默断链。
+     * 2026-12-02 补齐 13/14/19/20/21/23/24：手机端 `CarlifeDeviceInfoManager` 会读这些字段
+     * 做品牌适配与认证信息记录，缺字段时走默认分支，可能影响 OPPO/vivo/小米/荣耀宿主适配。
      */
     fun deviceInfo(
         display: String = "1280x720",
@@ -454,7 +479,17 @@ internal object CarLifeProtocol {
             pbString(5, "arm64-v8a") +
             pbString(6, "arm64-v8a") +
             pbString(7, "CarLifeVehicle") +
-            pbString(8, display)
+            pbString(8, display) +
+            // 13 manufacturer / 14 model：品牌适配（手机端按 manufacturer 走厂商分支）
+            pbString(13, "baidu") +
+            pbString(14, "CarLifeVehicle") +
+            // 19 release / 20 sdk / 21 sdkInt：Android 版本画像
+            pbString(19, "12") +
+            pbString(20, "31") +
+            pbVarint(21, 31) +
+            // 23 btaddress / 24 carlifeversion：认证记录用，空串即可
+            pbString(23, "") +
+            pbString(24, "3.2")
 
     /**
      * 每多少个 P 帧插一个 I 帧。

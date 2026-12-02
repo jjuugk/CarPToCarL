@@ -161,9 +161,14 @@ class CarLifeHuClient(
     private val initialHeight: Int = 720,
     /**
      * 98311 的 `needAdapterScreen`（字段 9）：请引擎在「车机画面比例 ≠ 编码比例」时做
-     * 等比适配而不是拉伸。默认 true——车机屏几乎都不是 16:9（奥迪 MIB3 是 21:9）。
+     * 等比适配而不是拉伸。
+     *
+     * 2026-12-02 改为**默认 false**：无外框安全区（saveArea==null）时置 false，
+     * 避免 OPPO Car+ 在有/无安全区之间切换时坐标系漂移。实际下发值 =
+     * `needAdapterScreen || saveArea != null`（见 buildEncoderInfo）——传 true 可显式强制开启。
+     * 历史：原默认 true（奥迪 21:9 适配），现在有 saveArea 时自动开，覆盖那个场景。
      */
-    private val needAdapterScreen: Boolean = true,
+    private val needAdapterScreen: Boolean = false,
     /**
      * 98311 的 `saveArea`（字段 4~7）：车机安全区 [宽, 高, x, y]，来自 AirPlay /info 的
      * `viewAreas[].safeArea`。厂商适配层据此算最终编码分辨率。
@@ -463,6 +468,17 @@ class CarLifeHuClient(
     @Volatile
     private var firstInitSent = false
 
+    /**
+     * 本次会话是否已因「二次 98311 被弹回旧尺寸」做过一次干净重连。
+     * 每会话只做一次——防止引擎持续拒绝时陷入「重连→又被弹回→再重连」死循环。
+     * [start] 时复位。
+     */
+    private var renegotiateTried = false
+
+    /** 正在执行会话内干净重连：cmdReader 的 finally 见此标志不回调上层「引擎断开」。 */
+    @Volatile
+    private var internalReconnecting = false
+
     /** 引擎是否已确认 98386（MD_FEATURE_CONFIG_DONE）。有序初始化要等它。 */
     @Volatile
     private var featureConfigAcked = false
@@ -592,7 +608,13 @@ class CarLifeHuClient(
         private set
 
     /** 连接并开始握手。阻塞不超过 [connectTimeoutMs] × 端口数，需在后台线程调用。 */
-    fun start(): Boolean {
+    fun start(): Boolean = start(internal = false)
+
+    /**
+     * @param internal true = 由 [cleanReconnectOnce] 发起的会话内重连，
+     *   不复位 [renegotiateTried]（否则被弹回时无限重连）。
+     */
+    private fun start(internal: Boolean): Boolean {
         if (running.get()) return true
         log("CARLIFE: 连接本机车机端口 $host …")
         for (port in PORTS) {
@@ -611,9 +633,11 @@ class CarLifeHuClient(
         cmdOut = cmd.getOutputStream()
         touchOut = sockets[CarLifeProtocol.PORT_TOUCH]?.getOutputStream()
         running.set(true)
+        measuredFpsPeak = 0.0 // 帧率防误降：每会话从零重新测
         lastFrameAt = monotonicMillis()
         // 首轮有序初始化的闸门：每条新会话都要从「98386 还没确认、首条 98311 还没发」开始。
         firstInitSent = false
+        if (!internal) renegotiateTried = false // 会话内重连不复位，防死循环
         featureConfigAcked = false
         encoderInitAckTimedOut = false
         settleReinitStarted.set(false)
@@ -932,22 +956,40 @@ class CarLifeHuClient(
 
     // ---- 握手 ----
 
+    /**
+     * 版本协商：按 [CarLifeProtocol.PROTOCOL_VERSION_LADDER] 逐级尝试
+     * （3.2 → 3.0 → 2.0 → 1.0），某档收到 65538(MD_VERSION_MATCH) 即锁定该版本。
+     *
+     * 每档发 3 次、每次等 1.2s（约 3.6s），全阶梯封顶 15s。
+     * 首选 3.2 拿 res_accuracy / 新车机宽屏分支，不回就退兼容档——
+     * 比固定 3.2 更能适配"只认老版本"的手机引擎。全程明文，无加密开销。
+     */
     private fun sendVersionNegotiation(): Boolean {
         val deadline = System.currentTimeMillis() + 15_000
-        while (running.get() && !versionMatched && System.currentTimeMillis() < deadline) {
-            send(CarLifeProtocol.HU_PROTOCOL_VERSION, CarLifeProtocol.protocolVersion())
-            var waited = 0
-            while (waited < 1500 && !versionMatched && running.get()) {
-                Thread.sleep(100)
-                waited += 100
+        for ((major, minor) in CarLifeProtocol.PROTOCOL_VERSION_LADDER) {
+            if (!running.get() || versionMatched) break
+            if (System.currentTimeMillis() >= deadline) break
+            log("CARLIFE: 版本协商尝试 ${major}.${minor}")
+            repeat(3) {
+                if (!running.get() || versionMatched) return@repeat
+                send(CarLifeProtocol.HU_PROTOCOL_VERSION, CarLifeProtocol.protocolVersion(major, minor))
+                var waited = 0
+                while (waited < 1_200 && !versionMatched && running.get()) {
+                    Thread.sleep(100)
+                    waited += 100
+                }
             }
+            if (versionMatched) {
+                log("CARLIFE: 版本匹配成功（协议 $major.$minor）")
+                return true
+            }
+            log("CARLIFE: 协议 $major.$minor 未匹配，降级下一档")
         }
         if (!versionMatched) {
-            log("CARLIFE: 15s 内未收到版本匹配，放弃本次连接")
+            log("CARLIFE: 全阶梯（3.2/3.0/2.0/1.0）15s 内均未匹配，放弃本次连接")
             stop()
             return false
         }
-        log("CARLIFE: 版本匹配成功（协议 3.0）")
         return true
     }
 
@@ -968,7 +1010,8 @@ class CarLifeHuClient(
         } finally {
             // 先判断再 stop()：主动 stop() 时 running 已 false，不能再回调上层清 HUD，
             // 否则正常会话退役也会被当成「引擎断开」，把车机导航误清。
-            val unexpected = running.get()
+            // internalReconnecting：会话内干净重连导致的读线程退出，同样不算真断链。
+            val unexpected = running.get() && !internalReconnecting
             stop()
             if (unexpected) runCatching { onEngineDisconnected() }
         }
@@ -1122,6 +1165,21 @@ class CarLifeHuClient(
                 send(CarLifeProtocol.VIDEO_ENC_START, ByteArray(0))
                 requestHigherFrameRate()
                 onEncoderConfirmed()
+                // 2026-12-02：二次 98311 被手机端 4ms 弹回旧尺寸（或 SPS 未切换）时，
+                // 做一次仅 CarLife 侧的干净重连（不断 CarPlay），让引擎重置 mInited 后重谈。
+                // 判据保守：确认尺寸≠申请 + 距发 98311 <4s + 首条已发 + 本会话没试过。
+                val justSent = lastEncInitAt > 0 && monotonicMillis() - lastEncInitAt < 4_000L
+                val bounced = videoWidth != requestedWidth || videoHeight != requestedHeight
+                if (justSent && bounced && firstInitSent && !renegotiateTried) {
+                    renegotiateTried = true
+                    internalReconnecting = true // 让读线程 finally 不误报「引擎断开」
+                    log(
+                        "CARLIFE: 二次 98311 被弹回 ${videoWidth}x$videoHeight" +
+                            "（申请 ${requestedWidth}x$requestedHeight）——执行仅 CarLife 侧干净重连",
+                    )
+                    cleanReconnectOnce()
+                    return
+                }
                 scheduleSettleReinit()
             }
 
@@ -1354,35 +1412,56 @@ class CarLifeHuClient(
         sendEncoderInit(force = true)
     }
 
+    /** 实测帧率峰值（videoReader 每 5s 更新）；0 = 还没测到。 */
+    @Volatile
+    private var measuredFpsPeak = 0.0
+
     /**
-     * 用 `VIDEO_ENCODER_FRAME_RATE_CHANGE`（98316）把引擎编码帧率拉到目标值。
+     * 帧率变更：仅在**实测确认卡死 20fps** 时才用 98316 拉升到 30，不再无条件申请 60。
      *
-     * 98311 里的 fps 字段引擎只回显不生效；真正生效的是这条。
-     *
-     * 2026-10-24 第四轮逆向**纠正**：旧结论「3..30 硬判定」是错的——字节码铁证
-     * `Recorder.changeFrameRate` 的 clamp 是 `3..60`，且 `mDestFrameInterval = 1000/fps`、
-     * `setOutputTime50(1000/fps)` 直接拿这个值做输出节拍。所以 fps=60 时
-     * `mDestFrameInterval = 16ms`，理论上能把输出节拍拉到 60fps。
-     *
-     * 本轮实验：直接发 98316 带 fps=60（不再像 0.2.9 方案 A 那样跳过），
-     * 观察 5s 窗口实测帧率是否真能冲过 20。
+     * 2026-12-02 防误降（截图需求第④条）：
+     * - 旧逻辑无条件发 98316 fps=60；但手机端 `VideoMsgHandler.changeFrameRate` 只收 3..30，
+     *   申请 60 直接被丢（连 65549 都不回）。更糟的是某些实现收到未 ACK 会补发 fps=30，
+     *   把 vivo/OPPO/小米/荣耀车联宿主从 60 踹回 30。
+     * - 新逻辑：先等一个 5s 实测窗口（videoReader 已在统计），
+     *   · 实测峰值 >23.5fps（手机已给 30/60）→ 什么都不发，绝不踹回去；
+     *   · 实测峰值在 [15, 23.5]（确认卡死 20）→ 才发 98316 fps=30（协议接受的上限）；
+     *   · 峰值 0（无帧）→ 不发，避免雪上加霜。
+     * - 只做一次，不因"未 ACK"反复补发。
      */
     private fun requestHigherFrameRate() {
-        val target = requestedFps.coerceIn(3, CarLifeProtocol.FRAME_RATE_MAX)
-        if (target <= 20) return
         Thread {
             try {
-                Thread.sleep(800)
+                // 等 videoReader 攒够一个完整 5s 窗口再决策
+                Thread.sleep(5_500)
                 if (!running.get()) return@Thread
+                val peak = measuredFpsPeak
+                if (peak <= 0.0) {
+                    log("CARLIFE: [帧率防误降] 暂无实测帧（peak=0），不申请变更")
+                    return@Thread
+                }
+                if (peak > 23.5) {
+                    log("CARLIFE: [帧率防误降] 实测峰值 %.1ffps（>23.5，手机已给 30/60 档）——不申请，避免踹回".format(peak))
+                    return@Thread
+                }
+                if (peak < 15.0) {
+                    log("CARLIFE: [帧率防误降] 实测峰值 %.1ffps（<15，非典型 20fps 卡死）——不申请".format(peak))
+                    return@Thread
+                }
+                // 确认卡死 20fps：申请 30（协议接受的上限，不发注定被丢的 60）
+                val target = 30
+                log("CARLIFE: [帧率防误降] 实测峰值 %.1ffps（确认卡死 20 档）——申请 98316 fps=$target".format(peak))
                 for (id in probeIds) {
-                    log("CARLIFE: → 帧率变更 id=$id fps=$target（上限 ${CarLifeProtocol.FRAME_RATE_MAX}）")
+                    if (!running.get()) return@Thread
                     send(id, CarLifeProtocol.videoFrameRate(target))
                     Thread.sleep(1_200)
-                    if (!running.get()) return@Thread
                 }
             } catch (_: InterruptedException) {
             }
-        }.apply { isDaemon = true }.start()
+        }.apply {
+            isDaemon = true
+            name = "carlife-fps-guard"
+        }.start()
     }
 
     // ---- 视频接收 ----
@@ -1444,9 +1523,11 @@ class CarLifeHuClient(
                 val now = android.os.SystemClock.uptimeMillis()
                 if (now - windowStart >= 5_000) {
                     val fps = windowFrames * 1000.0 / (now - windowStart)
+                    // 帧率防误降：记峰值（VFR 静止窗口低不算证据，峰值才代表档位）
+                    if (fps > measuredFpsPeak) measuredFpsPeak = fps
                     log(
-                        "CARLIFE: 实测帧率 %.1ffps（5s 内 %d 帧，声明 $requestedFps）"
-                            .format(fps, windowFrames),
+                        "CARLIFE: 实测帧率 %.1ffps（5s 内 %d 帧，声明 $requestedFps，峰值 %.1f）"
+                            .format(fps, windowFrames, measuredFpsPeak),
                     )
                     windowStart = now
                     windowFrames = 0
@@ -1970,7 +2051,12 @@ class CarLifeHuClient(
             requestedWidth,
             requestedHeight,
             videoFps,
-            needAdapterScreen = needAdapterScreen,
+            // 2026-12-02：needAdapterScreen 按 saveArea 有无动态决定。
+            // 无外框安全区（saveArea==null）时置 false：让引擎按原始坐标系编码，
+            // 避免 OPPO Car+ 在有/无安全区之间切换时坐标系漂移。
+            // 构造参数 needAdapterScreen 保留为「显式覆盖」：true 且无 saveArea 时不强制关，
+            // 只有默认（false）场景才自动跟随 saveArea。
+            needAdapterScreen = needAdapterScreen || saveArea != null,
             saveArea = saveArea,
             drawUIOutsideSafeArea = drawUIOutsideSafeArea,
         )
@@ -2446,7 +2532,58 @@ class CarLifeHuClient(
         return Triple(width, height, if (fps > 0) fps else 30)
     }
 
+    /**
+     * 仅 CarLife 侧干净重连一次（2026-12-02）：stop() 走优雅 FIN 让引擎清 mInited，
+     * 短暂等待后 start() 重走握手 + 98386 + 98311。不碰 CarPlay 链路——
+     * 本方法只操作本对象持有的 CarLife socket，上层会话完全不受影响。
+     *
+     * 必须异步：调用点在 cmdReader（读线程）里，同步 stop 会关掉自己的输入流。
+     * [renegotiateTried] 在调用前置 true，重连成功后 [start] 会复位它——
+     * 但因为是同一会话的第二次 start，这里靠「只调用一次」的调用点保证不死循环。
+     */
+    private fun cleanReconnectOnce() {
+        Thread {
+            try {
+                stop() // 优雅 FIN（closeAll 内 shutdownOutput）
+                Thread.sleep(400)
+                if (start(internal = true)) {
+                    internalReconnecting = false // 新读线程已接管，恢复正常断链判定
+                    log("CARLIFE: 干净重连完成——已重走握手并按申请尺寸重新协商")
+                } else {
+                    internalReconnecting = false
+                    log("CARLIFE: 干净重连失败——引擎未接受，保持现状不再重试")
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                internalReconnecting = false
+            }
+        }.apply {
+            isDaemon = true
+            name = "carlife-clean-reconnect"
+        }.start()
+    }
+
+    /**
+     * 关闭所有通道。2026-12-02 起走**优雅 FIN 半关闭**：
+     * 先对 CMD socket `shutdownOutput()` 发 TCP FIN，让手机引擎收到 EOF 后干净清理
+     * 编码器状态（mInited），再短暂等待、最后逐个 close。
+     *
+     * 为什么不能直接 close：直接 RST 会让引擎以为链路异常，重连后第二次 98311
+     * 可能被弹回旧尺寸 / SPS 未切换，车机侧就卡在旧画面。FIN 让引擎走正常退役路径。
+     * 等待窗口只给 150ms——读线程 cmdReader 收到对端 EOF 会自然退出，不依赖这里。
+     */
     private fun closeAll() {
+        // 先找 CMD socket（我们连 7240）发 FIN；sockets 的 key 是端口号 Int
+        val cmdSocket = sockets[CarLifeProtocol.PORT_CMD]
+        if (cmdSocket != null) {
+            runCatching { cmdSocket.shutdownOutput() }
+            // 等对端处理 EOF 并回 FIN；读线程也在这一段自然收尾。
+            try {
+                Thread.sleep(150)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         for ((_, socket) in sockets) runCatching { socket.close() }
         sockets.clear()
         cmdOut = null
