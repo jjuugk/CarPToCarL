@@ -110,16 +110,13 @@ class CarLifeHuClient(
     private val onVoiceSession: (active: Boolean) -> Unit = {},
     private val connectTimeoutMs: Int = 3_000,
     /**
-     * 向 CarLife 引擎申请的编码帧率（98311 的 fps 字段 + 98316 帧率变更）。
+     * 向 CarLife 引擎申请的编码帧率（98311 的 fps 字段）。
      *
-     * 0.2.9 方案 A：引擎的编码器按此值配（申请 30 就只给约 20~30 帧），想跟手就拉到 60。
-     * 引擎确认时会回它自己实际跑的值（见 MD_VIDEO_ENC_INIT）。
-     *
-     * 0.2.10 实验：字节码实证引擎 `Recorder.changeFrameRate` 上限是 60（非旧结论 30），
-     * 所以 [requestHigherFrameRate] 会**直接发 98316 带 fps=60**（不再跳过），
-     * 验证 `setOutputTime50(1000/fps)` 能否把输出节拍从 50ms 拉到 16ms。
+     * 实际值由上层 [CarLifeHijack] 传入（默认 30）；这里的 30 只是构造兜底。
+     * 引擎确认时回它自己实际跑的值（见 MD_VIDEO_ENC_INIT），申请值只是「想要的档位」——
+     * 2026-12-02 实车证实真实帧率由手机端虚拟屏档位决定，申请 60 不会生效。
      */
-    private val requestedFps: Int = 20,
+    private val requestedFps: Int = 30,
     /**
      * 98386 特征配置里的 CONNECT_TYPE **初始值**。默认 5 = Wi-Fi 局域网。
      *
