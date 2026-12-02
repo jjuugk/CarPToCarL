@@ -47,16 +47,15 @@ internal object CarLifeProtocol {
     const val HU_VIDEO_ENC_RESET = 98315
 
     /**
-     * 帧率变更命令候选 id。
+     * 帧率变更命令候选 id（98316 `VIDEO_ENCODER_FRAME_RATE_CHANGE`）。
      *
-     * 字节码铁证（2026-10-24 第四轮逆向）：`Recorder.changeFrameRate` 的范围判定是
-     * `clamp(frame, 3, 60)`（const/16 #3 / const/16 #60），**不是旧结论的 3~30**。
-     * 所以这里把上限修正为 60——98316 直接发 60 是合法且会被引擎采纳的。
+     * 注意两层判定不同（2026-12-02 反编译 8.9.5 实证）：
+     * - `VideoMsgHandler.changeFrameRate`（98316 入口）只接受 **3~30**，发 60 直接丢弃；
+     * - `Recorder.changeFrameRate`（内部）才是 3~60。
+     * 所以车机端申请帧率的上限是 30；60 档只能靠手机车联设置的开关，不靠协议申请。
      */
     val FRAME_RATE_PROBE_IDS = intArrayOf(HU_VIDEO_FRAME_RATE)
 
-    /** 手机端引擎的硬上限（字节码实证 `Recorder.changeFrameRate` 判 3..60）。 */
-    const val FRAME_RATE_MAX = 60
     const val MD_VIDEO_ENC_INIT = 65544
     const val VIDEO_ENC_DONE = 65551
     const val HU_FEATURE_CONFIG = 98386
@@ -463,11 +462,12 @@ internal object CarLifeProtocol {
     /**
      * 车机设备信息（98307 HU_INFO）。字段号必须与官方车机版 `CarlifeDeviceInfoProto` 一致：
      * 1 os, 2 board, 3 bootloader, 4 brand, 5 cpuAbi, 6 cpuAbi2, 7 device, 8 display,
-     * 13 manufacturer, 14 model, 19 release, 20 sdk, 21 sdkInt, 23 btaddress, 24 carlifeversion。
+     * 13 manufacturer, 14 model, 19 release, 20 sdk, 21 sdkInt, 23 btaddress。
      *
      * 早期按猜测把字符串写进 sdkInt 等整型位，对端 protobuf 解析抛异常后静默断链。
-     * 2026-12-02 补齐 13/14/19/20/21/23/24：手机端 `CarlifeDeviceInfoManager` 会读这些字段
+     * 2026-12-02 补齐 13/14/19/20/21/23：手机端 `CarlifeDeviceInfoManager` 会读这些字段
      * 做品牌适配与认证信息记录，缺字段时走默认分支，可能影响 OPPO/vivo/小米/荣耀宿主适配。
+     * 只补官方 proto 明确定义的字段——字段 24 未查到 wire type，不臆造（写错类型会整包解析失败）。
      */
     fun deviceInfo(
         display: String = "1280x720",
@@ -487,9 +487,8 @@ internal object CarLifeProtocol {
             pbString(19, "12") +
             pbString(20, "31") +
             pbVarint(21, 31) +
-            // 23 btaddress / 24 carlifeversion：认证记录用，空串即可
-            pbString(23, "") +
-            pbString(24, "3.2")
+            // 23 btaddress：认证记录用，空串即可
+            pbString(23, "")
 
     /**
      * 每多少个 P 帧插一个 I 帧。

@@ -161,14 +161,14 @@ class CarLifeHuClient(
     private val initialHeight: Int = 720,
     /**
      * 98311 的 `needAdapterScreen`（字段 9）：请引擎在「车机画面比例 ≠ 编码比例」时做
-     * 等比适配而不是拉伸。
+     * 等比适配而不是拉伸。默认 true——车机屏几乎都不是 16:9（奥迪 MIB3 是 21:9）。
      *
-     * 2026-12-02 改为**默认 false**：无外框安全区（saveArea==null）时置 false，
-     * 避免 OPPO Car+ 在有/无安全区之间切换时坐标系漂移。实际下发值 =
-     * `needAdapterScreen || saveArea != null`（见 buildEncoderInfo）——传 true 可显式强制开启。
-     * 历史：原默认 true（奥迪 21:9 适配），现在有 saveArea 时自动开，覆盖那个场景。
+     * 2026-12-02 曾试改默认 false（截图说"无外框安全区时 false 防 OPPO 坐标漂移"），
+     * 但本项目 saveArea 构造后恒为 null（没有任何赋值路径），改成 false 等于所有车机
+     * 都关掉等比适配，会让 21:9 车机画面拉伸——这是功能退化，故回滚为 true。
+     * 若将来 saveArea 真正接通（/info 的 safeArea），再按有无安全区动态决定。
      */
-    private val needAdapterScreen: Boolean = false,
+    private val needAdapterScreen: Boolean = true,
     /**
      * 98311 的 `saveArea`（字段 4~7）：车机安全区 [宽, 高, x, y]，来自 AirPlay /info 的
      * `viewAreas[].safeArea`。厂商适配层据此算最终编码分辨率。
@@ -479,6 +479,16 @@ class CarLifeHuClient(
     @Volatile
     private var internalReconnecting = false
 
+    /**
+     * 二次 98311（settleReinit）是否已发出。只有它之后的 65544 回显才可能是
+     * 「被弹回旧尺寸」——首条 98311 后引擎按白名单降档是正常行为，不能误判。
+     */
+    @Volatile
+    private var settleReinitSent = false
+
+    /** closeAll 的重入保护：cmdReader finally 与 cleanReconnect 可能同时调 stop。 */
+    private val closeGuard = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** 引擎是否已确认 98386（MD_FEATURE_CONFIG_DONE）。有序初始化要等它。 */
     @Volatile
     private var featureConfigAcked = false
@@ -637,6 +647,8 @@ class CarLifeHuClient(
         lastFrameAt = monotonicMillis()
         // 首轮有序初始化的闸门：每条新会话都要从「98386 还没确认、首条 98311 还没发」开始。
         firstInitSent = false
+        settleReinitSent = false
+        closeGuard.set(false)
         if (!internal) renegotiateTried = false // 会话内重连不复位，防死循环
         featureConfigAcked = false
         encoderInitAckTimedOut = false
@@ -1165,12 +1177,12 @@ class CarLifeHuClient(
                 send(CarLifeProtocol.VIDEO_ENC_START, ByteArray(0))
                 requestHigherFrameRate()
                 onEncoderConfirmed()
-                // 2026-12-02：二次 98311 被手机端 4ms 弹回旧尺寸（或 SPS 未切换）时，
-                // 做一次仅 CarLife 侧的干净重连（不断 CarPlay），让引擎重置 mInited 后重谈。
-                // 判据保守：确认尺寸≠申请 + 距发 98311 <4s + 首条已发 + 本会话没试过。
-                val justSent = lastEncInitAt > 0 && monotonicMillis() - lastEncInitAt < 4_000L
+                // 2026-12-02：仅当**二次 98311**（settleReinit）后被引擎快速弹回旧尺寸时，
+                // 才做一次仅 CarLife 侧的干净重连。首条 98311 的白名单降档是正常行为
+                // （实测 108ms 就回 1280×720），绝不能误判成弹回——否则每次连接都白重连一次。
+                val justSent = lastEncInitAt > 0 && monotonicMillis() - lastEncInitAt < 1_000L
                 val bounced = videoWidth != requestedWidth || videoHeight != requestedHeight
-                if (justSent && bounced && firstInitSent && !renegotiateTried) {
+                if (settleReinitSent && justSent && bounced && !renegotiateTried) {
                     renegotiateTried = true
                     internalReconnecting = true // 让读线程 finally 不误报「引擎断开」
                     log(
@@ -1969,6 +1981,7 @@ class CarLifeHuClient(
                 if (!running.get()) return@Thread
                 if (!featureConfigAcked) encoderInitAckTimedOut = true
                 log("CARLIFE: 二次初始化下发 98311 ${requestedWidth}x$requestedHeight@$videoFps${if (!featureConfigAcked) "（98386 未确认，超时逃生）" else "（等引擎回 65544）"}")
+                settleReinitSent = true // 之后的 65544 才参与「弹回旧尺寸」判定
                 sendEncoderInit(force = true)
             } catch (_: InterruptedException) {
             }
@@ -2051,12 +2064,7 @@ class CarLifeHuClient(
             requestedWidth,
             requestedHeight,
             videoFps,
-            // 2026-12-02：needAdapterScreen 按 saveArea 有无动态决定。
-            // 无外框安全区（saveArea==null）时置 false：让引擎按原始坐标系编码，
-            // 避免 OPPO Car+ 在有/无安全区之间切换时坐标系漂移。
-            // 构造参数 needAdapterScreen 保留为「显式覆盖」：true 且无 saveArea 时不强制关，
-            // 只有默认（false）场景才自动跟随 saveArea。
-            needAdapterScreen = needAdapterScreen || saveArea != null,
+            needAdapterScreen = needAdapterScreen,
             saveArea = saveArea,
             drawUIOutsideSafeArea = drawUIOutsideSafeArea,
         )
@@ -2538,8 +2546,8 @@ class CarLifeHuClient(
      * 本方法只操作本对象持有的 CarLife socket，上层会话完全不受影响。
      *
      * 必须异步：调用点在 cmdReader（读线程）里，同步 stop 会关掉自己的输入流。
-     * [renegotiateTried] 在调用前置 true，重连成功后 [start] 会复位它——
-     * 但因为是同一会话的第二次 start，这里靠「只调用一次」的调用点保证不死循环。
+     * [renegotiateTried] 在调用前置 true，重连用 [start] 的 internal=true 路径**不复位**它，
+     * 所以同一会话绝不会二次重连（防死循环）。只有真正的新会话（外部调 start()）才复位。
      */
     private fun cleanReconnectOnce() {
         Thread {
@@ -2573,6 +2581,9 @@ class CarLifeHuClient(
      * 等待窗口只给 150ms——读线程 cmdReader 收到对端 EOF 会自然退出，不依赖这里。
      */
     private fun closeAll() {
+        // 重入保护：cmdReader finally 与 cleanReconnect 后台线程可能同时进来，
+        // 第二次必须跳过（否则会把刚重建的新 socket 又关掉）。
+        if (!closeGuard.compareAndSet(false, true)) return
         // 先找 CMD socket（我们连 7240）发 FIN；sockets 的 key 是端口号 Int
         val cmdSocket = sockets[CarLifeProtocol.PORT_CMD]
         if (cmdSocket != null) {
