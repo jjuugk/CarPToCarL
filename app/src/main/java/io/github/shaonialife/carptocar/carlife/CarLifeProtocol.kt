@@ -412,13 +412,26 @@ internal object CarLifeProtocol {
     fun themeChange(mode: Int): ByteArray = pbVarint(1, mode)
 
     /**
-     * 协议版本 **3.0**，不是 4.0。
+     * 协议版本 **3.2**（2026-12-02 起），不是 4.0。
      *
-     * MD 端 `updateVehicleVersion()`：`major==4` 或 `(3,2)` 会置「新车机版本」，
-     * 从而走 RSA/AES 加密鉴权且永不下发 65611，会话静默挂死；而手机支持列表是
-     * {1.0, 2.0, 3.0, 4.0}，发 3.0 既 match=1 又走老版明文路径。
+     * bytecode 实证（com.baidu.carlife 8.9.5 `CarlifeProtocolVersionInfoManager.updateVehicleVersion`）：
+     * ```
+     * major == 4        → setVehicleSDK(true) + setNewVehicleVersion(true)
+     * major == 3 && minor == 2 → setNewVehicleVersion(true)   ← 只置这个，不碰 VehicleSDK
+     * 其它              → 什么都不置
+     * ```
+     * 两个标志作用不同：
+     * - `NewVehicleVersion=true` → `MediaFormatUtils` 上报 `res_accuracy=true`
+     *   （高精度分辨率直通），`CarlifeScreenUtil` 走「新车机」宽屏适配分支；
+     * - `VehicleSDK=true` → 强制 RSA/AES SDK 鉴权、永不下发 65611，会话静默挂死。
+     *
+     * 所以发 3.2 正是用户要的平衡点：**拿到 3.2 的分辨率解锁，又不触发 4.0 的强制鉴权**，
+     * `CONTENT_ENCRYPTION=0` 明文路径照走、零额外耗电。手机支持列表含 3.2，match=1。
+     *
+     * 历史：原报 3.0（major=3,minor=0），两个标志都不置，res_accuracy 恒 false。
+     * 旧注释把 "(3,2) 会走加密鉴权" 写错了——那只是 NewVehicleVersion，不是 VehicleSDK。
      */
-    fun protocolVersion(): ByteArray = pbVarint(1, 3) + pbVarint(2, 0)
+    fun protocolVersion(): ByteArray = pbVarint(1, 3) + pbVarint(2, 2)
 
     fun statisticsInfo(): ByteArray =
         pbString(1, "12345678") + // cuid
