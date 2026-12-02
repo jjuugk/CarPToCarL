@@ -21,7 +21,7 @@ plugins {
  * 下面那段 `require` 就是这条规则的执行者：撞号时**构建立刻失败**，而不是等到
  * 发完版才发现号码犯忌。
  */
-val appVersionName = "1.3.2"
+val appVersionName = "1.3.3"
 require(!appVersionName.replace(".", "").contains("44")) {
     // 前面留一段 ASCII 前缀：Gradle 控制台按 GBK 输出时中文会成乱码，前缀至少能被人认出来。
     "[version] $appVersionName contains repeated 4 (44/444/4.4/4.44) —— " +
@@ -90,6 +90,15 @@ android {
             // 代价：debug 包是「另一个应用」，权限（通知使用权、所有文件访问、电池不优化、
             // 蓝牙授权）需要在它自己身上重新授予；两个包同时运行会抢同一个车机，
             // 联调时先把另一个停掉。
+            //
+            // 2026-12-02：debug 也沿用 release 的 R8 规则（只裁剪不混淆），
+            // 包体从 15MB 降到约 3.7MB。保留 debuggable + 独立包名，装车对比不覆盖正式包。
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             resValue("string", "app_name", "CarPToCarL Dev")
