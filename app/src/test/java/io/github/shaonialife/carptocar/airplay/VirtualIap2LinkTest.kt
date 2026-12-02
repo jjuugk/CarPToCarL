@@ -2,6 +2,7 @@ package io.github.shaonialife.carptocar.airplay
 
 import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
+import io.github.shaonialife.carptocar.iap2.ArtworkDedupe
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.iap2.Iap2ArtworkSupport
@@ -14,6 +15,7 @@ import io.github.shaonialife.carptocar.iap2.NowPlayingFireAndForgetOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -78,6 +80,8 @@ class VirtualIap2LinkTest {
         var nowPlaying: CarPlayNowPlaying? = null
         var nowPlayingOverride: CarPlayNowPlaying? = null
         var artwork: Map<Int, ByteArray> = emptyMap()
+        var musicArtwork: ArtworkDedupe? = null
+        var musicArtworkBytes: ByteArray? = null
         /** 宿主侧收到的 CANCEL 通知（经 D1 锁外队列派发）。 */
         val cancelledArtworkIds = java.util.Collections.synchronizedList(ArrayList<Int>())
         val link =
@@ -97,13 +101,20 @@ class VirtualIap2LinkTest {
                 // 关闭节拍线程：测试内确定性驱动（无重传干扰）
                 alive = { false },
                 nowMillis = { clock },
-                nowPlayingProvider = { nowPlaying },
-                artworkProvider = { artwork[it] },
+                nowPlayingProvider = {
+                    val state = musicArtwork
+                    val np = nowPlaying
+                    if (state == null) np else np?.copy(artworkId = state.offer(musicArtworkBytes))
+                },
+                artworkProvider = { musicArtwork?.bytesFor(it) ?: artwork[it] },
                 nowPlayingOverride = { nowPlayingOverride },
                 controlChannelEnabled = { controlChannelEnabled },
                 deviceUuidProvider = deviceUuid?.let { fixed -> { fixed } },
             ).also { link ->
-                link.onArtworkCancelled = { id -> cancelledArtworkIds += id }
+                link.onArtworkCancelled = { id ->
+                    cancelledArtworkIds += id
+                    if (musicArtwork?.cancel(id) == ArtworkDedupe.Cancellation.RETRY) link.pushNowPlaying()
+                }
             }
         var clock = 0L
         var now = 1L
@@ -144,6 +155,17 @@ class VirtualIap2LinkTest {
             linkToCar()
         }
 
+        /** Drive the pacer and deliver the peer's ACKs without advancing either transfer timeout. */
+        fun flushWire() {
+            tick()
+            repeat(64) {
+                linkToCar()
+                carToLink()
+                if (controlSent.isEmpty()) return
+            }
+            error("Peer exchange did not settle: ${snapshotLogs().takeLast(16)}")
+        }
+
         fun exchangeUntilNormal(rounds: Int = 8) {
             repeat(rounds) {
                 exchange()
@@ -165,6 +187,9 @@ class VirtualIap2LinkTest {
             while (rounds++ < maxRounds && allControl.size != last) {
                 last = allControl.size
                 exchange()
+                // exchange 的末尾可能刚让车机收到第一批；先交付它新生成的 ACK，
+                // 再判断出站是否静止，否则会把「下一批还在等 ACK」误判成收敛。
+                carToLink()
             }
         }
 
@@ -181,8 +206,8 @@ class VirtualIap2LinkTest {
         }
 
         /** 车机→手机：在文件传输会话上送一条数据报（START / SUCCESS / CANCEL）。 */
-        fun carSendsFileTransfer(datagram: ByteArray) {
-            assertTrue(car.sendOnSession(datagram, Iap2LinkEngine.SESSION_FILE_TRANSFER, now))
+        fun carSendsFileTransfer(vararg datagrams: ByteArray) {
+            datagrams.forEach { assertTrue(car.sendOnSession(it, Iap2LinkEngine.SESSION_FILE_TRANSFER, now)) }
             exchange()
         }
 
@@ -206,6 +231,22 @@ class VirtualIap2LinkTest {
                 }
             }
             return out
+        }
+
+        fun artworkSetupIds(): List<Int> =
+            fileTransferPayloads()
+                .filter { it[1] == Iap2ArtworkTransfer.CMD_SETUP.toByte() }
+                .map { it[0].toInt() and 0xFF }
+
+        fun lastNowPlayingArtworkId(): Int? {
+            val media =
+                controlFrames().asReversed().asSequence()
+                    .filter { (_, id) -> id == 0x5001 }
+                    .mapNotNull { (raw, _) ->
+                        Iap2Csm.parseParams(raw.copyOfRange(6, raw.size)).firstOrNull { it.id == 0 }
+                    }.first()
+            return Iap2Csm.parseParams(media.value)
+                .firstOrNull { it.id == 0x001A }?.value?.single()?.toInt()?.and(0xFF)
         }
 
         /** 控制通道出站 →（链路帧拆分）→ 完整 CSM 帧字节与其消息号。
@@ -629,6 +670,7 @@ class VirtualIap2LinkTest {
         h.exchangeUntilNormal()
         h.carSends(0x1D01, Iap2Csm.string(0, "MuteCar") + Iap2Csm.string(1, "MuteMfr"))
         h.carSends(0xAA01, Iap2Csm.param(0, ByteArray(642)))
+        assertTrue("认证前不得应答通话订阅", h.carSends(0x4154).isEmpty())
         val before = h.controlFrames().size
         // 三档都不应答：每次越过该档的静默窗口再驱动节拍
         repeat(3) {
@@ -639,6 +681,7 @@ class VirtualIap2LinkTest {
         assertEquals(listOf(20, 32, 16), h.challengeLengths())
         val emitted = h.controlFrames().drop(before).map { it.second }
         assertTrue("挑战全部无应答也要跳过校验发 0xAA05 和问候：frames=$emitted", emitted.containsAll(listOf(0xAA05, 0x4E0C, 0x4E09)))
+        assertEquals("跳过校验也必须在 AA05 和问候后补办早到的订阅", 0x4155, emitted.last())
         assertTrue(h.link.controlSessionReady)
     }
 
@@ -1180,6 +1223,59 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun musicArtworkRetriesStayBoundedAcrossIdsAndPeriodicLyrics() {
+        Iap2ArtworkSupport.reset()
+        val h = Harness()
+        try {
+            var id = 10
+            val original = byteArrayOf(1, 2, 3)
+            h.musicArtwork = ArtworkDedupe { ++id }
+            h.musicArtworkBytes = original
+            h.nowPlaying = song("街道上人来人往 我手心里的空荡")
+            h.readyForSubscriptions()
+            h.carSends(0x5000)
+            h.flushWire()
+            assertEquals(11, h.lastNowPlayingArtworkId())
+
+            // 网易云逐行改 title，播放器还可以为同一张图交回新图对象。
+            for (attempt in 11..13) {
+                h.carSendsFileTransfer(byteArrayOf(attempt.toByte(), Iap2ArtworkTransfer.CMD_START.toByte()))
+                h.musicArtworkBytes = original.copyOf()
+                h.nowPlaying = song("以后会有 谁会前来造访 $attempt")
+                h.carSendsFileTransfer(byteArrayOf(attempt.toByte(), Iap2ArtworkTransfer.CMD_CANCEL.toByte()))
+                h.flushWire()
+                if (attempt < 13) {
+                    assertEquals(h.snapshotLogs().takeLast(16).joinToString("\n"), attempt + 1, h.lastNowPlayingArtworkId())
+                }
+            }
+            assertEquals(listOf(11, 12, 13), h.cancelledArtworkIds)
+
+            repeat(6) { poll ->
+                h.musicArtworkBytes = if (poll == 0) null else original.copyOf()
+                h.nowPlaying = song("歌词 $poll")
+                h.clock += VirtualIap2Link.NOW_PLAYING_POLL_MILLIS
+                h.flushWire()
+                assertNull("周期补推不能给预算用完的图片重新分配编号", h.lastNowPlayingArtworkId())
+                assertEquals("歌词 $poll", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+            }
+            assertEquals(listOf(11, 12, 13), h.artworkSetupIds())
+
+            h.musicArtworkBytes = byteArrayOf(4, 5, 6)
+            h.nowPlaying = song("真换歌")
+            h.clock += VirtualIap2Link.NOW_PLAYING_POLL_MILLIS
+            h.flushWire()
+            assertEquals(14, h.lastNowPlayingArtworkId())
+            h.carSendsFileTransfer(byteArrayOf(14, Iap2ArtworkTransfer.CMD_CANCEL.toByte()))
+            h.flushWire()
+            assertEquals("新图片有自己的重试额度", 15, h.lastNowPlayingArtworkId())
+            assertEquals(listOf(11, 12, 13, 14, 15), h.artworkSetupIds())
+        } finally {
+            h.link.close()
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
     fun appleOidCertifiedChallengeLengthSurvivesLinkInterruptAndHealsStaleHardReject() {
         val identity = "OidCar OidModel tunnel"
         MfiLengthMemory.forget(null, identity)
@@ -1538,6 +1634,55 @@ class VirtualIap2LinkTest {
     }
 
     @Test
+    fun v2LateCancelAfterSuccessPreservesFinishedIdAndDoesNotStopNextPump() {
+        Iap2ArtworkSupport.reset()
+        ArtworkProtocolOption.setEnabledForTest(true)
+        val h = Harness()
+        try {
+            val nextBytes = ByteArray(4_000) { (it % 251).toByte() }
+            h.artwork = mapOf(61 to byteArrayOf(1), 62 to nextBytes)
+            h.nowPlaying = song("车机已有缓存").copy(artworkId = 61)
+            h.readyForSubscriptions()
+            h.carSends(0x5000)
+            h.exchange()
+            val success = byteArrayOf(61, Iap2ArtworkTransfer.CMD_SUCCESS.toByte())
+            val lateCancel = byteArrayOf(61, Iap2ArtworkTransfer.CMD_CANCEL.toByte())
+            h.carSendsFileTransfer(success, lateCancel)
+            assertTrue("v2 仍须完成 FT_SUCCESS 握手", h.fileTransferPayloads().any { it.contentEquals(success) })
+            assertTrue(h.link.pushNowPlaying())
+            h.tick()
+            h.exchange()
+            assertEquals(61, h.lastNowPlayingArtworkId())
+            assertEquals(listOf(61), h.artworkSetupIds())
+
+            h.nowPlaying = song("下一张封面").copy(artworkId = 62)
+            assertTrue(h.link.pushNowPlaying())
+            h.tick()
+            h.exchange()
+            assertEquals(listOf(61, 62), h.artworkSetupIds())
+            // 车机把两帧一起送来，上一张的 CANCEL 到达前新泵没有机会先把图发完。
+            h.carSendsFileTransfer(byteArrayOf(62, Iap2ArtworkTransfer.CMD_START.toByte()), lateCancel)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            var received: List<Byte>
+            do {
+                h.flushWire()
+                received =
+                    h.fileTransferPayloads()
+                        .filter { it[0] == 62.toByte() && it[1] != Iap2ArtworkTransfer.CMD_SETUP.toByte() }
+                        .flatMap { it.drop(2) }
+                if (received.size >= nextBytes.size) break
+                Thread.sleep(5)
+            } while (System.nanoTime() < deadline)
+            assertEquals(nextBytes.toList(), received)
+            assertTrue("已成功的旧 id 不应通知宿主重试", h.cancelledArtworkIds.isEmpty())
+        } finally {
+            h.link.close()
+            ArtworkProtocolOption.setEnabledForTest(false)
+            Iap2ArtworkSupport.reset()
+        }
+    }
+
+    @Test
     fun switchingArtworkDropsPreviouslyQueuedChunksBeforeCancel() {
         Iap2ArtworkSupport.reset()
         try {
@@ -1611,7 +1756,9 @@ class VirtualIap2LinkTest {
             h.settle()
 
             h.clock += VirtualIap2Link.ARTWORK_IDLE_TIMEOUT_MILLIS
-            h.tick()
+            // 在节拍判超时前收到迟到的 CANCEL，不能把超时误当成可重试的主动拒绝。
+            h.carSendsFileTransfer(byteArrayOf(31, Iap2ArtworkTransfer.CMD_CANCEL.toByte()))
+            assertTrue(h.cancelledArtworkIds.isEmpty())
             assertTrue("空闲超时只作废当前 id", h.logs.any { "封面 id=31 失败" in it })
             assertFalse("不得再全局关掉封面", Iap2ArtworkSupport.unsupported)
 
