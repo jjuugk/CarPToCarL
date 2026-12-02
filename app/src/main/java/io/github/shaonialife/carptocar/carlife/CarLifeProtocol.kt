@@ -238,26 +238,129 @@ internal object CarLifeProtocol {
     //   `KEYCODE_VR_START = 0x21`（起语音识别）· `KEYCODE_VR_STOP = 0x22`（停语音识别）
     const val TOUCH_CAR_HARD_KEY_CODE = 425992 // 0x00068008
 
+    /**
+     * 车机硬键 keycode —— 与官方《接入详细指南》表 10.6-1（印刷页 130~134）逐项对齐。
+     *
+     * 该表定义 0x01~0x31 共 49 个键，其中 7 个标「已废弃」（0x04/08/0A/0C/0D/11/12），
+     * 有效 42 个。本项目已实现 10 个（媒体/语音/旋钮/返回），本次把其余 32 个按官方
+     * 名称补齐常量；**只补定义，不接路由**——是否下发由车机实际有哪些物理键决定，
+     * 避免像 1.2.42 那样把切歌塞进硬键通道导致方向盘方控整体失灵（见 MediaKeyRoute）。
+     *
+     * 注意 0x06/0x07：PDF 名义是 Selector_Next/Previous（切换焦点），但 CarLife+ 8.8.5
+     * 反编译证实引擎实际把它当旋钮顺/逆时针（内部键 300/301）。保留实证命名。
+     */
     object HardKey {
-        /** 上一曲。 */
+        // ---- 系统/界面跳转（场景：车机）----
+        /** PDF KEYCODE_Home：相当于点击手机 Home 键。 */
+        const val HOME = 0x01
+
+        /** PDF KEYCODE_Phone_Call：用 CarLife 应用拨打/接听电话（车机、方向盘）。 */
+        const val PHONE_CALL = 0x02
+
+        /** PDF KEYCODE_Phone_End：用 CarLife 应用挂断电话（车机、方向盘）。 */
+        const val PHONE_END = 0x03
+
+        // 0x04 KEYCODE_Phone_End_Mute（挂断并静音多媒体）—— PDF 标注「已废弃」
+        /** PDF KEYCODE_HFP：切换免提电话与移动设备电话（车机）。 */
+        const val HFP = 0x05
+
+        /** PDF KEYCODE_Media：切到多媒体界面（车机）。 */
+        const val MEDIA = 0x09
+
+        // 0x0A KEYCODE_Radio —— PDF 标注「已废弃」
+        /** PDF KEYCODE_Navi：切到导航界面（车机）。 */
+        const val NAVI = 0x0B
+
+        // 0x0C KEYCODE_SRC / 0x0D KEYCODE_Mode —— PDF 标注「已废弃」
+
+        /** PDF KEYCODE_Back：返回到 CarLife 应用上一个界面（车机）。已实现。 */
+        const val KNOB_BACK = 0x0E
+
+        /** 上一曲（PDF KEYCODE_Seek_Sub）。已实现。 */
         const val SEEK_SUB = 0x0F
 
-        /** 下一曲。 */
+        /** 下一曲（PDF KEYCODE_Seek_Add）。已实现。 */
         const val SEEK_ADD = 0x10
 
-        /** 开始/恢复音乐播放（幂等，对应 `startMusic(false)`）。 */
+        // 0x11 KEYCODE_Volume_Sub / 0x12 KEYCODE_Volume_Add —— PDF 标注「已废弃」
+
+        /** PDF KEYCODE_Mute：电话过程中静音（车机，用于 mute 电话）。 */
+        const val MUTE = 0x13
+
+        /** PDF KEYCODE_OK：选择焦点后按下确认（车机）。已实现（旋钮按下 = KNOB_OK）。 */
+        const val OK = 0x14
+
+        /** 旋钮按下确认（= [OK] / PDF KEYCODE_OK）。已实现。 */
+        const val KNOB_OK = 0x14
+
+        // ---- 焦点移动（场景：旋钮；PDF 10.6.1.2.1 地图拖动模式）----
+        // 这批正是 2026-11-28 撤销的「旋钮焦点模式」所用键（备份分支 backup/knob-focus-1.2.90）。
+        // 只补定义供对照，不要盲目重接——当时未跑通。
+        /** PDF KEYCODE_Move_Left：焦点区域左移（旋钮）。 */
+        const val MOVE_LEFT = 0x15
+
+        /** PDF KEYCODE_Move_Right：焦点区域右移（旋钮）。 */
+        const val MOVE_RIGHT = 0x16
+
+        /** PDF KEYCODE_Move_Up：焦点区域上移（旋钮）。 */
+        const val MOVE_UP = 0x17
+
+        /** PDF KEYCODE_Move_Down：焦点区域下移（旋钮）。 */
+        const val MOVE_DOWN = 0x18
+
+        /** PDF KEYCODE_Move_Up_Left：左上移动（旋钮，仅地图底图界面）。 */
+        const val MOVE_UP_LEFT = 0x19
+
+        /** PDF KEYCODE_Move_Up_Right：右上移动（旋钮，仅地图底图界面）。 */
+        const val MOVE_UP_RIGHT = 0x1A
+
+        /** PDF KEYCODE_Move_Down_Left：左下移动（旋钮，仅地图底图界面）。 */
+        const val MOVE_DOWN_LEFT = 0x1B
+
+        /** PDF KEYCODE_Move_Down_Right：右下移动（旋钮，仅地图底图界面）。 */
+        const val MOVE_DOWN_RIGHT = 0x1C
+
+        /** PDF KEYCODE_TEL：切到电话界面（车机）。 */
+        const val TEL = 0x1D
+
+        /** PDF KEYCODE_MAIN：切到主界面/第一页（车机）。 */
+        const val MAIN = 0x1E
+
+        /** 开始/恢复音乐播放（PDF KEYCODE_Media_Start，幂等，对应 `startMusic(false)`）。已实现。 */
         const val MEDIA_START = 0x1F
 
-        /** 暂停音乐播放（幂等，对应 `pauseMusic(false)`）。 */
+        /** 暂停音乐播放（PDF KEYCODE_Media_Stop，幂等，对应 `pauseMusic(false)`）。已实现。 */
         const val MEDIA_STOP = 0x20
 
-        /** 起语音识别（小度）。 */
+        /** 起语音识别（PDF KEYCODE_VR_Start，车机/方向盘可长按）。已实现。 */
         const val VR_START = 0x21
 
-        /** 停语音识别。 */
+        /** 停语音识别（PDF KEYCODE_VR_Stop）。已实现。 */
         const val VR_STOP = 0x22
 
-        // ---- 旋钮/面板键（0x68008，同上，反编译 CarLife+ 8.8.5 实证）----
+        // ---- 电话数字键盘（场景：车机，拨打电话时输入）----
+        const val NUMBER_0 = 0x23
+        const val NUMBER_1 = 0x24
+        const val NUMBER_2 = 0x25
+        const val NUMBER_3 = 0x26
+        const val NUMBER_4 = 0x27
+        const val NUMBER_5 = 0x28
+        const val NUMBER_6 = 0x29
+        const val NUMBER_7 = 0x2A
+        const val NUMBER_8 = 0x2B
+        const val NUMBER_9 = 0x2C
+        /** 字符键 `*`（PDF KEYCODE_NUMBER_10）。 */
+        const val NUMBER_STAR = 0x2D
+        /** 字符键 `#`（PDF KEYCODE_NUMBER_11）。 */
+        const val NUMBER_POUND = 0x2E
+        /** 删除拨号输入框的一个字符（PDF KEYCODE_NUMBER_DEL）。 */
+        const val NUMBER_DEL = 0x2F
+        /** 清除拨号输入框的所有字符（PDF KEYCODE_NUMBER_CLEAR）。 */
+        const val NUMBER_CLEAR = 0x30
+        /** `+` 键（PDF KEYCODE_NUMBER_PLUS，长按 `*` 时发送；V1.0.5 新增）。 */
+        const val NUMBER_PLUS = 0x31
+
+        // ---- 旋钮/面板键（反编译 CarLife+ 8.8.5 实证）----
         //
         // CarlifeTouchManager.onHardKeyCodeEvent 的 switch：
         //   6  → onKeyKnobClockwise()      → sendKeyDownUpSync(300)
@@ -266,17 +369,12 @@ internal object CarLifeProtocol {
         //   14 → onKeyBackEvent()          （返回）
         // 前两者有 `MultiScreenManager.isRemoteAlive()` 前置门，是否随普通连接置位待实车验证
         // （见 input/KnobHardKeyOption 的 KDoc）。
-        /** 旋钮顺时针一格（CarLife 内部键 300）。 */
+        /** 旋钮顺时针一格（PDF KEYCODE_Selector_Next；CarLife 内部键 300）。已实现。 */
         const val KNOB_CLOCKWISE = 0x06
 
-        /** 旋钮逆时针一格（CarLife 内部键 301）。 */
+        /** 旋钮逆时针一格（PDF KEYCODE_Selector_Previous；CarLife 内部键 301）。已实现。 */
         const val KNOB_ANTI_CLOCKWISE = 0x07
 
-        /** 旋钮按下确认。 */
-        const val KNOB_OK = 0x14
-
-        /** 返回键。 */
-        const val KNOB_BACK = 0x0E
     }
 
     // ---- 车机语音控制（0x10066，HU → MD，控制通道）----
