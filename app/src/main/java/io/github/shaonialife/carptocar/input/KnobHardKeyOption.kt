@@ -49,34 +49,25 @@ import android.content.Context
  *
  * 开关下次连接生效；会话中途切换不影响已建立的会话。
  *
- * ## 旋钮方向开关（2026-11-28 实车）
+ * ## 2026-12-02 旋钮映射改为方向键、默认开启
  *
- * 这台车 Wheel report 的 `steps>0`（顺时针）在 CarLife+ 里实际是「上一项」。
- * [invertWheelDirection] 默认 **false**（未反转的原始映射）；
- * 打开则反转成顺时针=下一项 0x06、逆时针=上一项 0x07。
- * 只作用于硬键分支；开关关闭时的触摸翻译方向（KnobRouter）不受影响。
+ * 旋钮旋转直接映射 PDF 表 10.6-1 的焦点移动键：左旋→`Move_Left(0x15)`、
+ * 右旋→`Move_Right(0x16)`；按下→`OK(0x14)`、返回→`Back(0x0E)`。
+ * 不再有方向反转开关（0x06/0x07 的 Selector 语义实测不生效）。
  */
 object KnobHardKeyOption {
     private const val PREFS = "knob_hardkey_v1"
     private const val KEY_ENABLED = "enabled"
-    private const val DEFAULT_ENABLED = false
-    private const val KEY_INVERT_WHEEL = "invert_wheel"
-    private const val DEFAULT_INVERT_WHEEL = false
-
+    // 2026-12-02 用户要求：旋钮硬键改为默认开启（不再默认走触摸翻译）。
+    private const val DEFAULT_ENABLED = true
     @Volatile
     var enabled: Boolean = DEFAULT_ENABLED
-        private set
-
-    /** 顺时针是否映射成「下一项」。默认 false（原始映射，顺时针=上一项）。 */
-    @Volatile
-    var invertWheelDirection: Boolean = DEFAULT_INVERT_WHEEL
         private set
 
     fun load(context: Context?) {
         val app = context?.applicationContext ?: return
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         enabled = prefs.getBoolean(KEY_ENABLED, DEFAULT_ENABLED)
-        invertWheelDirection = prefs.getBoolean(KEY_INVERT_WHEEL, DEFAULT_INVERT_WHEEL)
     }
 
     fun save(
@@ -91,15 +82,4 @@ object KnobHardKeyOption {
             .apply()
     }
 
-    fun saveInvertWheel(
-        context: Context?,
-        value: Boolean,
-    ) {
-        invertWheelDirection = value
-        val app = context?.applicationContext ?: return
-        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putBoolean(KEY_INVERT_WHEEL, value)
-            .apply()
-    }
 }

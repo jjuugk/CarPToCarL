@@ -1758,7 +1758,7 @@ object SessionController {
         )
     }
 
-    // ---- 旋钮原生硬键实验（默认关，见 KnobHardKeyOption）----
+    // ---- 旋钮原生硬键（2026-12-02 起默认开启，方向键映射，见 KnobHardKeyOption）----
 
     /**
      * 旋钮硬键专用单线程池。不复用 [carLifeCommandSender]：那条只有 2 槽 + DiscardOldest，
@@ -7672,20 +7672,14 @@ object SessionController {
                                                     // invert=true（默认，修正后）顺时针=下一项 0x06；
                                                     // invert=false 保留原始映射。只作用于硬键分支，
                                                     // 触摸翻译（KnobRouter）方向已验证可用，不受影响。
-                                                    val clockwiseNext = KnobHardKeyOption.invertWheelDirection
+                                                    // 2026-12-02 用户要求：旋钮旋转直接映射 PDF 表 10.6-1 的焦点移动键
+                                                    // 左旋→Move_Left(0x15)、右旋→Move_Right(0x16)，按下(0x14)/返回(0x0E)不变。
+                                                    // 方向映射固定，不再有反转开关。
                                                     val key =
                                                         if (knob.steps > 0) {
-                                                            if (clockwiseNext) {
-                                                                CarLifeProtocol.HardKey.KNOB_CLOCKWISE
-                                                            } else {
-                                                                CarLifeProtocol.HardKey.KNOB_ANTI_CLOCKWISE
-                                                            }
+                                                            CarLifeProtocol.HardKey.MOVE_RIGHT
                                                         } else {
-                                                            if (clockwiseNext) {
-                                                                CarLifeProtocol.HardKey.KNOB_ANTI_CLOCKWISE
-                                                            } else {
-                                                                CarLifeProtocol.HardKey.KNOB_CLOCKWISE
-                                                            }
+                                                            CarLifeProtocol.HardKey.MOVE_LEFT
                                                         }
                                                     val repeat = kotlin.math.abs(knob.steps).coerceAtMost(16)
                                                     repeat(repeat) { dispatchKnobHardKey(key) }
