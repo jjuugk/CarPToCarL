@@ -148,6 +148,7 @@ class CarApproachPolicyTest {
 
     @Test
     fun `ACL 兜底延迟在合理范围——短于节流窗口且长于 ANR 阈值下限`() {
+        // 仅「伴生已关联」时才走这段延迟让位（未关联时 ACL 立即触发，不白等）。
         // 延迟必须：① 远小于 90s 节流窗口（否则兜底变慢）；② ≥ 1s（覆盖伴生 presence 回调）；
         // ③ 远小于 ANR 阈值 5s（goAsync 保活期间不能触发 ANR）。
         val delay = CarApproachReceiver.ACL_FALLBACK_DELAY_MS
