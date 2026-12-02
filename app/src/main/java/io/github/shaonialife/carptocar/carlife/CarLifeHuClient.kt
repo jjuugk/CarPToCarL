@@ -1563,12 +1563,27 @@ class CarLifeHuClient(
      * 不能被尚未经引擎确认的车机画布值污染（见 [requestedWidth] 字段注释）。
      *
      * 幂等：宽高未变时跳过（避免车机 1s 轮询重复触发重发 98311 打断推流）。
+     *
+     * @param force 车机画布首次到达时置 true：即使宽高和当前申请值相同，也强制走一次
+     *   98386+98311 完整重建。2026-12-02 实机测试用——复用 [CarCanvasMemory] 缓存后，
+     *   首条 98311 可能已按缓存发过，画布到达时尺寸相同会被上面的幂等直接吃掉，
+     *   导致「画布明明到了却没按它重建」。force 只让这一条穿透，仍走
+     *   [shouldDeferHotResend] 门禁（握手期抢跑的防护不放宽）。
      */
-    fun setRequestedResolution(width: Int, height: Int) {
+    fun setRequestedResolution(
+        width: Int,
+        height: Int,
+        force: Boolean = false,
+    ) {
         val w = width.coerceAtLeast(320)
         val h = height.coerceAtLeast(180)
-        if (w == requestedWidth && h == requestedHeight) return
-        log("CARLIFE: 车机分辨率申请更新 ${requestedWidth}x$requestedHeight → ${w}x$h")
+        val sizeChanged = w != requestedWidth || h != requestedHeight
+        if (!sizeChanged && !force) return
+        if (sizeChanged) {
+            log("CARLIFE: 车机分辨率申请更新 ${requestedWidth}x$requestedHeight → ${w}x$h")
+        } else {
+            log("CARLIFE: 车机画布 ${w}x$h 与当前申请值相同，实机测试强制重建一次（98386+98311）")
+        }
         requestedWidth = w
         requestedHeight = h
         if (!running.get()) return
@@ -1579,7 +1594,48 @@ class CarLifeHuClient(
             log("CARLIFE: 首条 98311 尚未发出——本次申请随它一起下发（不抢先定档）")
             return
         }
-        resendEncInit()
+        // force 走完整重建（98386+98311），否则只重发 98311：
+        // 实机测试要验证「DISABLE_RESOLUTION_OPTION=1 已在编码器建立前生效」，
+        // 必须先重推 98386、等它确认，再 force 发 98311（绕过 5s 去重窗）。
+        if (force) rebuildEncoderForTest() else resendEncInit()
+    }
+
+    /**
+     * 实机测试用：强制走一遍「98386 → 等确认 → 98311」完整重建，并打全日志。
+     *
+     * 与 [restartEncoding] 的区别：那条只 sleep 600ms 不确认 ACK（靠引擎通常很快回），
+     * 这里显式等 [MD_FEATURE_CONFIG_DONE]（带 2s 超时逃生，兼容不回 ACK 的引擎），
+     * 保证 DISABLE_RESOLUTION_OPTION=1 在 98311 之前真正落地，且日志能逐步对账。
+     * 646 行起的握手主线程同样走 featureConfigAcked，故这里必须同步等待而非另起线程乱序。
+     */
+    private fun rebuildEncoderForTest() {
+        Thread {
+            try {
+                Thread.sleep(300)
+                if (!running.get()) return@Thread
+                log("CARLIFE: [实机测试] 重推 98386（DISABLE_RESOLUTION_OPTION=1 分辨率直通）")
+                pushFeatureConfig()
+                var waited = 0
+                while (!featureConfigAcked && !encoderInitAckTimedOut && running.get() && waited < ORDERED_ACK_WAIT_MS) {
+                    Thread.sleep(50)
+                    waited += 50
+                }
+                if (!running.get()) return@Thread
+                if (!featureConfigAcked && !encoderInitAckTimedOut) {
+                    encoderInitAckTimedOut = true
+                    log("CARLIFE: [实机测试] 98386 在 ${waited}ms 内未确认——超时逃生放行 98311")
+                } else {
+                    log("CARLIFE: [实机测试] 98386 已确认（${waited}ms）——现在 force 发 98311 ${requestedWidth}x$requestedHeight@$videoFps")
+                }
+                // force=true 绕过 5s 去重：本次就是要看引擎按这个尺寸重建后的 65544 与 SPS。
+                sendEncoderInit(force = true)
+                log("CARLIFE: [实机测试] 98311 已发，等 65544 回显与 SPS 实际编码尺寸对账")
+            } catch (_: InterruptedException) {
+            }
+        }.apply {
+            isDaemon = true
+            name = "carlife-res-test"
+        }.start()
     }
 
     /**

@@ -1218,7 +1218,16 @@ object CarLifeHijack {
                     onVideoFrame = { data, key, ts -> onFrame(data, key, ts) },
                     onVideoParams = { w, h, f -> logSink?.invoke("CARLIFE: 手机编码参数 ${w}x$h@$f") },
                     // SPS 是码流的真相：确认后立刻告诉上层（界面显示、落盘快照都跟着它）。
-                    onStreamSize = { w, h -> onActualStreamSize?.invoke(w, h) },
+                    // 2026-12-02 实机测试：把 SPS 实际尺寸与申请值并排打一行，
+                    // 便于对账「申请 98311 → 65544 回显 → SPS 真实编码」三者是否一致。
+                    onStreamSize = { w, h ->
+                        logSink?.invoke(
+                            "CARLIFE: [实机测试] SPS 实际编码 ${w}x$h" +
+                                "（本次申请 ${requestedW}x$requestedH）" +
+                                if (w == requestedW && h == requestedH) " —— 一致 ✓" else " —— 不一致，引擎仍按自己档位编码",
+                        )
+                        onActualStreamSize?.invoke(w, h)
+                    },
                     onAudioFormat = { rate, channels ->
                         // 「跟随车机」策略的输入：这就是引擎（车机协商后）实际输出的采样率。
                         // 本次建流发生在音乐开播之前，用不上它；但下一次建流会按它排序候选，
@@ -1699,6 +1708,7 @@ object CarLifeHijack {
     fun setRequestedResolution(
         width: Int,
         height: Int,
+        force: Boolean = false,
     ) {
         requestedW = width
         requestedH = height
@@ -1709,7 +1719,7 @@ object CarLifeHijack {
                     "请强制停止 CarLife+ 后重开、再连一次",
             )
         }
-        client?.setRequestedResolution(width, height)
+        client?.setRequestedResolution(width, height, force = force)
     }
 
     /**

@@ -8049,9 +8049,16 @@ object SessionController {
                                     // 横屏兜底的假画布，转过去会让引擎按手机尺寸编码，还会被
                                     // CarCanvasMemory 当成车机画布记下来，越记越偏。
                                     if (setup.displayFromCar) {
+                                        // 2026-12-02 自定义分辨率实机测试：车机画布到达时强制走一次
+                                        // 98386+98311 完整重建（而不是被「尺寸没变」的幂等吃掉）。
+                                        // 复用上次缓存的画布后首条 98311 可能已按同尺寸发过，
+                                        // 只有 force 才能让引擎在编码器已建立的情况下真正重建一次。
+                                        // 日志判据：随后应出现「主动推送 98386」+「二次/重建 98311」，
+                                        // 再看 65544 回显与 SPS 是否等于这个画布。
                                         CarLifeHijack.setRequestedResolution(
                                             setup.displayWidth,
                                             setup.displayHeight,
+                                            force = true,
                                         )
                                     }
                                     // 直通模式下码流分辨率由 CarLife 决定（默认 1280×720，引擎
