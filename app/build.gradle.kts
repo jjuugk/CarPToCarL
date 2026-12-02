@@ -72,9 +72,14 @@ android {
 
     buildTypes {
         release {
-            // 依赖 SystemProperties 反射，启用代码混淆前需要配置 R8 keep 规则。
-            isMinifyEnabled = false
-            isShrinkResources = false
+            // release 开启 R8 代码/资源裁剪：1.3.1 包体从 13.9 MB 降到约 2.0 MB。
+            // 只裁剪不混淆（见 proguard-rules.pro），保留类名以避开反射/JNI 风险。
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
         }
         debug {
@@ -102,6 +107,16 @@ android {
 
     buildFeatures {
         buildConfig = true
+    }
+
+    packaging {
+        resources {
+            // Bouncy Castle 的 Provider/X509/Picnic 资源表在本项目里没有任何引用路径；
+            // 只用到了轻量 crypto API（X25519/Ed25519/AES/ChaCha20/HKDF/SHA-512）。
+            // 这几张表在未裁剪时约占 1.17 MB，且 R8 不会裁剪 Java resources。
+            excludes += "org/bouncycastle/pqc/crypto/picnic/*.properties"
+            excludes += "org/bouncycastle/x509/CertPathReviewerMessages*.properties"
+        }
     }
 
     lint {
