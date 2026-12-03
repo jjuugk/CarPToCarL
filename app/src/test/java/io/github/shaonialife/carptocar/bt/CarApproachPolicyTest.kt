@@ -131,6 +131,33 @@ class CarApproachPolicyTest {
     }
 
     @Test
+    fun `ACL 兜底让位：伴生刚占坑时 ACL 被节流挡掉`() {
+        // 2026-12-02：ACL 延迟 1.5s 才走统一入口。若这期间伴生主通道已触发并写下
+        // lastTriggerAt，ACL 到达时必须被 THROTTLED——这正是「伴生优先、ACL 兜底」的判据。
+        val companionTriggeredAt = 990_000L // now=1_000_000L，即 10 秒前伴生刚拉起
+        assertEquals(
+            CarApproachPolicy.Decision.THROTTLED,
+            decide(lastTriggerAt = companionTriggeredAt),
+        )
+        // 超过 90 秒窗口后 ACL 仍可兜底触发（伴生没来或回调丢失的场景）
+        assertEquals(
+            CarApproachPolicy.Decision.TRIGGER,
+            decide(lastTriggerAt = 1_000_000L - CarApproachPolicy.RETRIGGER_INTERVAL_MILLIS - 1L),
+        )
+    }
+
+    @Test
+    fun `ACL 兜底延迟在合理范围——短于节流窗口且长于 ANR 阈值下限`() {
+        // 仅「伴生已关联」时才走这段延迟让位（未关联时 ACL 立即触发，不白等）。
+        // 延迟必须：① 远小于 90s 节流窗口（否则兜底变慢）；② ≥ 1s（覆盖伴生 presence 回调）；
+        // ③ 远小于 ANR 阈值 5s（goAsync 保活期间不能触发 ANR）。
+        val delay = CarApproachReceiver.ACL_FALLBACK_DELAY_MS
+        assertTrue("ACL 兜底延迟应 ≥1s 才给伴生让位窗口", delay >= 1_000L)
+        assertTrue("ACL 兜底延迟应远小于 90s 节流窗口", delay < CarApproachPolicy.RETRIGGER_INTERVAL_MILLIS)
+        assertTrue("ACL 兜底延迟应小于 ANR 阈值 5s", delay < 5_000L)
+    }
+
+    @Test
     fun `抑制窗口内保持安静`() {
         assertTrue(
             CarApproachPolicy.suppressionActive(

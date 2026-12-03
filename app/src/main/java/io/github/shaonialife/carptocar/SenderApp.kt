@@ -2,10 +2,14 @@ package io.github.shaonialife.carptocar
 
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
+import io.github.shaonialife.carptocar.airplay.WallClockTimingOption
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioQueueOption
 import io.github.shaonialife.carptocar.bt.BluetoothStateReceiver
@@ -19,6 +23,7 @@ import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
 import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.session.VideoReadyGateOption
 import io.github.shaonialife.carptocar.util.DebugFileLog
+import io.github.shaonialife.carptocar.util.ScreenStateDiag
 import io.github.shaonialife.carptocar.util.SessionTrace
 import io.github.shaonialife.carptocar.video.FirstFramePolicy
 import io.github.shaonialife.carptocar.video.VideoCanvasMode
@@ -49,7 +54,7 @@ class SenderApp : Application() {
         CarGpsOption.load(this)
         // 方向盘语音键手势（默认开）：短按三次重启音频。按键线程每按一次都会读
         VoiceKeyGesture.load(this)
-        // 旋钮原生硬键实验（默认关）+ 方向反转（默认开，这台车实测需反转）：
+        // 旋钮原生硬键（2026-12-02 起默认开启，左旋 0x15 / 右旋 0x16 / 按下 0x14）：
         // 会话收帧线程每格会读，启动时载入一次。漏了这行会让偏好重启后丢失、开关形同虚设。
         KnobHardKeyOption.load(this)
         // 音频兼容实验（默认关，对所有车型生效）：拨档下次连接起效
@@ -63,6 +68,9 @@ class SenderApp : Application() {
         VideoReadyGateOption.load(this)
         MfiCertBytesOption.load(this)
         FeatureTrimOption.load(this)
+        // timesync 应答时钟域（默认关 = 单调时钟旧行为）：DiPlay 0.2.22 一放音乐就
+        // 因绝对 NTP 解释把时钟拉飞，打开后 t2/t3 改填墙钟 NTP64。下次连接起效。
+        WallClockTimingOption.load(this)
         // 奔驰 MBUX 的两条逃生开关（都默认关，保持原行为）：
         //  - 建链期不断开蓝牙音频配置文件（守卫会把 ACL 一起拽掉 → bond-loss）
         //  - 音频优先 · 只发一次 RECORD（补发 RECORD 会被同毫秒拆链）
@@ -86,6 +94,28 @@ class SenderApp : Application() {
             BluetoothStateReceiver(),
             IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
         )
+        // 息屏卡顿一次性诊断（2026-12-02）：日志此前完全没有屏幕状态，
+        // 导致「锁屏 → 音乐卡一下」只能靠时间戳猜。动态注册、随进程存活；
+        // 只写 DIAG 日志 + 更新 ScreenStateDiag，不改变任何连接/播放行为。
+        IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }.also { filter ->
+            registerReceiver(
+                object : BroadcastReceiver() {
+                    override fun onReceive(
+                        context: Context,
+                        intent: Intent,
+                    ) {
+                        ScreenStateDiag.onScreenEvent(
+                            context.applicationContext,
+                            on = intent.action == Intent.ACTION_SCREEN_ON,
+                        )
+                    }
+                },
+                filter,
+            )
+        }
     }
 
     companion object {

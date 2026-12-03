@@ -145,15 +145,6 @@ private const val ARTWORK_V2_MAX_EDGE = 600
 private const val ARTWORK_V2_MAX_BYTES = 256 * 1024
 private val ARTWORK_V2_QUALITY_STEPS = listOf(82, 70, 58, 46)
 
-/**
- * 车机 CANCEL 封面后，同一张图最多换 id 重传几次。
- *
- * 车机拒收有可能是「这张图它压根不认」（格式/尺寸/缓存问题），无限重试只会形成
- * CANCEL↔SETUP 循环（HYDRA 曾连回 8 次 CANCEL）。超过上限就放弃这张图的封面，
- * 歌名/歌词照常；下一首歌会重新计数。
- */
-private const val ART_CANCEL_MAX_RETRIES = 2
-
 /** 导航封面连续被 CANCEL 的重试上限：真换转向时归零，防止耗尽 1..254 编号空间。 */
 private const val NAV_ART_CANCEL_MAX_RETRIES = 3
 
@@ -1167,9 +1158,8 @@ object SessionController {
         navCardGate.reset()
         // 封面同理：新会话是新的车机上下文，编号与缓存都得从头来（车机侧按 id 缓存，
         // 沿用旧 id 会让它直接用缓存、根本不来要图）。
-        artworkKey = null
-        artworkBytes = null
-        artworkId = 0
+        musicArtwork.reset()
+        musicArtworkClient = null
         navigationArtwork = null
         // 指纹表同属「上一轮车机上下文」：新会话的编号空间从 1 重新开始，
         // 留着旧 id 只会让车机按编号去查它根本没有的缓存。
@@ -1185,32 +1175,12 @@ object SessionController {
 
     // ---- 封面（iAP2 session 12 文件传输）----
 
-    /**
-     * 封面缓存键（`歌名|歌手`，CarLife 分支用 `专辑|歌手`）。
-     *
-     * 同一首歌不重复取图/编码：一张 500×500 JPEG 要分 10~30 个块传过去，
-     * 每次补推 0x5001 都重传一遍等于拿封面去挤视频和音频的带宽。
-     */
-    private var artworkKey: String? = null
+    /** 音乐封面预算不随歌词、轮询或传输编号变化；换 AirPlay 会话时重新开始。 */
+    private val musicArtwork = ArtworkDedupe { allocateArtworkId(exclude = navigationArtwork?.id ?: 0) }
+    private var musicArtworkClient: AirPlayClient? = null
 
-    /** 当前封面的 JPEG 字节（只留最近一张）。 */
-    @Volatile
-    private var artworkBytes: ByteArray? = null
-
-    /** 当前封面对应的传输标识符（1..255；0 = 本轮无封面）。 */
-    @Volatile
-    private var artworkId: Int = 0
-
-    /** 标识符分配序号，1..255 循环 —— **换了 id 车机才会重新要图**（同 id 走它的缓存）。 */
+    /** 标识符分配序号，1..254 循环 —— **换了 id 车机才会重新要图**（同 id 走它的缓存）。 */
     private var artworkSeq: Int = 0
-
-    /**
-     * 当前这张图被车机 CANCEL 后已换 id 重传的次数。
-     *
-     * `ensureArtwork` 真换了图（key 变化）时归零。目的：拒收不是偶发的时序问题而是
-     * 车机不认这张图时，别陷入「CANCEL → 换新 id 重传 → 又 CANCEL」的无限循环。
-     */
-    private var artworkCancelRetries = 0
 
     /** 导航封面连续被车机 CANCEL 的次数；只有真换箭头/深底开关才归零。 */
     private var navArtworkCancelRetries = 0
@@ -1263,7 +1233,7 @@ object SessionController {
         if (previous != null) navArtworkCancelRetries = 0
         val converted = if (dark) NavigationIcon.toCardJpeg(png) else png
         val bytes = if (converted.isEmpty()) png else converted
-        val id = allocateArtworkId(exclude = artworkId)
+        val id = allocateArtworkId(exclude = musicArtwork.currentId)
         navigationArtwork = NavigationArtwork(id, bytes, png, dark)
         if (reuse) navigationArtworks.put(fingerprint, id, bytes)
         return id
@@ -1286,6 +1256,7 @@ object SessionController {
      */
     private var lastEncodedSource: android.graphics.Bitmap? = null
     private var lastEncodedBytes: ByteArray? = null
+    private var lastEncodedV2 = false
 
     /**
      * 为当前这首歌准备封面，返回本次要声明的 `artworkId`（无封面返回 null）。
@@ -1297,65 +1268,53 @@ object SessionController {
      * 编码本身只要几毫秒，但并发进来会重复编码、并且把 `artworkSeq` 自增两次
      * ——车机就会收到两个连续的 id，前一张图的传输半路被新的顶掉。
      *
-     * **同一张图不换编号**（[ArtworkDedupe]）：歌词行走 [key] / [ArtworkDedupe.shouldReuseId]
+     * **同一张图不换编号**（[ArtworkDedupe]）：不看歌名，先看源图实例，再看实际字节，
      * 两条闸挡住——否则每滚一行歌词就重新编码、重新排队一次 25KB 传输（2026-11-15
      * 奥迪 MIB3 实测 2 分钟里 19 次 SETUP、车机 0 次 START）。
      */
     @Synchronized
-    private fun ensureArtwork(key: String): Int? {
+    private fun ensureArtwork(): Int? {
+        val client = currentClient
+        if (musicArtworkClient !== client) {
+            musicArtwork.reset()
+            musicArtworkClient = client
+        }
+        val art = MediaSessionsState.nowPlaying?.art ?: return null
+        val v2 = ArtworkProtocolOption.enabled
         val bytes =
-            encodedArtworkForCurrent()
-                .onFailure { appendLog("ART: 封面编码异常 - ${it.message}") }
-                .getOrNull()
-        // v2：键里带上内容哈希——同歌换了封面图也能识别，不必靠位图实例身份。
-        // 关掉时键就是原来的字符串，逐字节行为不变。
-        val effectiveKey =
-            if (ArtworkProtocolOption.enabled && bytes != null && bytes.isNotEmpty()) {
-                "$key|sha256:${sha256Hex(bytes)}"
+            if (art === lastEncodedSource && v2 == lastEncodedV2) {
+                lastEncodedBytes
             } else {
-                key
-            }
-        if (effectiveKey == artworkKey) return artworkId.takeIf { it != 0 && artworkBytes != null }
-        artworkKey = effectiveKey
-        // 真换了图（key 变化）：CANCEL 重传计数归零，新车有完整的重试额度。
-        // 注意「字节相同沿用旧 id」那条路径在上面已提前 return，不会走到这里。
-        artworkCancelRetries = 0
-        if (bytes == null || bytes.isEmpty()) {
-            artworkBytes = null
-            artworkId = 0
-            return null
-        }
-        if (ArtworkDedupe.shouldReuseId(artworkBytes, artworkId, bytes)) {
-            // 压出来和上一张一模一样（换了源图实例，图没变）：沿用旧编号，
-            // 车机那边已经在用这张图，再换 id 只会让它重新要一遍。
-            appendLog("ART: 封面与上一张相同 ${bytes.size}B —— 沿用 id=$artworkId（不重传）")
-            return artworkId
-        }
-        artworkId = allocateArtworkId(exclude = navigationArtwork?.id ?: 0)
-        artworkBytes = bytes
-        appendLog("ART: 封面就绪 id=$artworkId ${bytes.size}B（$key）")
-        return artworkId
+                runCatching { encodeArtwork(art, v2) }
+                    .getOrElse {
+                        appendLog("ART: 封面编码异常 - ${it.message}")
+                        return null
+                    }.also {
+                        lastEncodedSource = art
+                        lastEncodedBytes = it
+                        lastEncodedV2 = v2
+                    }
+            } ?: return null
+        val previousId = musicArtwork.currentId
+        val id = musicArtwork.offer(bytes) ?: return null
+        if (id != previousId) appendLog("ART: 封面就绪 id=$id ${bytes.size}B")
+        return id
     }
 
     /**
      * 车机在文件传输会话上 CANCEL 了封面 id（由 [VirtualIap2Link] 经 [AirPlayClient]
      * 转发，D1 锁外派发）。
      *
-     * 链路层只把 id 记进 `cancelledArtworkIds`（后续 0x5001 不再宣告它），但**这一侧**
-     * 的 `artworkKey/artworkBytes/artworkId` 不变的话，`ensureArtwork()` 会因为
-     * key 相同 / 字节相同继续返回这个已作废的 id —— 车机就永久停在一张再也不会来的
-     * 封面上（2026-11-29 宝马 G38 实车：CANCEL id=7/9/1 后封面都不再显示）。
-     *
-     * 做法：清掉封面状态，让同一张图下次 `ensureArtwork()` 重新编码、分配**新 id**；
-     * 然后主动补推一次 0x5001，车机看到新编号才会重新来要图。重试有上限，避免
-     * 车机不认这张图时陷入 CANCEL↔重传 死循环。
+     * 链路层不再宣告被取消的编号。如果宿主仍把那个编号当成当前封面，车机就会永久
+     * 等一张再也不会来的图（2026-11-29 宝马 G38 实车：CANCEL id=7/9/1 后封面都不再显示）。
+     * 重试只换编号并主动补推 0x5001，保留原图和重试计数；用完额度后正常上报歌名、歌词。
      *
      * 来源是导航封面 id 时不碰音乐封面状态，只清导航槽，由导航自身的 1Hz 复查重发。
      */
-    private fun onArtworkCancelled(id: Int) {
-        if (id <= 0) return
+    private fun onArtworkCancelled(client: AirPlayClient, id: Int) {
         val retry =
             synchronized(this) {
+                if (currentClient !== client || client.cancelled) return
                 if (navigationArtwork?.id == id) {
                     // 关键：指纹表也必须按编号剔掉。只清当前槽的话，「相同箭头图不重复发送」
                     // 会按旧指纹取回同一个已作废编号，车机认为收过不再来要图，
@@ -1378,61 +1337,26 @@ object SessionController {
                         )
                         true
                     }
-                } else if (id != artworkId || artworkId == 0) {
-                    // 迟到应答（上一张图的 CANCEL）或非当前音乐封面：忽略，别误清新图状态。
-                    appendLog("ART: 封面 id=$id 被 CANCEL——非当前封面 id=$artworkId，忽略")
-                    null
-                } else if (artworkCancelRetries >= ART_CANCEL_MAX_RETRIES) {
-                    // 已重试到上限：彻底放弃这张图，避免无限循环。歌名/歌词照常。
-                    appendLog(
-                        "ART: 封面 id=$id 被车机 CANCEL 已 $artworkCancelRetries 次" +
-                            "——放弃这张图封面（歌名照常，下一首重来）",
-                    )
-                    artworkKey = null
-                    artworkBytes = null
-                    artworkId = 0
-                    null
                 } else {
-                    artworkCancelRetries++
-                    // 关键：清 artworkBytes + artworkKey，让 shouldReuseId 失效，
-                    // 下次 ensureArtwork 必走 allocateArtworkId 拿到新编号。
-                    artworkKey = null
-                    artworkBytes = null
-                    artworkId = 0
-                    appendLog(
-                        "ART: 封面 id=$id 被车机 CANCEL——清状态，同一张图换新 id 重传" +
-                            "（第 $artworkCancelRetries/$ART_CANCEL_MAX_RETRIES 次）",
-                    )
-                    true
+                    when (musicArtwork.cancel(id)) {
+                        ArtworkDedupe.Cancellation.IGNORED -> false
+                        ArtworkDedupe.Cancellation.RETRY -> {
+                            appendLog("ART: 封面 id=$id 被车机 CANCEL——同一张图换新 id 重传")
+                            true
+                        }
+                        ArtworkDedupe.Cancellation.EXHAUSTED -> {
+                            appendLog("ART: 封面 id=$id 被车机 CANCEL——重试额度用完，放弃这张图（歌名照常）")
+                            false
+                        }
+                    }
                 }
             }
         // 锁外补推：让 0x5001 带新 id 出去，车机才会重新要图。
-        if (retry == true) {
-            currentClient?.pushNowPlaying()
+        if (retry) {
+            client.pushNowPlaying()
             bluetoothServer?.pushNowPlaying()
             bluetoothClient?.pushNowPlaying()
         }
-    }
-
-    /**
-     * 当前媒体会话封面的 JPEG 字节，**源图没换就复用上次结果**。
-     *
-     * 返回值带着失败信息（`Result`）：编码异常既要让上层记一行日志，又不能把
-     * 「这一轮没有封面」变成「永远没有封面」——所以异常不缓存，下次还会重试。
-     */
-    private fun encodedArtworkForCurrent(): Result<ByteArray> {
-        val art = MediaSessionsState.nowPlaying?.art
-        if (art != null && art === lastEncodedSource) {
-            lastEncodedBytes?.let { return Result.success(it) }
-        }
-        val outcome = runCatching { encodeArtwork() }
-        outcome
-            .getOrNull()
-            ?.let {
-                lastEncodedSource = art
-                lastEncodedBytes = it
-            }
-        return outcome.map { it ?: ByteArray(0) }
     }
 
     /**
@@ -1445,9 +1369,11 @@ object SessionController {
      * 图源是 [MediaSessionsState]（通知监听已缓存的 Bitmap，最长边已缩到 512 以内），
      * 不做二次网络请求，也不解码本地文件。
      */
-    private fun encodeArtwork(): ByteArray? {
-        val art = MediaSessionsState.nowPlaying?.art ?: return null
-        if (!ArtworkProtocolOption.enabled) {
+    private fun encodeArtwork(
+        art: android.graphics.Bitmap,
+        v2: Boolean,
+    ): ByteArray? {
+        if (!v2) {
             val scaled = scaleArtworkForCar(art)
             val out = java.io.ByteArrayOutputStream()
             scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, ARTWORK_QUALITY, out)
@@ -1482,11 +1408,6 @@ object SessionController {
         val top = (src.height - side) / 2
         return android.graphics.Bitmap.createBitmap(src, left, top, side, side)
     }
-
-    private fun sha256Hex(bytes: ByteArray): String =
-        java.security.MessageDigest.getInstance("SHA-256")
-            .digest(bytes)
-            .joinToString("") { "%02x".format(it) }
 
     /**
      * 缩到最长边 [ARTWORK_MAX_EDGE]。
@@ -1589,7 +1510,7 @@ object SessionController {
                     if (includeArtwork && !Iap2ArtworkSupport.unsupported) {
                         // 键按**图**算，不按 title 算：播放器把逐行歌词写进 title 时，
                         // 拿 title 当键等于每句歌词换一张封面（见 [ArtworkDedupe]）。
-                        ensureArtwork(ArtworkDedupe.key(session.title, session.artist, session.art))
+                        ensureArtwork()
                     } else {
                         null
                     },
@@ -1617,8 +1538,7 @@ object SessionController {
      *
      * 歌词行只借它的 `song` 当标题，**画家/专辑/时长一律取真实歌曲那条**——否则车机上
      * 画家一栏会显示 `总有春风为你而来 (女版)-悠禾` 这种拼接串。
-     * 封面同理按「专辑|真实画家」归一化：歌词行共用一个键，`ensureArtwork` 直接命中，
-     * 不会每行重编码重传一遍（参考项目当年每行都重传 19.5KB）。
+     * 封面继续取系统媒体会话的图，不让 CarLife 的歌词行改变封面编号。
      *
      * [sessionTitle]/[sessionArtist] 来自系统媒体会话（CarLife 分支外那层），
      * 用来给歌词分阶段提供一个「真实曲目名」；[mediaSessionPackage] 供订阅了包名的
@@ -1661,7 +1581,7 @@ object SessionController {
             appName = info.source.takeIf { it.isNotBlank() },
             artworkId =
                 if (includeArtwork && !Iap2ArtworkSupport.unsupported) {
-                    ensureArtwork("$album|$artist")
+                    ensureArtwork()
                 } else {
                     null
                 },
@@ -1844,7 +1764,7 @@ object SessionController {
         )
     }
 
-    // ---- 旋钮原生硬键实验（默认关，见 KnobHardKeyOption）----
+    // ---- 旋钮原生硬键（2026-12-02 起默认开启，方向键映射，见 KnobHardKeyOption）----
 
     /**
      * 旋钮硬键专用单线程池。不复用 [carLifeCommandSender]：那条只有 2 槽 + DiscardOldest，
@@ -7331,12 +7251,10 @@ object SessionController {
                             // 分别按编号查当前箭头和音乐封面，拿不到的旧编号直接丢弃。
                             created.artworkSource = { id ->
                                 navigationArtwork?.takeIf { it.id == id }?.bytes
-                                    ?: artworkBytes?.takeIf { id == artworkId }
+                                    ?: musicArtwork.bytesFor(id)
                             }
-                            // 车机 CANCEL 封面 → 清掉这一侧的封面状态，让同一张图换新 id 重传。
-                            // 不清的话 ensureArtwork 因 key/字节相同继续返回已作废的旧 id，
-                            // 而链路层又不再宣告它 → 车机永久等图（2026-11-29 宝马实车日志）。
-                            created.onArtworkCancelled = { id -> onArtworkCancelled(id) }
+                            // 车机取消在途封面：箭头和音乐分别处理，只为仍有额度的当前图片分配新编号。
+                            created.onArtworkCancelled = { id -> onArtworkCancelled(created, id) }
                             // 0x4155 CallStateUpdate 的数据源：车机订阅通话状态时按真实值应答，
                             // 否则它认定这台手机永远不打电话，通话时不切音频通路。
                             created.callStateSource = { callStateOf() }
@@ -7763,20 +7681,14 @@ object SessionController {
                                                     // invert=true（默认，修正后）顺时针=下一项 0x06；
                                                     // invert=false 保留原始映射。只作用于硬键分支，
                                                     // 触摸翻译（KnobRouter）方向已验证可用，不受影响。
-                                                    val clockwiseNext = KnobHardKeyOption.invertWheelDirection
+                                                    // 2026-12-02 用户要求：旋钮旋转直接映射 PDF 表 10.6-1 的焦点移动键
+                                                    // 左旋→Move_Left(0x15)、右旋→Move_Right(0x16)，按下(0x14)/返回(0x0E)不变。
+                                                    // 方向映射固定，不再有反转开关。
                                                     val key =
                                                         if (knob.steps > 0) {
-                                                            if (clockwiseNext) {
-                                                                CarLifeProtocol.HardKey.KNOB_CLOCKWISE
-                                                            } else {
-                                                                CarLifeProtocol.HardKey.KNOB_ANTI_CLOCKWISE
-                                                            }
+                                                            CarLifeProtocol.HardKey.MOVE_RIGHT
                                                         } else {
-                                                            if (clockwiseNext) {
-                                                                CarLifeProtocol.HardKey.KNOB_ANTI_CLOCKWISE
-                                                            } else {
-                                                                CarLifeProtocol.HardKey.KNOB_CLOCKWISE
-                                                            }
+                                                            CarLifeProtocol.HardKey.MOVE_LEFT
                                                         }
                                                     val repeat = kotlin.math.abs(knob.steps).coerceAtMost(16)
                                                     repeat(repeat) { dispatchKnobHardKey(key) }
@@ -8140,9 +8052,16 @@ object SessionController {
                                     // 横屏兜底的假画布，转过去会让引擎按手机尺寸编码，还会被
                                     // CarCanvasMemory 当成车机画布记下来，越记越偏。
                                     if (setup.displayFromCar) {
+                                        // 2026-12-02 自定义分辨率实机测试：车机画布到达时强制走一次
+                                        // 98386+98311 完整重建（而不是被「尺寸没变」的幂等吃掉）。
+                                        // 复用上次缓存的画布后首条 98311 可能已按同尺寸发过，
+                                        // 只有 force 才能让引擎在编码器已建立的情况下真正重建一次。
+                                        // 日志判据：随后应出现「主动推送 98386」+「二次/重建 98311」，
+                                        // 再看 65544 回显与 SPS 是否等于这个画布。
                                         CarLifeHijack.setRequestedResolution(
                                             setup.displayWidth,
                                             setup.displayHeight,
+                                            force = true,
                                         )
                                     }
                                     // 直通模式下码流分辨率由 CarLife 决定（默认 1280×720，引擎
@@ -8335,8 +8254,8 @@ object SessionController {
                                 // 会话级 RECORD 只该有一次：对「重复 RECORD 过敏」的接收端，第二次
                                 // RECORD 会让它关掉自己的 AirPlay 服务（宝马 iD6：一放声音车机重启；
                                 // JYBOX-80：0x4301 直接置 0）。判定口径与顺序记忆同一套——已知型号
-                                // 快路径，或已经学过「音频优先」。收紧后 AirPlayClient.record() 对后续
-                                // 调用直接返回成功（见 RecordBudget），奥迪 MIB3 不受影响。
+                                // 快路径，或已经学过「音频优先」。收紧后，只有 RECORD 确认成功才
+                                // 省略后续 RECORD；奥迪 MIB3 不受影响。
                                 val avoidRepeatRecord =
                                     forcedAudioFirst ||
                                         StreamOrderMemory.matchesKnown(receiverIdentity) ||

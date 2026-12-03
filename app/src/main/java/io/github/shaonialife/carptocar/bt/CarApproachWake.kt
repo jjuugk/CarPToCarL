@@ -54,8 +54,14 @@ object CarApproachWake {
     /**
      * 一次「车机出现」信号的统一处理。
      *
+     * **必须同步**（2026-12-02）：判定读 `lastTriggerAt` 与 [CarApproachPrefs.markTriggered]
+     * 占坑之间是非原子的。主通道（伴生，系统线程）与兜底通道（ACL，Bg 线程）可能并发到达；
+     * 不同步会让两者都读到「未触发」而各拉一次界面。`@Synchronized` 把判定+占坑变成临界区，
+     * 第二个进来的必然看到第一个写下的节流窗口，被 THROTTLED 挡掉。
+     *
      * @param address 事件里的设备 MAC；伴生回调给的地址与 ACL 广播同格式，大小写不敏感。
      */
+    @Synchronized
     fun onCarAppeared(
         context: Context,
         address: String?,
@@ -113,7 +119,19 @@ object CarApproachWake {
                 )
             }
 
-            else -> Unit
+            CarApproachPolicy.Decision.THROTTLED -> {
+                // 兜底被挡也要留痕：确认「伴生先到、ACL 让位」确实发生，而不是两条路都没来。
+                DebugFileLog.append(
+                    context,
+                    "APPROACH: ${source.label}检测到目标车机，但 90 秒内已触发过" +
+                        "（多半是伴生主通道先到）——本次让位，不重复拉起",
+                )
+            }
+
+            CarApproachPolicy.Decision.DISABLED,
+            CarApproachPolicy.Decision.NO_TARGET,
+            CarApproachPolicy.Decision.NOT_TARGET,
+            -> Unit
         }
     }
 

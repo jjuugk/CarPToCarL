@@ -3,13 +3,17 @@ package io.github.shaonialife.carptocar.airplay
 import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.DataInputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -286,42 +290,6 @@ class AirPlayTransportTest {
             val error = AtomicReference<Throwable?>()
             val client = client(server.localPort) {}
 
-            fun readRequestLineAndCSeq(peer: Socket): Pair<String, String> {
-                val input = peer.getInputStream()
-                val head = java.io.ByteArrayOutputStream()
-                var prev = 0
-                while (true) {
-                    val b = input.read()
-                    if (b < 0) throw java.io.EOFException("eof reading request head")
-                    head.write(b)
-                    val bytes = head.toByteArray()
-                    if (bytes.size >= 4 &&
-                        bytes[bytes.size - 4] == '\r'.code.toByte() &&
-                        bytes[bytes.size - 3] == '\n'.code.toByte() &&
-                        bytes[bytes.size - 2] == '\r'.code.toByte() &&
-                        bytes[bytes.size - 1] == '\n'.code.toByte()
-                    ) {
-                        break
-                    }
-                    prev = b
-                }
-                val lines = head.toString("ISO-8859-1").split("\r\n")
-                val cseq = lines.first { it.startsWith("CSeq:") }.substringAfter(':').trim()
-                val contentLen =
-                    lines.firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
-                        ?.substringAfter(':')
-                        ?.trim()
-                        ?.toIntOrNull()
-                        ?: 0
-                var left = contentLen
-                while (left > 0) {
-                    val skipped = input.read(ByteArray(left))
-                    if (skipped <= 0) break
-                    left -= skipped
-                }
-                return lines.first() to cseq
-            }
-
             val receiver =
                 Thread {
                     try {
@@ -592,6 +560,201 @@ class AirPlayTransportTest {
             assertTrue(pathsSeen[3].startsWith("POST /auth-setup "))
             assertTrue("应记录 /auth-setup 完成日志: $logs", logs.any { it.contains("✓ /auth-setup 完成 cert=4B sig=64B") })
         }
+    }
+
+    @Test(timeout = 10_000)
+    fun `单次 RECORD 在 500 后仍可重试，直到 200 才在本连接复用激活`() {
+        ServerSocket(0).use { server ->
+            withRecordClient(server) { client ->
+                client.restrictSingleRecord = true
+                val callbacks = AtomicInteger()
+                client.onFirstRecordAccepted { callbacks.incrementAndGet() }
+                server.accept().use { peer ->
+                    val rejected = asyncRecord { client.record() }
+                    replyToRecord(peer, "500 Internal Server Error")
+                    assertFalse(rejected.get(2, TimeUnit.SECONDS))
+                    assertFalse(client.recordAccepted)
+                    assertEquals(0, callbacks.get())
+
+                    val retried = asyncRecord { client.record() }
+                    replyToRecord(peer, "200 OK")
+                    assertTrue(retried.get(2, TimeUnit.SECONDS))
+                    assertTrue(client.recordAccepted)
+                    assertTrue(asyncRecord { client.record() }.get(2, TimeUnit.SECONDS))
+                    assertNoPendingRequest(peer)
+                    assertEquals(1, callbacks.get())
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun `单次 RECORD 并发调用复用同一次成功，首个回调不挡第二个调用`() {
+        ServerSocket(0).use { server ->
+            withRecordClient(server) { client ->
+                client.restrictSingleRecord = true
+                val calling = CountDownLatch(1)
+                val second = FutureTask {
+                    calling.countDown()
+                    client.record()
+                }
+                val callbacks = AtomicInteger()
+                client.onFirstRecordAccepted {
+                    // 若回调持有 RECORD 锁，第二个调用就无法在回调返回前完成。
+                    assertTrue(second.get(2, TimeUnit.SECONDS))
+                    callbacks.incrementAndGet()
+                }
+                server.accept().use { peer ->
+                    peer.soTimeout = 2_000
+                    val first = asyncRecord { client.record() }
+                    val (line, cseq) = readRequestLineAndCSeq(peer)
+                    assertEquals("RECORD / RTSP/1.0", line)
+                    val caller = Thread(second, "second-record").apply {
+                        isDaemon = true
+                        start()
+                    }
+                    assertTrue(calling.await(2, TimeUnit.SECONDS))
+                    // 等第二个调用真正开始等待再放行首个响应，而不是赌线程调度。
+                    awaitBlockedCaller(caller)
+                    reply(peer, cseq, "200 OK")
+                    assertTrue(first.get(2, TimeUnit.SECONDS))
+                    assertTrue(second.get(2, TimeUnit.SECONDS))
+                    assertNoPendingRequest(peer)
+                    assertEquals(1, callbacks.get())
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun `默认允许奥迪补发 RECORD，迟注册的首个回调只补发一次`() {
+        ServerSocket(0).use { server ->
+            withRecordClient(server) { client ->
+                val callbacks = AtomicInteger()
+                server.accept().use { peer ->
+                    val first = asyncRecord { client.record() }
+                    replyToRecord(peer, "200 OK")
+                    assertTrue(first.get(2, TimeUnit.SECONDS))
+                    client.onFirstRecordAccepted { callbacks.incrementAndGet() }
+                    client.onFirstRecordAccepted { callbacks.incrementAndGet() }
+
+                    val nudge = asyncRecord { client.record() }
+                    replyToRecord(peer, "200 OK")
+                    assertTrue(nudge.get(2, TimeUnit.SECONDS))
+                    client.restrictSingleRecord = true
+                    assertTrue(asyncRecord { client.record() }.get(2, TimeUnit.SECONDS))
+                    assertNoPendingRequest(peer)
+                    assertEquals(1, callbacks.get())
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun `断开未应答的 RECORD 不挡重连，新连接也不会复用旧连接的激活`() {
+        ServerSocket(0).use { server ->
+            withRecordClient(server) { client ->
+                client.restrictSingleRecord = true
+                val oldCallbacks = AtomicInteger()
+                val currentCallbacks = AtomicInteger()
+                client.onFirstRecordAccepted { oldCallbacks.incrementAndGet() }
+                server.accept().use { peer ->
+                    peer.soTimeout = 2_000
+                    val interrupted = asyncRecord { client.record() }
+                    assertEquals("RECORD / RTSP/1.0", readRequestLineAndCSeq(peer).first)
+                    client.close()
+                    assertTrue(client.reconnect(1_000))
+                    assertFalse(interrupted.get(2, TimeUnit.SECONDS))
+                    assertFalse(client.recordAccepted)
+                }
+                server.accept().use { peer ->
+                    client.onFirstRecordAccepted { currentCallbacks.incrementAndGet() }
+                    val fresh = asyncRecord { client.record() }
+                    replyToRecord(peer, "200 OK")
+                    assertTrue(fresh.get(2, TimeUnit.SECONDS))
+                    // reconnect() 只是确保已连接；活着的 socket 不应被重置。
+                    assertTrue(client.reconnect(1_000))
+                    assertTrue(asyncRecord { client.record() }.get(2, TimeUnit.SECONDS))
+                    assertNoPendingRequest(peer)
+                    client.close()
+                    assertFalse(client.recordAccepted)
+                }
+                assertTrue(client.reconnect(1_000))
+                server.accept().use { peer ->
+                    client.onFirstRecordAccepted { currentCallbacks.incrementAndGet() }
+                    val nextSession = asyncRecord { client.record() }
+                    replyToRecord(peer, "200 OK")
+                    assertTrue(nextSession.get(2, TimeUnit.SECONDS))
+                }
+                assertEquals(0, oldCallbacks.get())
+                assertEquals(2, currentCallbacks.get())
+            }
+        }
+    }
+
+    private fun withRecordClient(
+        server: ServerSocket,
+        test: (AirPlayClient) -> Unit,
+    ) {
+        server.soTimeout = 2_000
+        val client = client(server.localPort) {}
+        try {
+            assertTrue(client.reconnect(1_000))
+            test(client)
+        } finally {
+            client.close()
+        }
+    }
+
+    private fun asyncRecord(call: () -> Boolean): FutureTask<Boolean> =
+        FutureTask { call() }.also {
+            Thread(it, "record-test").apply {
+                isDaemon = true
+                start()
+            }
+        }
+
+    private fun awaitBlockedCaller(caller: Thread) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (System.nanoTime() < deadline) {
+            when (caller.state) {
+                Thread.State.BLOCKED, Thread.State.WAITING, Thread.State.TIMED_WAITING -> return
+                Thread.State.TERMINATED -> break
+                else -> Thread.yield()
+            }
+        }
+        throw AssertionError("第二个 RECORD 调用没有等待首个响应（线程状态：${caller.state}）")
+    }
+
+    private fun readRequestLineAndCSeq(peer: Socket): Pair<String, String> {
+        val input = DataInputStream(peer.getInputStream())
+        val head = StringBuilder()
+        while (!head.endsWith("\r\n\r\n")) head.append(input.readUnsignedByte().toChar())
+        val lines = head.toString().split("\r\n")
+        val cseq = lines.first { it.startsWith("CSeq:", ignoreCase = true) }.substringAfter(':').trim()
+        val contentLength =
+            lines.firstOrNull { it.startsWith("Content-Length:", ignoreCase = true) }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.toLong() ?: 0L
+        input.skipNBytes(contentLength)
+        return lines.first() to cseq
+    }
+
+    private fun replyToRecord(peer: Socket, status: String) {
+        peer.soTimeout = 2_000
+        val (line, cseq) = readRequestLineAndCSeq(peer)
+        assertEquals("RECORD / RTSP/1.0", line)
+        reply(peer, cseq, status)
+    }
+
+    private fun reply(peer: Socket, cseq: String, status: String) {
+        peer.getOutputStream().write("RTSP/1.0 $status\r\nCSeq: $cseq\r\nContent-Length: 0\r\n\r\n".toByteArray())
+    }
+
+    private fun assertNoPendingRequest(peer: Socket) {
+        peer.soTimeout = 200
+        assertThrows(SocketTimeoutException::class.java) { peer.getInputStream().read() }
     }
 
     private fun client(

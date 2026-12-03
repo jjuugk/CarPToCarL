@@ -13,7 +13,12 @@ import java.net.DatagramSocket
  * 头号嫌疑（catplay 真车实现始终绑定真实端口）。
  *
  * 线格式（大端）：[0x80][pt][length=7][rtp_ts=0][t1(8)][t2(8)][t3(8)]，
- * pt：0xD2 请求 / 0xD3 应答；时间 = NTP 64 位（秒<<32 | 2^32 分数），取自单调时钟。
+ * pt：0xD2 请求 / 0xD3 应答；时间 = NTP 64 位（秒<<32 | 2^32 分数）。
+ *
+ * 时钟域由 [WallClockTimingOption] 决定（默认关 = 单调时钟，旧行为逐字节不变）：
+ * DiPlay 0.2.22 把 t2/t3 当绝对 1900 纪元 NTP 时间，单调时长会让它算出约 -125 年的
+ * offset，直到音频起来后 `/feedback` 首次编码 `syncedNtp()` 才抛异常并拆链。
+ * 打开开关后 t2/t3 改用墙钟 NTP64，与真实 iPhone 一致。
  */
 class TimingServer(
     private val log: (String) -> Unit = {},
@@ -59,6 +64,9 @@ class TimingServer(
             s.reuseAddress = true
             socket = s
             running = true
+            if (WallClockTimingOption.enabled) {
+                log("TIMING: 墙钟 NTP64 对时已开启（实验开关）——t2/t3 用 1900 纪元绝对时间")
+            }
             Thread({ loop(s) }, "airplay-timing").apply {
                 isDaemon = true
                 start()
@@ -86,7 +94,12 @@ class TimingServer(
                 return // socket closed
             }
             val request = buffer.copyOfRange(0, packet.length)
-            val response = buildResponse(request, System.nanoTime())
+            val response = buildResponse(
+                request,
+                nowNanos = System.nanoTime(),
+                wallClockMillis = System.currentTimeMillis(),
+                wallClock = WallClockTimingOption.enabled,
+            )
             if (response == null) {
                 unexpected++
                 if (unexpected <= 5) {
@@ -117,11 +130,14 @@ class TimingServer(
 
         /**
          * 构造 timesync 应答；非 timesync 请求返回 null。
-         * [nowNanos]：单调时钟当前值（System.nanoTime 语义，可为任意起点——NTP 差值计算只用相对量）。
+         * [nowNanos]：单调时钟当前值（System.nanoTime 语义，旧行为只用相对量）。
+         * [wallClockMillis]：墙钟当前值（System.currentTimeMillis），仅 [wallClock]=true 时使用。
          */
         fun buildResponse(
             request: ByteArray,
             nowNanos: Long,
+            wallClockMillis: Long = System.currentTimeMillis(),
+            wallClock: Boolean = WallClockTimingOption.enabled,
         ): ByteArray? {
             if (request.size < PACKET_BYTES) return null
             val version = (request[0].toInt() and 0xFF) shr 6
@@ -137,7 +153,8 @@ class TimingServer(
             response[3] = (PACKET_BYTES / 4 - 1).toByte()
             // rtp_ts(4..8) = 0
             System.arraycopy(request, 24, response, 8, 8) // t1 = 请求的 t3（ntp_xmit 回显）
-            val now = ntpFromNanos(nowNanos)
+            val now =
+                if (wallClock) ntpFromWallClockMillis(wallClockMillis) else ntpFromNanos(nowNanos)
             System.arraycopy(now, 0, response, 16, 8) // t2 = 接收时刻
             System.arraycopy(now, 0, response, 24, 8) // t3 = 发送时刻
             return response
@@ -151,5 +168,22 @@ class TimingServer(
             val packed = (secs shl 32) or (frac and 0xFFFF_FFFFL)
             return ByteArray(8) { index -> (packed ushr (8 * (7 - index))).toByte() }
         }
+
+        /**
+         * 墙钟 → NTP64（1900 纪元）。这是真实 iPhone 的 timesync 时钟域，
+         * DiPlay 0.2.22 的 `NtpClock` 也按这个域解释 t1/t2/t3。
+         *
+         * 注意 `secs shl 32` 在 2026 年必然超出 Long 正值范围；这里要的正是那 64 位
+         * 无符号比特模式（`toByte()` 只取低 8 位），不能用 BigInteger 的符号检查。
+         */
+        fun ntpFromWallClockMillis(millis: Long): ByteArray {
+            val secs = Math.floorDiv(millis, 1_000L) + NTP_EPOCH_OFFSET_SECONDS
+            val fracMillis = Math.floorMod(millis, 1_000L)
+            val frac = (fracMillis shl 32) / 1_000L
+            val packed = (secs shl 32) or (frac and 0xFFFF_FFFFL)
+            return ByteArray(8) { index -> (packed ushr (8 * (7 - index))).toByte() }
+        }
+
+        private const val NTP_EPOCH_OFFSET_SECONDS = 2_208_988_800L
     }
 }

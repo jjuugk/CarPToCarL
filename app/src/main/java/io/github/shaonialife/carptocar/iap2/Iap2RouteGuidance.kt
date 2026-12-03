@@ -90,7 +90,7 @@ object Iap2RouteGuidance {
     private const val STATE_CLEARED = 0
     private const val DRIVING_SIDE_RIGHT = 2
     private const val MAX_ROAD_BYTES = 64
-    private const val MAX_COMPONENTS_PER_LINK = 4
+    internal const val MAX_COMPONENTS_PER_LINK = 4
 
     /** 轮换索引上限：0x5201 的 0x0d 是 u16 对（0, index），留 2..255 足够一整程。 */
     private const val MAX_MANEUVER_INDEX = 255
@@ -390,7 +390,7 @@ object Iap2RouteGuidance {
             Iap2Csm.u8(0x07, DRIVING_SIDE_RIGHT) +
             Iap2Csm.string(0x08, "")
 
-    private fun parseComponentIds(body: ByteArray): List<Int> {
+    internal fun parseComponentIds(body: ByteArray): List<Int> {
         if (body.isEmpty()) return emptyList()
         val out = ArrayList<Int>(2)
         for (param in Iap2Csm.parseParams(body)) {
