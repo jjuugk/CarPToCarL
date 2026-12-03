@@ -1256,6 +1256,47 @@
                         app:track="@drawable/sw_track" />
                 </LinearLayout>
 
+                <!-- timesync 应答时钟域（实验，默认关）：DiPlay 0.2.22 一放音乐就因绝对 NTP 解释拆链 -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="对时应答用绝对时间"
+                            android:textColor="@color/m3_on_surface"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="timesync 应答的 t2/t3 改用手机墙钟 NTP64（与真实 iPhone 一致）。DiPlay 把时间当绝对 NTP 解释，单调时长会让它一放音乐就拆链。只对该类车机开启；下次连接生效。实验项，默认关闭。"
+                            android:textColor="@color/m3_on_var"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        xmlns:app="http://schemas.android.com/apk/res-auto"
+                        android:id="@+id/switchWallClockTiming"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track" />
+                </LinearLayout>
+
                 <TextView
                     android:id="@+id/btnRestartAudio"
                     android:layout_width="wrap_content"

@@ -52,6 +52,56 @@ class TimingServerTest {
     }
 
     @Test
+    fun wallClockNtpUses1900Epoch() {
+        // 1970-01-01T00:00:00Z = NTP 2208988800 (0x83AA7E80)
+        assertArrayEquals(
+            byteArrayOf(0x83.toByte(), 0xAA.toByte(), 0x7E.toByte(), 0x80.toByte(), 0, 0, 0, 0),
+            TimingServer.ntpFromWallClockMillis(0L),
+        )
+        // 半秒 = 2^31 分数位
+        assertArrayEquals(
+            byteArrayOf(0x83.toByte(), 0xAA.toByte(), 0x7E.toByte(), 0x80.toByte(), 0x80.toByte(), 0, 0, 0),
+            TimingServer.ntpFromWallClockMillis(500L),
+        )
+    }
+
+    @Test
+    fun buildResponseUsesWallClockOnlyWhenEnabled() {
+        val request = ByteArray(32)
+        request[0] = (2 shl 6).toByte()
+        request[1] = 0xD2.toByte()
+        request[3] = 7
+        val clientNanos = 987_654_321L
+        val packed = ByteBuffer.wrap(TimingServer.ntpFromNanos(clientNanos)).long
+        for (index in 0 until 8) {
+            request[24 + index] = (packed ushr (8 * (7 - index))).toByte()
+        }
+        val wallMillis = 1_764_739_200_123L
+
+        val wallResponse = TimingServer.buildResponse(
+            request,
+            nowNanos = 5_000_000_000L,
+            wallClockMillis = wallMillis,
+            wallClock = true,
+        )!!
+        val expectedWall = TimingServer.ntpFromWallClockMillis(wallMillis)
+        assertArrayEquals(request.copyOfRange(24, 32), wallResponse.copyOfRange(8, 16))
+        assertArrayEquals(expectedWall, wallResponse.copyOfRange(16, 24))
+        assertArrayEquals(expectedWall, wallResponse.copyOfRange(24, 32))
+
+        // 开关关：必须逐字节保持旧的单调时钟行为
+        val legacyResponse = TimingServer.buildResponse(
+            request,
+            nowNanos = 5_000_000_000L,
+            wallClockMillis = wallMillis,
+            wallClock = false,
+        )!!
+        val expectedLegacy = TimingServer.ntpFromNanos(5_000_000_000L)
+        assertArrayEquals(expectedLegacy, legacyResponse.copyOfRange(16, 24))
+        assertArrayEquals(expectedLegacy, legacyResponse.copyOfRange(24, 32))
+    }
+
+    @Test
     fun rejectsNonTimesyncPackets() {
         assertNull(TimingServer.buildResponse(ByteArray(8), 0))
         assertNull(TimingServer.buildResponse(ByteArray(32), 0)) // 全零：version=0

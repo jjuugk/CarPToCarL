@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.util.Log
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
+import io.github.shaonialife.carptocar.airplay.WallClockTimingOption
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioQueueOption
 import io.github.shaonialife.carptocar.bt.BluetoothStateReceiver
@@ -67,6 +68,9 @@ class SenderApp : Application() {
         VideoReadyGateOption.load(this)
         MfiCertBytesOption.load(this)
         FeatureTrimOption.load(this)
+        // timesync 应答时钟域（默认关 = 单调时钟旧行为）：DiPlay 0.2.22 一放音乐就
+        // 因绝对 NTP 解释把时钟拉飞，打开后 t2/t3 改填墙钟 NTP64。下次连接起效。
+        WallClockTimingOption.load(this)
         // 奔驰 MBUX 的两条逃生开关（都默认关，保持原行为）：
         //  - 建链期不断开蓝牙音频配置文件（守卫会把 ACL 一起拽掉 → bond-loss）
         //  - 音频优先 · 只发一次 RECORD（补发 RECORD 会被同毫秒拆链）

@@ -35,6 +35,7 @@ import androidx.core.graphics.drawable.DrawableCompat
 import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
+import io.github.shaonialife.carptocar.airplay.WallClockTimingOption
 import io.github.shaonialife.carptocar.amap.AmapNaviSource
 import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
 import io.github.shaonialife.carptocar.audio.AudioQueueOption
@@ -2407,6 +2408,21 @@ class MainActivity : AppCompatActivity() {
                     "已关闭——恢复等播放意图再申请主音频"
                 },
             )
+        }
+        // timesync 应答时钟域（实验，默认关）：DiPlay 0.2.22 把 t2/t3 当绝对 NTP 时间，
+        // 单调时长会让它算出 -125 年 offset，音频起来后第一次编 feedback 就 500 拆链。
+        val wallClockTimingSwitch = findViewById<SwitchCompat>(R.id.switchWallClockTiming)
+        wallClockTimingSwitch.isChecked = WallClockTimingOption.enabled
+        wallClockTimingSwitch.setOnCheckedChangeListener { _, checked ->
+            WallClockTimingOption.save(ctx, checked)
+            snack(
+                if (checked) {
+                    "已开启「对时应答用绝对时间」——下次连接起效（日志见 TIMING: 墙钟 NTP64 已开启）"
+                } else {
+                    "已关闭——timesync 应答恢复单调时钟旧行为，下次连接起效"
+                },
+            )
+            log("TIMING: 墙钟 NTP64 实验开关切到 ${if (checked) "开" else "关"}（下次连接起效）")
         }
         // 「立即重启一次」：不用下车按键也能验证这套动作通不通（同一段代码）。
         findViewById<TextView>(R.id.btnRestartAudio).setOnClickListener {
