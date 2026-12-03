@@ -37,6 +37,7 @@ import io.github.shaonialife.carptocar.bt.Iap2BluetoothServer
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarGpsFix
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.carlife.CarLifeMediaInfo
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol
 import io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide
@@ -1004,13 +1005,29 @@ object SessionController {
      * 去重保护：部分播放器（荣耀音乐等）会把「逐行歌词」写进 MediaSession title，
      * 导致每秒多次内容变化、且同一行会因多触发源（1s 轮询 + 会话回调 + metadata 回调）
      * 重复 publish。这里按 title+artist 去重，只在真正切歌/切歌词行时推一次。
+     *
+     * **歌词顶替 title 时，去重键必须取 [CarPlayNowPlaying.LyricTrack] 里的真实歌名**，
+     * 不能用顶替后的 `np.title`。iAP2 没有歌词字段，歌词只能借 title 出场，于是
+     * `np.title` 每行歌词都在变；拿它当键会让下面「歌名没变、只有歌词推进」的分支
+     * 永远不成立，每行歌词都走三链路全量推送。宝马 G38 2026-12-02 实车日志就是
+     * 这样一秒刷 3 帧全量 0x5001（WiFi + 蓝牙两条），把车机信息打死。符合上游
+     * 《无线 CarPlay 专辑封面全链路设计规范》3.4 节：完整曲目更新只用于切歌、
+     * 暂停/播放切换、首次订阅，逐行歌词属于「歌名未变」的歌词推进。
      */
     private fun pushNowPlayingAll() {
-        // 这里只要去重键（title|artist），不声明封面编号：真正的 0x5001 由各链路
+        // 这里只要去重键，不声明封面编号：真正的 0x5001 由各链路
         // 各自的 provider 构造（隧道带封面、蓝牙不带），这里先编码一遍纯属浪费。
         val np = buildNowPlaying(includeArtwork = false) ?: return
-        val key = "${np.title}|${np.artist}"
         val lyric = np.lyricTrack?.line
+        // 去重键修复只在 8.9.1 新通道启用。老通道（开关关）保持上游原版的
+        // title|artist 键，逐字节不变——8.6.8 的歌词来自 0x10035，其 title 本就
+        // 是真实歌名，不需要这层修复。
+        val key =
+            if (CarLifeLyricChannelOption.enabled891) {
+                nowPlayingDedupeKey(np)
+            } else {
+                "${np.title}|${np.artist}"
+            }
         val previous = lastPushedNowPlaying.getAndSet(key to lyric)
         if (previous != null && key == previous.first) {
             // 歌名没变、只有歌词推进到下一句：只补 WiFi 隧道那条。
@@ -8819,3 +8836,18 @@ internal fun pairingFallback(
     val usePlainSession = !pairingForbidden && (pairingUnsupported || attemptedPairing)
     return PairingFallback(useBtRetireHack = useBtRetireHack, usePlainSession = usePlainSession)
 }
+
+/**
+ * `pushNowPlayingAll` 的内容身份键（纯函数，逐行歌词不换键）。
+ *
+ * iAP2 没有歌词字段，歌词靠顶替 title 出场，所以 [CarPlayNowPlaying.title] 每行都在变。
+ * 但只要这条信息带着**已校验**的 [CarPlayNowPlaying.lyricTrack]，真实曲目身份就在
+ * `lyricTrack.title/artist` 里——拿它当键，逐行歌词就会命中「歌名没变、仅歌词推进」
+ * 的轻量分支；拿 `np.title` 当键则每行都被当成换歌，走 WiFi + 两条蓝牙的全量推送，
+ * 一秒数帧把宝马 G38 车机的媒体信息打死（2026-12-02 实车日志实证）。
+ *
+ * 没有歌词行时保持老键 `title|artist`，老路径逐字节不变。
+ */
+internal fun nowPlayingDedupeKey(np: CarPlayNowPlaying): String =
+    np.lyricTrack?.let { "${it.title}|${it.artist}" }
+        ?: "${np.title}|${np.artist}"

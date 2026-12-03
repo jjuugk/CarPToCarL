@@ -118,4 +118,33 @@ class CarLifeProtocolMediaTest {
     fun `超过二十四小时的进度判为字段错位`() {
         assertNull(CarLifeProtocol.parseMediaProgress(hex("7fffffff")))
     }
+
+    @Test
+    fun `8-9-1 的 0x10036 同时带进度与歌词`() {
+        // CarlifeMediaProgressBar{ field1=progressBar varint, field2=mediaLyric string }。
+        // 现场：curTime=29176ms / mediaLyric="It's not over, put me closer"。
+        val lyricBytes = "It's not over, put me closer".toByteArray(Charsets.UTF_8)
+        val payload =
+            CarLifeProtocol.pbVarint(1, 29_176) + CarLifeProtocol.pbBytes(2, lyricBytes)
+        val parsed = CarLifeProtocol.parseMediaProgressDetail(payload)
+        assertEquals(29_176, parsed.progressMs)
+        assertEquals("It's not over, put me closer", parsed.lyric)
+        // 老入口不变
+        assertEquals(29_176, CarLifeProtocol.parseMediaProgress(payload))
+    }
+
+    @Test
+    fun `8-6-8 的 0x10036 没有歌词字段`() {
+        val parsed = CarLifeProtocol.parseMediaProgressDetail(hex("08c3a401"))
+        assertEquals(21_059, parsed.progressMs)
+        assertNull(parsed.lyric)
+    }
+
+    @Test
+    fun `空歌词不算一行`() {
+        val payload = byteArrayOf(0x08, 0x01, 0x12, 0x00)
+        val parsed = CarLifeProtocol.parseMediaProgressDetail(payload)
+        assertEquals(1, parsed.progressMs)
+        assertNull(parsed.lyric)
+    }
 }
