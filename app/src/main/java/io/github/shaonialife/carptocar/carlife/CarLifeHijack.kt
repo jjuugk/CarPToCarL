@@ -1223,6 +1223,7 @@ object CarLifeHijack {
                         synchronized(audioPlaybackLock) { audioSink === sink && mediaPlayback.playing }
                     },
                     onMediaInfo = { info -> onMediaInfo(info) },
+                    onMediaLyric = { lyric -> onMediaLyric(lyric) },
                     onMediaProgress = { ms -> onMediaProgress(ms) },
                     onNaviNextTurn = { info -> onNaviNextTurn(info) },
                     navigationNowPlayingEnabled = { navigationNowPlayingEnabled },
@@ -1763,6 +1764,52 @@ object CarLifeHijack {
         mediaInfoSnapshot = MediaInfoSnapshot(info, song, android.os.SystemClock.uptimeMillis())
         mediaInfoListeners.forEach { runCatching { it(info) } }
     }
+
+    /**
+     * 8.9.1 新歌词通路（`0x10036` field 2 `mediaLyric`）的入口。
+     *
+     * 合成一条与 0x10035 老歌词同形状的信息后交给 [onMediaInfo]，
+     * 这样 [LyricLines] 归属校验、歌词新鲜期、封面去重、0x5001 歌词分阶段全部复用，
+     * 不需要在 iAP2 层新开字段（iAP2 的 NowPlayingUpdate 本来也没有歌词字段）。
+     */
+    private fun onMediaLyric(lyric: String) {
+        // 老通道（8.6.8）下歌词只走 0x10035 的 song 字段，这里一律不介入，
+        // 保证关闭开关时整个桥接链路逐字节不生效。
+        if (!CarLifeLyricChannelOption.enabled891) return
+        val base = mediaInfoSnapshot?.song
+        val synthetic = LyricProgressBridge.synthesize(base, lyric)
+        if (synthetic == null) {
+            if (lastLyricBridgeSkip == null || android.os.SystemClock.uptimeMillis() - lastLyricBridgeSkip!! > 10_000L) {
+                lastLyricBridgeSkip = android.os.SystemClock.uptimeMillis()
+                logSink?.invoke(
+                    "CARLIFE: 0x10036 歌词「${lyric.take(24)}」暂不显示——" +
+                        if (base == null) "还没有 0x10035 真实曲目基线" else "基线不是有效曲目",
+                )
+            }
+            return
+        }
+        lastLyricBridgeSkip = null
+        // 8.9.1 的 mediaLyric 随 0x10036 每秒下发，同一行会在若干拍里反复出现
+        // （12-02 实车日志里同一行 4ms 内到了 3 次，再叠加 MediaSession 回调）。
+        // 老 8.6.8 的歌词行是 0x10035 换行才推一次，没有这种重复。这里补上等价的
+        // 「换行才投递」闸门：同一行不进管线，切歌强制放行。切歌判据用真实曲目的
+        // 歌名+歌手（任何版本都稳定存在），不用 songId——它可能是空串。
+        val baselineId = base?.let { "${it.song}|${it.artist}" }
+        val baselineChanged = baselineId != lastLyricBaselineId
+        if (!baselineChanged && lyric == lastLyricLine) return
+        lastLyricLine = lyric
+        lastLyricBaselineId = baselineId
+        onMediaInfo(synthetic)
+    }
+
+    /** 「歌词没有基线」提示的限频时刻；拿到基线后清零。 */
+    private var lastLyricBridgeSkip: Long? = null
+
+    /** 换行闸门：同一句歌词反复到达时只投递一次；切歌（真实曲目歌名/歌手变化）强制放行。 */
+    private var lastLyricLine: String? = null
+
+    @Volatile
+    private var lastLyricBaselineId: String? = null
 
     // ---- 触控回传（车机 → 手机）----
 

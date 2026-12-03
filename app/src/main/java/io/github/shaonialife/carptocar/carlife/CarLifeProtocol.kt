@@ -784,6 +784,9 @@ internal object CarLifeProtocol {
     /**
      * 解析媒体进度（`MD_MEDIA_PROGRESS` / 0x10036）载荷，单位 ms。
      *
+     * **只等价于 [parseMediaProgressDetail].progressMs**；歌词请走结构化版本。
+     * 保留这个签名是为了不动 8.8.5 及更早版本的既有调用点与测试。
+     *
      * 两条路径：
      *  1. protobuf field 1 的 varint（`0x08 <varint>`）——8.8.5 实际形态；
      *  2. 裸 u32 大端（旧引擎可能直接给 4 字节），作为兼容保留。
@@ -793,9 +796,37 @@ internal object CarLifeProtocol {
      * 当成大端最高位就成了那个天文数字；按 varint 解回来是 21.1s，且逐拍 +10 秒。
      * 校验作为兜底：解析失败返回 null，调用方只打诊断，不把垃圾值送进车机进度条。
      */
-    fun parseMediaProgress(payload: ByteArray): Int? {
+    fun parseMediaProgress(payload: ByteArray): Int? = parseMediaProgressDetail(payload).progressMs
+
+    /**
+     * 解析 `0x10036` 的结构化结果。
+     *
+     * ## 8.9.1 起歌词也走这条路
+     *
+     * 反编译 CarLife+ 8.9.1（`com.baidu.carlife.oppo` / versionCode 279）的
+     * `MusicInfoSender.sendTimeStampToVehicle()`：它把进度和歌词一起塞进
+     * `CarlifeMediaProgressBar` 发给车机，serviceType 仍是 **0x10036**，但 proto 多了第二项：
+     *
+     * ```
+     * field 1 : progressBar (varint)   ← 老版本就有
+     * field 2 : mediaLyric  (string)   ← 8.9.1 新增，逐行歌词
+     * ```
+     *
+     * 字段号实读字节码：`PROGRESSBAR_FIELD_NUMBER = 1`、`MEDIALYRIC_FIELD_NUMBER = 2`。
+     * 入口 Intent extra 也叫 `mediaLyric`（由 Car+ 的 `carlife_vehicle_music_progress`
+     * 推来）。8.6.8 全 dex 既没有这个字段也没有这个 action——旧歌词只走 0x10035 的
+     * `song` 字段（见 [LyricLines]）。
+     *
+     * 旧实现 `wireType == 2` 一律跳过，于是歌词到达手机却被静默丢弃：
+     * 进度照常显示、0x10035 的歌名/封面照常显示，**只有歌词没了**（2026-12-02 实车现象）。
+     *
+     * 本函数兼容两种形态：8.8.5 及更早版本没有 field 2，[lyric] 为 null；
+     * 裸 u32 大端的旧进度包仍按老规则兜底。
+     */
+    fun parseMediaProgressDetail(payload: ByteArray): CarLifeMediaProgress {
         var index = 0
         var found: Int? = null
+        var lyric: String? = null
         while (index < payload.size) {
             val tag = payload[index].toInt() and 0xFF
             index++
@@ -810,7 +841,13 @@ internal object CarLifeProtocol {
 
                 wireType == 2 -> {
                     val length = readVarint(payload, index)
-                    index += varintLen(payload, index) + length
+                    index += varintLen(payload, index)
+                    val start = index
+                    val end = (start + length).coerceAtMost(payload.size)
+                    if (field == 2 && length > 0 && start < end) {
+                        lyric = String(payload, start, end - start, Charsets.UTF_8)
+                    }
+                    index = end
                 }
 
                 wireType == 5 -> index += 4
@@ -818,16 +855,16 @@ internal object CarLifeProtocol {
                 else -> break
             }
         }
-        found?.takeIf { it in 0..MAX_SANE_PROGRESS_MS }?.let { return it }
-        if (payload.size == 4) {
+        var progress = found?.takeIf { it in 0..MAX_SANE_PROGRESS_MS }
+        if (progress == null && payload.size == 4) {
             val raw =
                 ((payload[0].toInt() and 0xFF) shl 24) or
                     ((payload[1].toInt() and 0xFF) shl 16) or
                     ((payload[2].toInt() and 0xFF) shl 8) or
                     (payload[3].toInt() and 0xFF)
-            if (raw in 0..MAX_SANE_PROGRESS_MS) return raw
+            if (raw in 0..MAX_SANE_PROGRESS_MS) progress = raw
         }
-        return null
+        return CarLifeMediaProgress(progressMs = progress, lyric = lyric?.trim()?.takeIf { it.isNotEmpty() })
     }
 
     /** 合理的播放进度上限：24 小时。 */
@@ -960,6 +997,16 @@ data class CarLifeMediaInfo(
     val playlistNum: Int,
     val songId: String,
     val mode: Int,
+)
+
+/**
+ * `0x10036`（`MD_MEDIA_PROGRESS`）的结构化载荷。
+ *
+ * 8.9.1 起 [lyric] 非空：逐行歌词随进度一起下发；8.6.8/8.8.5 没有这一项。
+ */
+data class CarLifeMediaProgress(
+    val progressMs: Int?,
+    val lyric: String?,
 )
 
 /**

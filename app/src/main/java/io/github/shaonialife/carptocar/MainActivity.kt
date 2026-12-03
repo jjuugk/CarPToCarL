@@ -52,6 +52,7 @@ import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.AmcarMicUplinkOption
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
@@ -2260,6 +2261,27 @@ class MainActivity : AppCompatActivity() {
             refreshQueue()
             snack("音频队列治理：${AudioQueueOption.label}（下次连接起效）")
             log("AUDIO: 队列治理开关切到 ${AudioQueueOption.label}（下次连接起效）")
+        }
+
+        // CarLife 歌词通道（默认关 = 8.6.8 老通道；开 = 8.9.1 新通道）。
+        // 两个版本的歌词走不同报文，拨错就是「歌词消失」或「推送风暴打死车机」，
+        // 所以交给用户按手机上的 CarLife 版本明确选择。
+        val lyricChannelRow = findViewById<android.view.View>(R.id.rowCarLifeLyricChannel)
+        val lyricChannelSwitch = findViewById<SwitchCompat>(R.id.switchCarLifeLyricChannel)
+        val lyricChannelNote = findViewById<TextView>(R.id.carLifeLyricChannelNote)
+
+        fun refreshLyricChannel() {
+            lyricChannelSwitch.isChecked = CarLifeLyricChannelOption.enabled891
+            lyricChannelNote.text = CarLifeLyricChannelOption.note
+        }
+
+        refreshLyricChannel()
+        lyricChannelRow.setOnClickListener {
+            val next = !CarLifeLyricChannelOption.enabled891
+            CarLifeLyricChannelOption.save(ctx, next)
+            refreshLyricChannel()
+            snack("CarLife 歌词通道：${CarLifeLyricChannelOption.label}（下次连接起效）")
+            log("CARLIFE: 歌词通道切到 ${CarLifeLyricChannelOption.label}（下次连接起效）")
         }
 
         // 三项连接实验（都默认关，都"下次连接起效"）：接线方式与上面一致——
