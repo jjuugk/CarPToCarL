@@ -86,6 +86,8 @@ class VirtualIap2Link(
     private val controlChannelEnabled: () -> Boolean = { true },
     /** 跨蓝牙/Wi-Fi 一致的设备 UUID 提供者（0x4E0C）；为 null 时退回随机 UUID（单测默认）。 */
     private val deviceUuidProvider: (() -> String?)? = null,
+    /** 已确认的同首歌词在间奏时继续显示，由 /info 车型启用。 */
+    private val holdLyricsDuringGaps: Boolean = false,
 ) {
     fun interface TunnelWriter {
         fun writeIapBytes(bytes: ByteArray): Boolean
@@ -194,6 +196,10 @@ class VirtualIap2Link(
         val packageName: String?,
         val firstSeenAtMs: Long,
         val line: String? = null,
+        val album: String? = null,
+        val durationMs: Int = 0,
+        val itemId: Long? = null,
+        val holdingLine: Boolean = false,
     )
 
     private var lyricStage: LyricStage? = null
@@ -1790,6 +1796,7 @@ class VirtualIap2Link(
 
     /** 锁内只读锁外快照；provider 调用见 [refreshHostSnapshots]。 */
     private fun displayNowPlaying(): CarPlayNowPlaying? {
+        if (holdLyricsDuringGaps && snapshotNowPlaying == null) lyricStage = null
         val overlay = if (nowPlayingOverrideSubscribed) snapshotOverride else null
         if (overlay == null) return snapshotNowPlaying
         return if (overlay.navigationArtwork && navigationArtworkUnavailable) {
@@ -1820,15 +1827,33 @@ class VirtualIap2Link(
      * - 换曲后的 [LYRIC_TITLE_HOLD_MILLIS] 内：title = 歌名，artist = 歌手；
      * - 之后：title = 当前歌词行，artist = 歌名。
      *
-     * 没有已校验歌词行（[CarPlayNowPlaying.lyricTrack] 为 null）或这是导航覆盖层时，
-     * 原样返回入参——那些路径的报文与旧版完全一致。
+     * 开启间奏保留时，当前曲目仍在播放且元数据匹配才沿用上一行；导航覆盖层独立显示。
      */
     private fun stagedNowPlaying(
         np: CarPlayNowPlaying,
         now: Long,
     ): Pair<CarPlayNowPlaying, LyricStage?> {
         val lyric = np.lyricTrack
-        if (lyric == null || np.navigationOverlay) return np to null
+        if (np.navigationOverlay) return np to null
+        if (lyric == null) {
+            if (!holdLyricsDuringGaps || np.status != Iap2NowPlaying.STATUS_PLAYING) return np to null
+            val previous = lyricStage ?: return np to null
+            val line = previous.line ?: return np to null
+            // 歌词来源过了新鲜期，入参改用 MediaSession 的真实歌名。用曲目元数据重新核对归属。
+            if (previous.title != np.title?.trim() ||
+                previous.artist != np.artist?.trim()?.takeIf { it.isNotEmpty() } ||
+                previous.packageName != np.appBundleId ||
+                (previous.album != null && np.album != null && previous.album != np.album.trim()) ||
+                (previous.durationMs > 0 && np.durationMs > 0 &&
+                    kotlin.math.abs(previous.durationMs - np.durationMs) >= 1_000) ||
+                (previous.itemId != null && np.itemId != null && previous.itemId != np.itemId) ||
+                now - previous.firstSeenAtMs < LYRIC_TITLE_HOLD_MILLIS
+            ) {
+                return np to null
+            }
+            if (!previous.holdingLine) log("IAPLINK: 0x5001 间奏保留上一句（歌名=「${previous.title}」）")
+            return np.copy(title = line, artist = previous.title) to previous.copy(holdingLine = true)
+        }
         val songTitle = lyric.title?.trim()?.takeIf { it.isNotEmpty() } ?: return np to null
         val songArtist = lyric.artist?.trim()?.takeIf { it.isNotEmpty() }
         val packageName = np.appBundleId
@@ -1845,6 +1870,10 @@ class VirtualIap2Link(
                 artist = songArtist ?: known?.artist,
                 packageName = packageName ?: known?.packageName,
                 line = lyric.line ?: known?.line,
+                album = np.album?.trim()?.takeIf { it.isNotEmpty() },
+                durationMs = np.durationMs,
+                itemId = np.itemId,
+                holdingLine = false,
             )
         if (known == null) {
             log("IAPLINK: 0x5001 歌词分阶段（歌名=「$songTitle」歌手=「${stage.artist ?: "?"}」）")
@@ -1889,16 +1918,13 @@ class VirtualIap2Link(
         val artworkFits = minPayload <= engine.maxPayloadBytes
         val source = if (np.artworkId != null && (artworkId == null || !artworkFits)) np.copy(artworkId = null) else np
         val (display, stage) = stagedNowPlaying(source, nowMillis())
+        if (stage != null || (holdLyricsDuringGaps && !source.navigationOverlay)) lyricStage = stage
         val key = nowPlayingKey(display)
-        if (onlyIfChanged && key == lastPushedNowPlayingKey) {
-            if (stage != null) lyricStage = stage
-            return false
-        }
+        if (onlyIfChanged && key == lastPushedNowPlayingKey) return false
         if (artworkId != null && !artworkFits) {
             log("IAPLINK: 封面 id=$artworkId 需要 ${minPayload}B，协商载荷上限 ${engine.maxPayloadBytes}B——0x5001 不宣告编号")
         }
         sendRawCsmLocked(buildNowPlayingUpdate(display))
-        if (stage != null) lyricStage = stage
         lastPushedNowPlayingKey = key
         val id = display.artworkId ?: return true
         if (id == artworkDeliveredId || id == artworkPendingId) return true

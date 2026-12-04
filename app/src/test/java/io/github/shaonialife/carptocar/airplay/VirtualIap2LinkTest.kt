@@ -67,6 +67,7 @@ class VirtualIap2LinkTest {
     private class Harness(
         controlChannelEnabled: Boolean = true,
         deviceUuid: String? = null,
+        holdLyricsDuringGaps: Boolean = false,
     ) {
         val controlSent = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
         val allControl = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
@@ -110,6 +111,7 @@ class VirtualIap2LinkTest {
                 nowPlayingOverride = { nowPlayingOverride },
                 controlChannelEnabled = { controlChannelEnabled },
                 deviceUuidProvider = deviceUuid?.let { fixed -> { fixed } },
+                holdLyricsDuringGaps = holdLyricsDuringGaps,
             ).also { link ->
                 link.onArtworkCancelled = { id ->
                     cancelledArtworkIds += id
@@ -1471,6 +1473,65 @@ class VirtualIap2LinkTest {
         val last = h.lastRawFrameOf(0x5001)!!
         assertEquals("普通歌名", nowPlayingText(last, 0, 0x0001))
         assertEquals("歌手", nowPlayingText(last, 0, 0x000C))
+    }
+
+    @Test
+    fun mbuxKeepsCurrentLyricThroughInstrumentalAndClearsItOnTrackChange() {
+        val h = Harness(holdLyricsDuringGaps = true)
+        h.readyForSubscriptions()
+        val first = song("第一首").copy(itemId = 11L, appBundleId = "example.player")
+        h.nowPlaying = first.copy(lyricTrack = CarPlayNowPlaying.LyricTrack(first.title, first.artist, "第一句"))
+        h.carSends(0x5000)
+        h.clock += VirtualIap2Link.LYRIC_TITLE_HOLD_MILLIS
+        assertTrue(h.link.pushNowPlaying())
+        h.flushWire()
+        assertEquals("第一句", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+
+        h.nowPlaying = first.copy(elapsedMs = 16_000)
+        repeat(15) {
+            h.clock += 1_000
+            h.flushWire()
+        }
+        assertTrue(h.link.pushNowPlaying())
+        h.flushWire()
+        assertEquals("第一句", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+        assertEquals("第一首", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x000C))
+
+        h.nowPlaying = first.copy(lyricTrack = CarPlayNowPlaying.LyricTrack(first.title, first.artist, "下一句"))
+        assertTrue(h.link.pushNowPlaying())
+        h.flushWire()
+        assertEquals("下一句", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+
+        // Same title and artist, different recording.
+        h.nowPlaying = first.copy(itemId = 12L)
+        assertTrue(h.link.pushNowPlaying())
+        h.flushWire()
+        assertEquals("第一首", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+        assertEquals("歌手", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x000C))
+
+        h.nowPlaying = first
+        assertTrue(h.link.pushNowPlaying())
+        h.flushWire()
+        assertEquals("第一首", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+    }
+
+    @Test
+    fun otherReceiversKeepOrdinaryMetadataWhenLyricSourceExpires() {
+        val h = Harness()
+        h.readyForSubscriptions()
+        val track = song("第一首")
+        h.nowPlaying = track.copy(lyricTrack = CarPlayNowPlaying.LyricTrack(track.title, track.artist, "第一句"))
+        h.carSends(0x5000)
+        h.clock += VirtualIap2Link.LYRIC_TITLE_HOLD_MILLIS
+        assertTrue(h.link.pushNowPlaying())
+        h.flushWire()
+        assertEquals("第一句", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+
+        h.nowPlaying = track
+        h.clock += VirtualIap2Link.NOW_PLAYING_POLL_MILLIS
+        h.flushWire()
+        assertEquals("第一首", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x0001))
+        assertEquals("歌手", nowPlayingText(h.lastRawFrameOf(0x5001)!!, 0, 0x000C))
     }
 
     @Test
