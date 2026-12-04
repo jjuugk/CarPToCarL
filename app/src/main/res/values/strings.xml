@@ -23,4 +23,5 @@
     <string name="discoverable_request_note">已配对车机按配对关系回连，不需要可被发现。仅当车机扫描列表里看不到本机时再开</string>
     <string name="nav_maneuver_rotate_label">换转向时换新 maneuver 索引</string>
     <string name="nav_maneuver_rotate_note">关（默认）：仪表 maneuver 索引恒为 2。仅在箭头卡住不跟着变时打开排查</string>
+    <string name="steering_phone_permission_label">授权车机接听和挂断电话</string>
 </resources>

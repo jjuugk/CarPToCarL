@@ -68,6 +68,8 @@ import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.input.KnobReports
 import io.github.shaonialife.carptocar.input.KnobRouter
 import io.github.shaonialife.carptocar.input.MediaKeyRoute
+import io.github.shaonialife.carptocar.input.SteeringPhoneButtons
+import io.github.shaonialife.carptocar.input.SteeringTouchPad
 import io.github.shaonialife.carptocar.input.TouchReports
 import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
@@ -1794,7 +1796,7 @@ object SessionController {
         )
 
     /**
-     * 旋钮动作 → CarLife 原生硬键 0x68008。仅当 [KnobHardKeyOption.enabled] 时调用。
+     * 旋钮与独立返回键 → CarLife 原生硬键 0x68008。
      *
      * 反编译实证的键码：6=顺时针 / 7=逆时针 / 20=按下确认 / 14=返回。
      * 前两项在 CarLife+ 内部有 `MultiScreenManager.isRemoteAlive()` 前置门——
@@ -7587,6 +7589,11 @@ object SessionController {
                                         ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
                             }
                             val pendingScreenRequestFromCarUi = AtomicBoolean(false)
+                            val steeringPads = setup.hidDescriptors.filterValues { SteeringTouchPad.supports(it) }
+                                .mapValues { SteeringTouchPad() }
+                            val steeringPhones = setup.hidDescriptors.filterValues { SteeringPhoneButtons.supports(it) }
+                                .mapValues { SteeringPhoneButtons() }
+                            val heldBackKeys = mutableSetOf<String>()
                             val eventChannelOk =
                                 client.connectEventChannel(sessionKey, setup) { command ->
                                     if (!ownsAttempt(attempt) || currentClient !== client) return@connectEventChannel
@@ -7617,6 +7624,28 @@ object SessionController {
                                                     "（报告 ${report?.size ?: 0}B）",
                                             )
                                         }
+                                        val steeringPad = steeringPads[uuidKey]
+                                        val steeringPhone = steeringPhones[uuidKey]
+                                        if (report != null && steeringPad != null) {
+                                            steeringPad.onReport(report)?.let { direction ->
+                                                appendLog("EVENT: 方向盘触控板 uuid=$uuidKey → ${direction.name}")
+                                                KnobRouter.onSwipe(direction)
+                                            }
+                                            return@connectEventChannel
+                                        }
+                                        if (report != null && steeringPhone != null) {
+                                            steeringPhone.onReport(report)?.let { action ->
+                                                appendLog("EVENT: 车机电话键 uuid=$uuidKey → ${action.name}")
+                                                appContext?.let { app ->
+                                                    app.mainExecutor.execute {
+                                                        if (ownsAttempt(attempt) && currentClient === client) {
+                                                            SteeringPhoneButtons.dispatch(app, action, ::appendLog)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            return@connectEventChannel
+                                        }
                                         // 车机媒体键（Consumer Control）走 hidSendReport 通路，
                                         // 判定**以设备描述符为准**（不按 uuid、不按车机型号写死）：
                                         // 描述符声明了 Consumer 页(0x0C)的设备才当媒体键，报告字节是
@@ -7632,6 +7661,17 @@ object SessionController {
                                         // Wheel，所以这个判据不会误伤——与 ConsumerKeys 一样按描述符
                                         // 判定，不按型号或 uuid 写死（见 KnobReports 的 KDoc）。
                                         val knobLayout = descriptor?.let(KnobReports::parseLayout)
+                                        val consumerUsages =
+                                            if (keyMap != null && report != null) keyMap.usagesFor(report) else emptyList()
+                                        val backPressed = knobLayout == null && ConsumerKeys.AC_BACK in consumerUsages
+                                        if (backPressed) {
+                                            if (heldBackKeys.add(uuidKey)) {
+                                                appendLog("EVENT: 车机返回键 uuid=$uuidKey → CarLife")
+                                                dispatchKnobHardKey(CarLifeProtocol.HardKey.KNOB_BACK)
+                                            }
+                                        } else {
+                                            heldBackKeys.remove(uuidKey)
+                                        }
                                         val rawValue =
                                             report
                                                 ?.takeIf { it.isNotEmpty() }
@@ -7647,7 +7687,7 @@ object SessionController {
                                                 // `09 b5 09 b6 09 b0 … 81 02` → 按下一首报 0x01、
                                                 // 上一首报 0x02、播放报 0x04。1.2.52 之前这三个值全被
                                                 // 判成「未知(0x01)」丢掉，表现就是方向盘切歌完全没反应。
-                                                descriptor != null -> keyMap?.usagesFor(report ?: ByteArray(0))?.firstOrNull()
+                                                descriptor != null -> consumerUsages.firstOrNull { !backPressed || it != ConsumerKeys.AC_BACK }
                                                 // 描述符缺失（未知车机）：保守回退——仅 1 字节报告，
                                                 // 值当 Usage ID 直读
                                                 report != null && report.size == 1 -> rawValue?.takeIf { it != 0 }
@@ -7752,7 +7792,7 @@ object SessionController {
                                             // usage 不在描述符里（语音键 0xCF 常是这种）。以前全静默，
                                             // 表现是「按了语音键日志一个字都没有」，分不清谁的问题。
                                             val unmapped = rawValue ?: 0
-                                            if (unmapped != 0 && consumerUnknownCount < UNKNOWN_CONSUMER_LOG_LIMIT) {
+                                            if (!backPressed && unmapped != 0 && consumerUnknownCount < UNKNOWN_CONSUMER_LOG_LIMIT) {
                                                 consumerUnknownCount += 1
                                                 appendLog(
                                                     "EVENT: HID 报告 uuid=$uuid 值=0x%02x 映射不到 usage"
