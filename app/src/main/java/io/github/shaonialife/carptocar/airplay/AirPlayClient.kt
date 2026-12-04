@@ -2579,6 +2579,8 @@ class AirPlayClient(
                     artworkProvider = { id -> artworkSource?.invoke(id) },
                     controlChannelEnabled = { cipher != null },
                     deviceUuidProvider = { DeviceIdentity.deviceUuid(sessionDeviceId ?: setupDeviceId()) },
+                    holdLyricsDuringGaps =
+                        (negotiatedInfo?.get("model") as? String).equals("MB_D-M-6", ignoreCase = true),
                 ).also {
                     it.onMediaKey = { keyCode -> onMediaKey?.invoke(keyCode) }
                     it.onHidKeysReleased = { usages -> onHidKeysReleased?.invoke(usages) }

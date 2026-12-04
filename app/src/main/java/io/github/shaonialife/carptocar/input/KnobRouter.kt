@@ -52,8 +52,7 @@ object KnobRouter {
 
     /** 一次动作：转动若干格，或按下。 */
     private class Command(
-        val steps: Int,
-        val press: Boolean,
+        val direction: SteeringTouchPad.Direction?,
     )
 
     private val queue = LinkedBlockingDeque<Command>(MAX_QUEUE)
@@ -81,13 +80,15 @@ object KnobRouter {
     /** 旋钮转动（[steps] >0 顺时针、<0 逆时针）。 */
     fun onSteps(steps: Int) {
         if (steps == 0) return
-        enqueue(Command(steps, press = false))
+        enqueue(Command(if (steps > 0) SteeringTouchPad.Direction.UP else SteeringTouchPad.Direction.DOWN))
     }
 
     /** 旋钮按下。 */
     fun onPress() {
-        enqueue(Command(0, press = true))
+        enqueue(Command(null))
     }
+
+    internal fun onSwipe(direction: SteeringTouchPad.Direction) = enqueue(Command(direction))
 
     /** 会话结束/断开时调用：清锚点与队列。 */
     fun reset() {
@@ -138,7 +139,8 @@ object KnobRouter {
                 continue
             }
             try {
-                if (command.press) tap() else swipe(command.steps)
+                val direction = command.direction
+                if (direction == null) tap() else swipe(direction)
             } catch (error: Exception) {
                 logSink?.invoke("KNOB: 动作执行异常 - ${error.message}")
             }
@@ -151,23 +153,26 @@ object KnobRouter {
      *
      * 顺时针 = 「下一项」= 内容向下滚 = 手指**向上**划（终点在起点上方）。
      */
-    private fun swipe(steps: Int) {
-        val (x, y) = anchor()
-        val up = steps > 0
-        val startY = if (up) y + SWIPE_HALF_PX else y - SWIPE_HALF_PX
-        val endY = if (up) y - SWIPE_HALF_PX else y + SWIPE_HALF_PX
-        logSink?.invoke(
-            "KNOB: 转动 ${if (steps > 0) "+$steps" else "$steps"} → " +
-                "${if (up) "向上" else "向下"}滑动 ($x,$startY)→($x,$endY)",
-        )
-        if (!CarLifeHijack.handleTouch(0, x, startY, true)) return
+    private fun swipe(direction: SteeringTouchPad.Direction) {
+        val (anchorX, y) = anchor()
+        val margin = SWIPE_HALF_PX + 8
+        val x = if (direction.dx == 0) anchorX else {
+            anchorX.coerceIn(margin, (CarLifeHijack.canvasWidthPx - margin).coerceAtLeast(margin))
+        }
+        val startX = x - direction.dx * SWIPE_HALF_PX
+        val startY = y - direction.dy * SWIPE_HALF_PX
+        val endX = x + direction.dx * SWIPE_HALF_PX
+        val endY = y + direction.dy * SWIPE_HALF_PX
+        logSink?.invoke("KNOB: 滑动 ${direction.name} ($startX,$startY)→($endX,$endY)")
+        if (!CarLifeHijack.handleTouch(0, startX, startY, true)) return
         for (index in 1..SWIPE_MOVES) {
             sleep(SWIPE_STEP_MS)
+            val px = startX + (endX - startX) * index / SWIPE_MOVES
             val py = startY + (endY - startY) * index / SWIPE_MOVES
-            CarLifeHijack.handleTouch(0, x, py, true)
+            CarLifeHijack.handleTouch(0, px, py, true)
         }
         sleep(SWIPE_STEP_MS)
-        CarLifeHijack.handleTouch(0, x, endY, false)
+        CarLifeHijack.handleTouch(0, endX, endY, false)
     }
 
     /** 按下 → 点一下锚点。 */
