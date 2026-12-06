@@ -53,6 +53,7 @@ import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
+import io.github.shaonialife.carptocar.iap2.ArtworkLargeIdOption
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
@@ -2212,6 +2213,14 @@ class MainActivity : AppCompatActivity() {
         npFireForget.setOnCheckedChangeListener { _, checked ->
             NowPlayingFireAndForgetOption.setEnabled(ctx, checked)
             snack("媒体更新已${if (checked) "改为发后不管" else "恢复等 ACK"}（下次推送起效）")
+        }
+
+        // 封面编号 128..254（实验，默认关）：下一张新封面起效，不需要重连
+        val artworkLargeIdSwitch = findViewById<SwitchCompat>(R.id.switchArtworkLargeId)
+        artworkLargeIdSwitch.isChecked = ArtworkLargeIdOption.enabled
+        artworkLargeIdSwitch.setOnCheckedChangeListener { _, checked ->
+            ArtworkLargeIdOption.setEnabled(ctx, checked)
+            snack("封面编号已改为${if (checked) "128..254（实验）" else "1..254（默认）"}（下一张新封面起效）")
         }
 
         // 封面协议增强（实验，默认关）：开/关即时生效，不需要重连

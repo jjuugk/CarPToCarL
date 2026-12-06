@@ -47,6 +47,7 @@ import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
 import io.github.shaonialife.carptocar.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.iap2.ArtworkDedupe
+import io.github.shaonialife.carptocar.iap2.ArtworkLargeIdOption
 import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
@@ -535,6 +536,7 @@ object SessionController {
         // 尚未实车逐项验证的行为，关闭时已通车型报文逐字节不变。
         ArtworkProtocolOption.load(context.applicationContext)
         NowPlayingFireAndForgetOption.load(context.applicationContext)
+        ArtworkLargeIdOption.load(context.applicationContext)
         // AirPlay 通道增强：两个独立开关都默认关（KeepAlive 单独可回退）
         AirPlayTransportOption.load(context.applicationContext)
         // 高德数据源：开关打开才绑定（不打开就不碰高德的私有服务，连包都懒得查）。
@@ -1198,7 +1200,11 @@ object SessionController {
     private val musicArtwork = ArtworkDedupe { allocateArtworkId(exclude = navigationArtwork?.id ?: 0) }
     private var musicArtworkClient: AirPlayClient? = null
 
-    /** 标识符分配序号，1..254 循环 —— **换了 id 车机才会重新要图**（同 id 走它的缓存）。 */
+    /**
+     * 标识符分配序号 —— **换了 id 车机才会重新要图**（同 id 走它的缓存）。
+     * 默认 1..254 循环（HYDRA id=6 实车可用）；[ArtworkLargeIdOption] 打开时改走
+     * 规范建议的 128..254（避开车机保留的 0..127）。切换即时生效，下一张新封面起算。
+     */
     private var artworkSeq: Int = 0
 
     /** 导航封面连续被车机 CANCEL 的次数；只有真换箭头/深底开关才归零。 */
@@ -1261,7 +1267,7 @@ object SessionController {
     // 音乐封面与箭头共享同一个车机编号空间，环回时避开另一张仍保留的图片。
     private fun allocateArtworkId(exclude: Int): Int {
         do {
-            artworkSeq = artworkSeq % 254 + 1
+            artworkSeq = ArtworkLargeIdOption.nextId(artworkSeq)
         } while (artworkSeq == exclude)
         return artworkSeq
     }
