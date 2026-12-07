@@ -55,7 +55,7 @@ class SenderApp : Application() {
         CarGpsOption.load(this)
         // 方向盘语音键手势（默认开）：短按三次重启音频。按键线程每按一次都会读
         VoiceKeyGesture.load(this)
-        // 旋钮原生硬键（2026-12-02 起默认开启，左旋 0x15 / 右旋 0x16 / 按下 0x14）：
+        // 旋钮原生硬键实验（默认关）+ 方向反转（默认开，这台车实测需反转）：
         // 会话收帧线程每格会读，启动时载入一次。漏了这行会让偏好重启后丢失、开关形同虚设。
         KnobHardKeyOption.load(this)
         // CarLife 歌词通道（默认关 = 8.6.8 老通道；开 = 8.9.1 新通道）：建会话时读一次

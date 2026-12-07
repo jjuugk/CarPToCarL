@@ -2427,7 +2427,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 旋钮走 CarLife 原生硬键（2026-12-02 起默认开启，映射方向键 0x15/0x16）。
+        // 旋钮走 CarLife 原生硬键（debug 实验，默认关）。
         val knobHardKeyRow = findViewById<android.view.View>(R.id.rowKnobHardKey)
         val knobHardKeySwitch = findViewById<SwitchCompat>(R.id.switchKnobHardKey)
 
@@ -2441,12 +2441,35 @@ class MainActivity : AppCompatActivity() {
             refreshKnobHardKey()
             snack(
                 if (next) {
-                    "旋钮发 0x68008 方向键（左旋 0x15 / 右旋 0x16 / 按下 0x14）——下次连接生效。"
+                    "旋钮改发 0x68008 硬键（6/7/20）——下次连接生效。" +
+                        "验证：先让 CarLife+ 开始播放，日志「引擎焦点: 音乐=1」时转旋钮，" +
+                        "看焦点是否随 6/7 移动；连按 20 不动即是 isRemoteAlive 门没开。"
                 } else {
                     "旋钮回到触摸翻译（转动→滑动）——下次连接生效"
                 },
             )
             log("KNOB: 原生硬键实验开关切到 ${if (next) "开" else "关"}（下次连接起效）")
+        }
+        // 旋钮方向（仅硬键模式）：这台车实测 steps>0 是上一项，默认反转。
+        val knobDirectionRow = findViewById<android.view.View>(R.id.rowKnobDirection)
+        val knobDirectionSwitch = findViewById<SwitchCompat>(R.id.switchKnobDirection)
+
+        fun refreshKnobDirection() {
+            knobDirectionSwitch.isChecked = KnobHardKeyOption.invertWheelDirection
+        }
+        refreshKnobDirection()
+        knobDirectionRow.setOnClickListener {
+            val next = !KnobHardKeyOption.invertWheelDirection
+            KnobHardKeyOption.saveInvertWheel(ctx, next)
+            refreshKnobDirection()
+            snack(
+                if (next) {
+                    "旋钮方向已反转：顺时针=下一项（0x06）、逆时针=上一项（0x07）——下次连接生效"
+                } else {
+                    "旋钮方向恢复原始：顺时针=上一项、逆时针=下一项——下次连接生效"
+                },
+            )
+            log("KNOB: 方向反转开关切到 ${if (next) "开" else "关"}（下次连接起效）")
         }
         // 连上后主动取一次主音频（实验，默认关；按车型自行开启，不做车机指纹判定）。
         val proactiveAudioSwitch = findViewById<SwitchCompat>(R.id.switchProactiveAudio)

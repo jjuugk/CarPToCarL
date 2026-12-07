@@ -1278,7 +1278,7 @@
                     android:textSize="14sp"
                     android:textStyle="bold" />
 
-                <!-- 旋钮原生硬键（2026-12-02 起默认开启）：左旋 0x15 / 右旋 0x16 / 按下 0x14 -->
+                <!-- 旋钮原生硬键（debug 实验，默认关）：验证 CarLife+ isRemoteAlive 门 -->
                 <LinearLayout
                     android:id="@+id/rowKnobHardKey"
                     android:layout_width="match_parent"
@@ -1308,7 +1308,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="默认开启：左旋→Move_Left(0x15)、右旋→Move_Right(0x16)、按下→OK(0x14)、返回→Back(0x0E)。关闭则回到触摸翻译（旋钮→滑动）。下次连接生效。"
+                            android:text="默认关（旋钮→滑动）。打开后改发 0x68008 的 6/7/20。验证：先让 CarLife+ 播放，日志「引擎焦点: 音乐=1」时转旋钮看焦点移动；连按 20 不动即 isRemoteAlive 门没开。下次连接生效。"
                             android:textColor="@color/m3_on_var"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -1316,6 +1316,52 @@
                     <androidx.appcompat.widget.SwitchCompat
                         xmlns:app="http://schemas.android.com/apk/res-auto"
                         android:id="@+id/switchKnobHardKey"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track"
+                        android:clickable="false"
+                        android:focusable="false" />
+                </LinearLayout>
+
+                <!-- 旋钮方向（仅硬键模式）：这台车实测 steps>0 是上一项，默认反转 -->
+                <LinearLayout
+                    android:id="@+id/rowKnobDirection"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/knob_direction_label"
+                            android:textColor="@color/m3_on_surface"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/knob_direction_note"
+                            android:textColor="@color/m3_on_var"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        android:id="@+id/switchKnobDirection"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"

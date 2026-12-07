@@ -21,6 +21,8 @@
     <string name="nowplaying_fire_and_forget_note">打开后 0x5001 走发后不管，不再等 ACK、不占 iAP2 发送窗口，可能减少切歌时封面分片被顶住。默认关。</string>
     <string name="artwork_large_id_label">封面编号用 128..254（实验）</string>
     <string name="artwork_large_id_note">规范建议避开车机保留的 0..127。默认关（编号 1..254，实车 id=6 可用）；只在排查封面卡住时打开对照，下一张新封面起效。</string>
+    <string name="knob_direction_label">旋钮方向：顺时针=下一项</string>
+    <string name="knob_direction_note">默认关（顺时针=上一项 0x07、逆时针=下一项 0x06）。若方向反了就打开反转。只作用于上面的原生硬键模式；触摸翻译方向不受影响。</string>
     <string name="discoverable_request_label">请求蓝牙可被发现</string>
     <string name="discoverable_request_note">已配对车机按配对关系回连，不需要可被发现。仅当车机扫描列表里看不到本机时再开</string>
     <string name="nav_maneuver_rotate_label">换转向时换新 maneuver 索引</string>
