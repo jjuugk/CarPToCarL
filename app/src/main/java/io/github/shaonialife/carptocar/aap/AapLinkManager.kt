@@ -1,10 +1,15 @@
 package io.github.shaonialife.carptocar.aap
 
 import aap_protobuf.service.inputsource.message.InputReportOuterClass.InputReport
-import aap_protobuf.service.inputsource.message.PointerActionOuterClass.PointerAction
 import aap_protobuf.service.media.shared.message.AudioConfigurationOuterClass.AudioConfiguration
 import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
+import android.content.Context
+import android.hardware.usb.UsbManager
 import android.util.Log
+import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
+import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
+import io.github.shaonialife.carptocar.aap.transport.WirelessConnector
+import io.github.shaonialife.carptocar.aap.transport.WirelessPermissionException
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
@@ -15,6 +20,7 @@ import net.prototux.aare.aap.Transport
 import net.prototux.aare.aap.channels.VideoChannel
 import net.prototux.aare.aap.host.AapFrameBridge
 import net.prototux.aare.aap.host.AapSessionHost
+import net.prototux.aare.aap.host.TouchMapper
 
 /**
  * Android Auto 连接管理器（协议栈在 app 侧的装配点）。
@@ -41,12 +47,99 @@ object AapLinkManager {
 
     @Volatile private var identityProvider: (() -> PhoneIdentity)? = null
 
+    @Volatile private var appContext: Context? = null
+
     /** App 启动调用一次：把 AA 协议注册进中间件（不实例化会话）。 */
-    fun install() {
+    fun install(context: Context? = null) {
+        if (context != null) appContext = context.applicationContext
+        // 首次启动主动准备证书：装了 Google AA 就提取 CarService 叶证书，否则落自签。
+        appContext?.let { runCatching { PhoneCertStore.ensureExtracted(it) } }
         LinkRouter.register(
             LinkProtocol.AA,
             ProtocolSinks(video = videoSink, mediaAudio = audioSink, navAudio = navAudioSink),
         )
+    }
+
+    /**
+     * 默认证书提供器：优先从已装 Google AA 提取的 CarService 叶证书，未装则自签。
+     * AapSession 只消费单个身份，取 pick(context, 0)。
+     */
+    private fun defaultIdentityProvider(): (() -> PhoneIdentity)? = appContext?.let { ctx -> { PhoneCertStore.pick(ctx, 0) } }
+
+    /** 共享日志适配器（AARE 的 AapLog → Android Log）。 */
+    private val aapLog =
+        object : AapLog {
+            override fun i(msg: String) {
+                Log.i(TAG, msg)
+            }
+
+            override fun w(
+                msg: String,
+                t: Throwable?,
+            ) {
+                Log.w(TAG, msg, t)
+            }
+
+            override fun e(
+                msg: String,
+                t: Throwable?,
+            ) {
+                Log.e(TAG, msg, t)
+            }
+
+            override fun d(msg: String) {
+                Log.d(TAG, msg)
+            }
+        }
+
+    /**
+     * 默认连接入口：扫描已配对的无线 AA 车机 → RFCOMM/WiFi bootstrap/TCP；
+     * 否则探测已附着的 USB AOA accessory。必须在主线程之外调用（含阻塞的 RFCOMM/WiFi/TLS）。
+     *
+     * 权限缺失时返回 false 并打日志；调用方应确保 BLUETOOTH_CONNECT / NEARBY_WIFI_DEVICES /
+     * ACCESS_FINE_LOCATION 已授权（主仓 Manifest 已声明）。
+     */
+    fun connectDefault(): Boolean {
+        if (LinkRouter.current != LinkProtocol.AA) {
+            Log.w(TAG, "connectDefault() ignored: current protocol is ${LinkRouter.current}")
+            return false
+        }
+        val ctx =
+            appContext ?: run {
+                Log.w(TAG, "connectDefault() before install(context)")
+                return false
+            }
+        // 先无线：已连接且支持 AA 的配对设备。
+        try {
+            val connector = WirelessConnector(ctx, aapLog)
+            val devices = connector.findConnectedHeadUnits()
+            for (device in devices) {
+                Log.i(TAG, "connectDefault: wireless candidate ${device.address}")
+                val transport = connector.connectBlocking(device)
+                return connect(transportFactory = { transport })
+            }
+        } catch (e: WirelessPermissionException) {
+            Log.w(TAG, "connectDefault: wireless permission missing: ${e.missing}")
+        } catch (e: Throwable) {
+            Log.w(TAG, "connectDefault: wireless connect failed: ${e.message}")
+        }
+        // 再 USB：已附着的 Android Auto accessory。
+        try {
+            val usb = ctx.getSystemService(UsbManager::class.java)
+            val acc = usb?.accessoryList?.firstOrNull { UsbAccessoryTransport.isAndroidAuto(it) }
+            if (acc != null) {
+                if (!usb.hasPermission(acc)) {
+                    Log.w(TAG, "connectDefault: USB accessory permission not granted")
+                    return false
+                }
+                val transport = UsbAccessoryTransport(usb, acc)
+                return connect(transportFactory = { transport })
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "connectDefault: USB connect failed: ${e.message}")
+        }
+        Log.w(TAG, "connectDefault: no reachable AA head unit (wireless or USB)")
+        return false
     }
 
     /**
@@ -63,7 +156,7 @@ object AapLinkManager {
             return false
         }
         this.transportFactory = transportFactory
-        this.identityProvider = identityProvider
+        this.identityProvider = identityProvider ?: defaultIdentityProvider()
         stopInternal()
 
         val h =
@@ -72,34 +165,11 @@ object AapLinkManager {
                 deviceName = deviceName,
                 label = "CPL",
                 instanceId = "carpToCarL-aa",
-                log =
-                    object : AapLog {
-                        override fun i(msg: String) {
-                            Log.i(TAG, msg)
-                        }
-
-                        override fun w(
-                            msg: String,
-                            t: Throwable?,
-                        ) {
-                            Log.w(TAG, msg, t)
-                        }
-
-                        override fun e(
-                            msg: String,
-                            t: Throwable?,
-                        ) {
-                            Log.e(TAG, msg, t)
-                        }
-
-                        override fun d(msg: String) {
-                            Log.d(TAG, msg)
-                        }
-                    },
+                log = aapLog,
                 listener = HostListener(),
             )
         host = h
-        return h.start(identityProvider)
+        return h.start(this.identityProvider)
     }
 
     /** 停止 AA 会话并清空 sink 运行态。幂等。 */
@@ -160,35 +230,40 @@ object AapLinkManager {
             error: Throwable?,
         ) {
             Log.w(TAG, "AA session closed: $reason", error)
+            touchMapper.reset()
             videoSink.detachBridge()
             audioSink.detachChannels()
             navAudioSink.detachChannels()
         }
     }
 
+    /** 触控映射器（维护 pointerId→slot 稳定映射，会话重置时清空）。 */
+    private val touchMapper = TouchMapper()
+
     /**
      * 把 AA 的车机触控回注到 CarLife 源。
      *
-     * AA 的 TouchEvent 是「动作 + pointer 列表（绝对像素坐标，域为车机 display）」，
-     * CarLife 的 handleTouch 是「slot + (x,y,down) 边沿」。这里按 pointer_id 映射到槽 0/1，
-     * UP/POINTER_UP 发 down=false，其余发 down=true。
+     * AA TouchEvent 是「动作 + pointer 列表（绝对像素坐标）」，CarLife handleTouch 是
+     * 「slot(0/1) + (x,y,down) 边沿」。[TouchMapper] 负责 action→边沿翻译与多指槽位稳定，
+     * 这里只做坐标按比例映射到 CarLife 画布。
      *
-     * TODO(M3 真机)：AADisplay 用了 250+ 行处理多指动作次序与补 UP（见其
-     * AapSourceSession.onInput）。本实现只覆盖单指/双指基本路径，坐标域是否一致需真车验证。
+     * TODO(M3 真机)：AA 坐标域（车机 touch panel vs 内容区，含 widthMargin/heightMargin 裁剪）
+     * 各厂商不同；当前按 x/y 就是内容像素域处理（多数车机如此）。AADisplay 用 display metrics
+     * + content rect 做精细归一，需真车采样几款车机后再决定是否需要引入同样的归一化表。
      */
     private fun injectTouch(report: InputReport) {
         if (!report.hasTouchEvent()) return
-        val w = CarLifeHijack.canvasWidthPx
-        val h = CarLifeHijack.canvasHeightPx
-        if (w <= 0 || h <= 0) return
+        val cw = CarLifeHijack.canvasWidthPx
+        val ch = CarLifeHijack.canvasHeightPx
+        if (cw <= 0 || ch <= 0) return
         val ev = report.touchEvent
-        val action = ev.action
-        val isUp = action == PointerAction.ACTION_UP || action == PointerAction.ACTION_POINTER_UP
-        // pointer_id → 槽位：按出现顺序取前两个，保持多指稳定。
-        val pointers = ev.pointerDataList.take(2)
-        for (slot in pointers.indices) {
-            val p = pointers[slot]
-            CarLifeHijack.handleTouch(slot, p.x, p.y, !isUp)
+        val points = ev.pointerDataList.map { TouchMapper.Point(it.pointerId, it.x, it.y) }
+        val edges = touchMapper.onEvent(ev.action.number, points)
+        for (e in edges) {
+            // 坐标域：AA 报文坐标按比例映射到 CarLife 画布；同时夹紧到画布范围。
+            val x = e.x.coerceIn(0, cw - 1)
+            val y = e.y.coerceIn(0, ch - 1)
+            CarLifeHijack.handleTouch(e.slot, x, y, e.down)
         }
     }
 }

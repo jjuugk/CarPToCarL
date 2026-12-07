@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class AapVideoSink : VideoSink {
     @Volatile private var bridge: AapFrameBridge? = null
+
     @Volatile private var running = AtomicBoolean(false)
     private var ptsBaseNanos = System.nanoTime()
 
@@ -39,8 +40,11 @@ class AapVideoSink : VideoSink {
         bridge?.seedCsd(annexB)
     }
 
-    override fun submitH264(data: ByteArray, keyFrame: Boolean, sourceTimestampMs: Long?): Boolean =
-        bridge?.feed(data, nextPtsUs(), keyFrame, config = false) ?: false
+    override fun submitH264(
+        data: ByteArray,
+        keyFrame: Boolean,
+        sourceTimestampMs: Long?,
+    ): Boolean = bridge?.feed(data, nextPtsUs(), keyFrame, config = false) ?: false
 
     override fun onSourceRestart(reason: String) {
         // 只清 config 态、等下一个 IDR；不重置帧计数器（nonce 复用会让 AEAD 校验失败）。

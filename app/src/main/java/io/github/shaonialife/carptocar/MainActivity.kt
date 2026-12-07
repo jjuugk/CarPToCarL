@@ -2511,12 +2511,24 @@ class MainActivity : AppCompatActivity() {
                 io.github.shaonialife.carptocar.protocol.LinkProtocol.CARPLAY
             }
             io.github.shaonialife.carptocar.protocol.LinkRouter.select(target)
-            snack(if (checked) {
-                "已选 Android Auto 协议（实验）——下次连接生效；需车机支持 AA 并配置连接"
+            if (checked) {
+                // AA 连接含阻塞的 RFCOMM/WiFi bootstrap/TLS，必须后台线程；
+                // 无可达车机时 connectDefault 返回 false 并打日志，不影响 UI。
+                Thread {
+                    val ok = io.github.shaonialife.carptocar.aap.AapLinkManager.connectDefault()
+                    runOnUiThread {
+                        snack(if (ok) {
+                            "已选 Android Auto 协议并连接车机（实验）"
+                        } else {
+                            "已选 Android Auto 协议（实验），但未发现可达车机；请确认车机支持 AA 并已配对/接入 USB"
+                        })
+                    }
+                }.apply { isDaemon = true; name = "aa-connect" }.start()
             } else {
-                "已回到 CarPlay / AirPlay 协议——下次连接生效"
-            })
-            log("PROTOCOL: 连接协议切到 ${target.prefKey}（下次连接生效）")
+                io.github.shaonialife.carptocar.aap.AapLinkManager.stop()
+                snack("已回到 CarPlay / AirPlay 协议——下次连接生效")
+            }
+            log("PROTOCOL: 连接协议切到 ${target.prefKey}")
         }
         // 「立即重启一次」：不用下车按键也能验证这套动作通不通（同一段代码）。
         findViewById<TextView>(R.id.btnRestartAudio).setOnClickListener {

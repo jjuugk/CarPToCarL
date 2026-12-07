@@ -2,39 +2,52 @@ package io.github.shaonialife.carptocar.aap
 
 import io.github.shaonialife.carptocar.audio.AudioSink
 import net.prototux.aare.aap.channels.AudioChannel
+import net.prototux.aare.aap.host.PcmResampler
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * AA 协议的音频落点（实现主仓 [AudioSink] 契约）。
  *
- * CarLife 源的裸 PCM 经 LinkRouter 直通到这里，按 AA 协商出的配置装进带 10B 线路头的
- * 缓冲，交给 [AudioChannel.sendPcm]。多流（媒体/播报）由 [channels] 列表承载，feedPcm
- * 投给第一个 ready 的通道。
+ * CarLife 源的裸 PCM 经 LinkRouter 直通到这里，按 AA 协商出的配置重采样（48k → 车机档位，
+ * 立体声/单声道互转），再装进带 10B 线路头的缓冲交给 [AudioChannel.sendPcm]。
  *
- * 采样率/声道对齐由 AARE 的协商配置决定；CarLife 侧给的是 48k PCM（媒体立体声 / 播报单声道）。
- * 若车机只给 16k，AARE 的 config 会用协商档位，这里按 srcRate 原样送——真车 M3 阶段验证对齐。
+ * 多流（媒体/播报）由 [channels] 列表承载，feedPcm 投给第一个 ready 的通道；每条流的目标
+ * 采样率/声道数在 [attachChannels] 时从其协商 config 读出，避免每帧反射。
  */
 class AapAudioSink : AudioSink {
-    @Volatile private var channels: List<AudioChannel> = emptyList()
+    private data class Target(
+        val channel: AudioChannel,
+        val rate: Int,
+        val channels: Int,
+    )
 
-    @Volatile private var running = AtomicBoolean(false)
+    @Volatile private var targets: List<Target> = emptyList()
+    private val running = AtomicBoolean(false)
     private val pool = ArrayDeque<ByteArray>()
     private var ptsUs = 0L
-    private var lastRate = 48_000
-    private var lastChannels = 2
 
     internal fun attachChannels(channels: List<AudioChannel>) {
-        this.channels = channels.filter { it.hasRoom || !it.started }
-        running.set(this.channels.isNotEmpty())
+        targets =
+            channels
+                .filter { it.hasRoom || !it.started }
+                .map { ch ->
+                    val cfg = ch.config
+                    Target(
+                        channel = ch,
+                        rate = cfg?.samplingRate?.takeIf { it > 0 } ?: 48_000,
+                        channels = cfg?.numberOfChannels?.takeIf { it > 0 } ?: 2,
+                    )
+                }
+        running.set(targets.isNotEmpty())
         ptsUs = 0L
     }
 
     internal fun detachChannels() {
         running.set(false)
-        channels = emptyList()
+        targets = emptyList()
     }
 
-    override val isRunning: Boolean get() = running.get() && channels.isNotEmpty()
+    override val isRunning: Boolean get() = running.get() && targets.isNotEmpty()
 
     override fun feedPcm(
         srcPcm: ByteArray,
@@ -43,18 +56,20 @@ class AapAudioSink : AudioSink {
         srcChannels: Int,
     ) {
         if (size <= 0) return
-        val target = channels.firstOrNull { it.hasRoom } ?: return
-        val buf = acquire(size)
-        System.arraycopy(srcPcm, 0, buf, HEADROOM, size)
-        target.sendPcm(buf, HEADROOM, size, ptsUs)
-        // 按实际写入的 PCM 时长推进时间戳，保证车机播放节奏与采样数一致。
-        lastRate = srcRate.takeIf { it > 0 } ?: 48_000
-        lastChannels = if (srcChannels == 1) 1 else 2
-        ptsUs += size.toLong() * 1_000_000L / (lastRate * lastChannels * 2L)
+        val target = targets.firstOrNull { it.channel.hasRoom } ?: return
+        // 重采样到车机协商档位；无需转换时 PcmResampler 原样返回 srcPcm（零拷贝）。
+        val pcm = PcmResampler.convert(srcPcm, srcRate, srcChannels, target.rate, target.channels)
+        val payloadSize = pcm.size
+        if (payloadSize == 0) return
+        val buf = acquire(payloadSize)
+        System.arraycopy(pcm, 0, buf, HEADROOM, payloadSize)
+        target.channel.sendPcm(buf, HEADROOM, payloadSize, ptsUs)
+        // 时间戳按实际送入的采样数推进：目标采样率 * 声道数 * 16bit(2B)。
+        ptsUs += payloadSize.toLong() * 1_000_000L / (target.rate.toLong() * target.channels * 2L)
     }
 
     override fun onRecorded() {
-        channels.forEach { it.startPlayback() }
+        targets.forEach { it.channel.startPlayback() }
     }
 
     override fun noteUnderflow(): Boolean = false
@@ -70,7 +85,7 @@ class AapAudioSink : AudioSink {
     }
 
     override fun stop() {
-        channels.forEach { runCatching { it.stopPlayback() } }
+        targets.forEach { runCatching { it.channel.stopPlayback() } }
         detachChannels()
     }
 

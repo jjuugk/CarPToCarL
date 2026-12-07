@@ -23,7 +23,7 @@
 | [`current/PROJECT-STATUS.md`](current/PROJECT-STATUS.md) | **体检报告**：版本 / 代码 / 能力 / 风险 / 未验证清单 / 分支状态 | 想知道「项目现在什么状态、哪些还是推断」 |
 | [`archive/README.md`](archive/README.md) | **归档说明**：42 篇按组列出原因与仍有效的部分 | 看到旧链接或过时结论时 |
 
-## 现行真源（`docs/current/`，16 篇 md）
+## 现行真源（`docs/current/`，18 篇 md）
 
 | 文档 | 用途 |
 |---|---|
@@ -34,6 +34,8 @@
 | [`CARPLAY-WIRELESS-HEADUNIT-SPEC.md`](current/CARPLAY-WIRELESS-HEADUNIT-SPEC.md) | 接收端（车机）视角的无线 CarPlay 规范与差异点对照 |
 | [`协议核完全逆向-20261122.md`](current/协议核完全逆向-20261122.md) · [`协议核解包分析-20261122.md`](current/协议核解包分析-20261122.md) | v2 协议核链路与静态 JNI 绑定的现行结论 |
 | [`carplay-connection-layers-20261109.md`](current/carplay-connection-layers-20261109.md) | L1–L5 全局架构与「症状 → 层」判据 |
+| [`CARPLAY-CONNECTION-CODE-MAP.md`](current/CARPLAY-CONNECTION-CODE-MAP.md) | 连接代码地图：按层的入口/判据/状态机/退避与症状→层→文件 |
+| [`HEADUNIT-DETECTION-RULES.md`](current/HEADUNIT-DETECTION-RULES.md) | 车型/接收端判据：能力优先、按车记忆、换代作废，以及每条判据的实车原因 |
 | [`audio-channel-watchdog.md`](current/audio-channel-watchdog.md) | 音频通道看门狗的现行三重设限与重连边界 |
 | [`videoconfig-canvas-contract.md`](current/videoconfig-canvas-contract.md) | VideoConfig 声明与车机画布的契约（视口只是头部元数据） |
 | [`touch-multitouch.md`](current/touch-multitouch.md) | 触摸 / 双指手势的命令通道与坐标约定 |

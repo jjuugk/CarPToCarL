@@ -160,6 +160,8 @@
 | `CARPLAY-WIRELESS-HEADUNIT-SPEC.md` | 📐 | 接收端视角的无线 CarPlay 规范；附录 E 改正两处表格 |
 | `协议核完全逆向-20261122.md` · `协议核解包分析-20261122.md` | 🧩 | v2 协议核链路与静态 JNI 绑定（改包名即全废） |
 | `carplay-connection-layers-20261109.md` | 🧩 | L1–L5 全局架构 + 症状→层判据 |
+| `CARPLAY-CONNECTION-CODE-MAP.md` | 🧩 | 连接代码地图：五层入口/状态机/退避/症状→层→文件 |
+| `HEADUNIT-DETECTION-RULES.md` | ✅ | 车型判据：能力优先于品牌；清单「有」不证明「没有」；按车记忆换代作废 |
 | `audio-channel-watchdog.md` | 🧩 | 看门狗三重设限；路径 A 真死重连、路径 B 静音退避、TTS 只走 A |
 | `videoconfig-canvas-contract.md` | ⚠️ | 11-08 定案默认 raw；视口只是头部元数据，不改码流与节奏 |
 | `touch-multitouch.md` | 🧩 | 双指走 0x68001 复合动作；收尾顺序 POINTER_UP→ACTION_UP |

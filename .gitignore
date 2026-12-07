@@ -12,6 +12,8 @@ captures/
 .cxx/
 # 参考仓库（GPL/第三方源码，不随本项目分发）
 reference/
+# AA 协议验证壳：AARE v1.6.0（GPL-3.0）独立子项目，绝不并入 MIT 主仓
+aa-m0/
 # ZCode 会话产物
 .zcode/
 # WorkBuddy 本机会话记忆（含绝对路径与本机环境，不随项目分发）

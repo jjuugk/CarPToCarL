@@ -169,15 +169,34 @@ AADisplay 的 `AapSourceSession.start()` 流程（源码实证）：
   车机侧收到 SPS/PPS 与 IDR 逐字节一致。编译 / 全量单测 / 合规守卫均通过。
 - GPL 合规：`NOTICE` §7 收录 AARE 声明，`LEGAL-NOTES.md` §5.1 记录决策。
 
-**未做（需真机，本机无 adb / 无支持 AA 的车机）**：
-- **连接层 Transport**：AA 无线是「蓝牙 RFCOMM → WiFi bootstrap → TCP 5277」，USB 是 AOA。
-  `AapLinkManager.connect(transportFactory, identityProvider)` 已留注入点，但**没有实现具体的
-  BT/WiFi/USB transport**——这是 M3 的核心工作量，不接上则选了 AA 也建不了会话。
-- **Google AA 证书**：当前用 AARE 自签证书（DHU/模拟器接受），真车多半要提取 Google
-  CarService 叶证书（见 AADisplay `PhoneCertStore`），待真车验证是否必须。
-- **触控回注**：`injectTouch` 只覆盖单指/双指基本路径，AADisplay 用了 250+ 行处理多指动作
-  次序与补 UP；坐标域是否与 CarLife 一致需真车验证。
-- **音频格式对齐**：CarLife 48k PCM 与 AA 协商档位（48k/16k、单/双声道）的重采样待真车确认。
+### 9.1 第二轮补齐（2026-12-07 深夜，四项 M3 代码路径落地）
+
+上一轮留下的四项"未做"已在本轮全部落地代码路径（本机可编译 + 纯 JVM 单测，
+**真车行为仍需有设备时验证**）：
+
+- **连接层 Transport**：搬入 AADisplay 的 `HeadUnitNetwork` / `WirelessConnector` /
+  `UsbAccessoryTransport` 到 `app/.../aap/transport/`。裁掉 3 处 LSPosed `CoreApi` 调用
+  （cellular 策略 sweep、`armCarAccessoryWifi`、realtime boost）——普通 App 用
+  `ConnectivityManager.requestNetwork` + `WifiNetworkSpecifier` 已能达到同等"蜂窝保上网"效果。
+  `UsbAccessoryTransport` 的隐藏 API `SystemProperties` 改反射读取。`AapLinkManager.connectDefault()`
+  扫描已配对无线 AA 车机（RFCOMM→bootstrap→TCP 5277）或已附着 USB accessory，设置页选 AA 时后台触发。
+- **Google AA 证书**：搬入 `PhoneCertStore` + `AaApkKeyExtractor`（纯 Android PackageManager + Base64，
+  无 LSPosed 依赖），`install(context)` 时主动提取；`connect()` 默认 provider 取 CarService 叶证书
+  （CarService 优先、自签兜底）。本机无 AA APK 时走自签路径。
+- **触控回注**：抽出 `TouchMapper`（aap module，纯 JVM）做 AA PointerAction→逐槽 down 边沿翻译，
+  维护 pointerId→slot(0/1) 稳定映射，处理 DOWN/POINTER_DOWN/MOVED/POINTER_UP/UP 与"最后 UP 后补
+  POINTER_UP"的幽灵防护。坐标按 CarLife canvas 夹紧。**坐标域（touch panel vs 内容区裁剪）
+  各厂商不同，仍需真车采样决定是否要引入 AADisplay 那套 normW/content rect 归一化表。**
+- **音频重采样**：`PcmResampler`（aap module，纯 JVM）把 CarLife 48k PCM 线性插值重采样到
+  AA 协商的 samplingRate/numberOfChannels（16k/32k/44.1k/48k、单/双声道互转），
+  `AapAudioSink.attachChannels` 从各 AudioChannel 的协商 config 读目标格式，PTS 按实际采样数推进。
+
+**本轮新增单测**：`PcmResamplerTest` 6 项（零拷贝/降采样/声道互转/插值/异常参数）、
+`TouchMapperTest` 5 项（单点/双指稳定/三指忽略/幽灵 UP/reset）全绿；连同上一轮回环测试，
+`:aap:test` 共 12 项通过。全量编译 / 单测 / 合规守卫通过。
+
+**真机仍需验证**（本机无 adb / 无 AA 车机）：车机是否接受证书链、RFCOMM/WiFi bootstrap 在实车
+时序下的稳定性、USB AOA 权限请求、触控坐标域归一化、重采样后音画同步。代码路径已就位。
 
 **关键边界**：默认 CarPlay 时逐字节旧行为——AA 协议核虽静态编进 APK（所以 GPL 义务与
 是否选用无关），但不选 AA 就不实例化会话、不往 AA sink 投任何数据。
