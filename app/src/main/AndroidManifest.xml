@@ -176,5 +176,31 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+
+        <!-- AA（实验）USB AOA 入口：车机/DHU 以 Android Auto accessory 身份插入时拉起，
+             打开 AOA fd 后交给 AapProjectionService 替身 → AapLinkManager，全程无 root。 -->
+        <activity
+            android:name=".aap.usb.AapUsbAccessoryActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
+                android:resource="@xml/aap_usb_accessory_filter" />
+        </activity>
+
+        <!-- Google Android Auto 安装/更新时刷新 CarService 叶证书；未装则保持自签。 -->
+        <receiver
+            android:name=".aap.AaCertPackageReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.PACKAGE_ADDED" />
+                <action android:name="android.intent.action.PACKAGE_UPDATED" />
+                <data android:scheme="package" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

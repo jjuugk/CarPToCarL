@@ -177,6 +177,12 @@ object AapLinkManager {
         stopInternal()
     }
 
+    /** AA 会话是否存活（供 USB 入口替身判定协议是否可用）。 */
+    fun isSessionLive(): Boolean = host != null
+
+    /** 当前是否有连接层持有的 Transport（会话在跑即视为已绑定）。 */
+    fun hasActiveTransport(): Boolean = host != null && transportFactory != null
+
     private fun stopInternal() {
         host?.stop("manager-stop")
         host = null
