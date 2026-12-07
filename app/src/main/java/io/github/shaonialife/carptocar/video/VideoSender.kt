@@ -524,7 +524,7 @@ class VideoSender(
             else -> "0x%X".format(level)
         }
 
-    fun stop() {
+    override fun stop() {
         stoppedLocally.set(true)
         releaseResources()
     }
@@ -859,7 +859,7 @@ class VideoSender(
     }
 
     /** 编码器不存在时（直通模式）也允许请求关键帧：直接返回 true，由上游自行发 IDR。 */
-    fun requestKeyFrame(): Boolean {
+    override fun requestKeyFrame(): Boolean {
         if (passthrough) return true
         val codec = encoder ?: return false
         return try {
@@ -880,7 +880,7 @@ class VideoSender(
      * 只在直通模式下有意义（此时 VideoSender 不持有编码器，画面来自外部 H.264）。
      * 编码失败一律返回 false，调用方保留「仅日志」兜底即可。
      */
-    fun pushNotice(lines: List<String>): Boolean {
+    override fun pushNotice(lines: List<String>): Boolean {
         if (!running.get() || !passthrough) return false
         val frame = runCatching { NoticeFrameEncoder.encodeNotice(width, height, lines) }
             .getOrElse { error ->

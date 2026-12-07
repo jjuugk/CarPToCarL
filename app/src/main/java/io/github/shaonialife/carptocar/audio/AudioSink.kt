@@ -29,4 +29,19 @@ interface AudioSink {
         srcRate: Int,
         srcChannels: Int,
     )
+
+    /** 收到 RECORD 应答后通知发送端可以开始推流。幂等。 */
+    fun onRecorded()
+
+    /** 排队不足的观测上报，返回 true = 治理器接受并处置。 */
+    fun noteUnderflow(): Boolean
+
+    /** 丢弃本路尚未发出的 PCM。两条流各自独立，互不影响。 */
+    fun clearPcm()
+
+    /** 重置音频管线缓冲（换协议 / 重建流时调用），返回 true = 已重置。 */
+    fun restartPipeline(reason: String): Boolean
+
+    /** 停止本协议的音频发送。幂等。 */
+    fun stop()
 }

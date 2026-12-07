@@ -22,6 +22,12 @@ import io.github.shaonialife.carptocar.carlife.VoiceKeyGesture
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
 import io.github.shaonialife.carptocar.input.KnobHardKeyOption
+import io.github.shaonialife.carptocar.protocol.DelegatingAudioSink
+import io.github.shaonialife.carptocar.protocol.DelegatingVideoSink
+import io.github.shaonialife.carptocar.protocol.LinkProtocol
+import io.github.shaonialife.carptocar.protocol.LinkRouter
+import io.github.shaonialife.carptocar.protocol.ProtocolPrefs
+import io.github.shaonialife.carptocar.protocol.ProtocolSinks
 import io.github.shaonialife.carptocar.session.VideoReadyGateOption
 import io.github.shaonialife.carptocar.util.DebugFileLog
 import io.github.shaonialife.carptocar.util.ScreenStateDiag
@@ -82,6 +88,18 @@ class SenderApp : Application() {
         // 媒体卡片导航刷新的策略（间隔默认 3 秒 + 相同箭头图不换编号）：
         // 只在发帧时读当前值，改设置立即生效
         NavCardRefreshOption.load(this)
+        // 连接协议路由（默认 CarPlay；AA 为 GPL 实验项）：先装偏好后端，再注册
+        // CARPLAY 槽位的动态委托——它每次转发都读 SessionController 的当前 sender，
+        // 与改动前「源直接持有 sender」逐字节一致。AA 协议实现在会话建立时另行注册。
+        LinkRouter.installStore(ProtocolPrefs(this))
+        LinkRouter.register(
+            LinkProtocol.CARPLAY,
+            ProtocolSinks(
+                video = DelegatingVideoSink { SessionController.videoSender },
+                mediaAudio = DelegatingAudioSink { SessionController.audioSender },
+                navAudio = DelegatingAudioSink { SessionController.navAudioSender },
+            ),
+        )
         // 完整会话报文录制（files/session_trace.log）：与上面的过程日志分开两份文件，
         // 原因见 SessionTrace 注释（报文量大会挤掉过程日志）。必须在业务起来之前 attach。
         SessionTrace.attach(this)

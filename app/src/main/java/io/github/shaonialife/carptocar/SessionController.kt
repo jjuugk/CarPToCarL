@@ -98,6 +98,7 @@ import io.github.shaonialife.carptocar.protocol.Capability
 import io.github.shaonialife.carptocar.protocol.CarLifeModule
 import io.github.shaonialife.carptocar.protocol.CarPlayModule
 import io.github.shaonialife.carptocar.protocol.Delivery
+import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
 import io.github.shaonialife.carptocar.protocol.ProtocolEvent
 import io.github.shaonialife.carptocar.protocol.ProtocolGeneration
@@ -5092,7 +5093,9 @@ object SessionController {
                                 "（${hidDeclaredUuids.size} 个设备）",
                         )
                     } else {
-                        CarLifeHijack.attach(sender, ::appendLog)
+                        // 源的数据投递口走协议路由（默认委托回 sender，逐字节旧行为）；
+                        // 切换协议后这里不变，路由层自动把帧转给新协议的 sink。
+                        CarLifeHijack.attach(LinkRouter.video, ::appendLog)
                         appendLog("RESOURCE: 主屏归还，已重新 SETUP/RECORD 并恢复视频（音频所有权独立）")
                     }
                     phaseHint = "主屏资源已归还，CarPlay 视频恢复"
@@ -8428,7 +8431,8 @@ object SessionController {
                                         // 缓存回放（FirstFramePolicy）会在这里之后立刻 +N 帧，
                                         // 于是「已回放画面」不会被误判成「没有 CarLife 画面」。
                                         videoSessionFrameBase = CarLifeHijack.framesDelivered
-                                        CarLifeHijack.attach(target) { line -> appendLog(line) }
+                                        // 源数据口走协议路由（默认委托回 target，逐字节旧行为）。
+                                        CarLifeHijack.attach(LinkRouter.video) { line -> appendLog(line) }
                                         initialScreenAttached = true
                                     } else {
                                         appendLog("MODE: 数据端口未就绪，直通启动失败")

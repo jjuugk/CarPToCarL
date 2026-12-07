@@ -53,4 +53,20 @@ interface VideoSink {
 
     /** 帧写入阻塞时的观测上报（只记录，不处置）。由停摆看门狗周期性调用。 */
     fun noteWriteStall()
+
+    /**
+     * 请求关键帧。返回 true = 请求已发出；false = 当前不可请求（如不持有编码器）。
+     *
+     * VideoSender 端在直通模式下恒返回 true（帧源自带 IDR）；AA/未来协议按自身能力实现。
+     */
+    fun requestKeyFrame(): Boolean
+
+    /**
+     * 把提示文字渲染成视频帧推给车机（如"CarLife 没劫持到画面"时的文字代替黑屏）。
+     * 只在支持该能力的协议里有意义，否则返回 false 由调用方保留仅日志兜底。
+     */
+    fun pushNotice(lines: List<String>): Boolean
+
+    /** 停止本协议的视频发送。幂等。 */
+    fun stop()
 }

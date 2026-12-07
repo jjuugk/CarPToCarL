@@ -77,6 +77,20 @@
 - 依赖全部是 Apache-2.0 / MIT 系（AndroidX、Kotlin、BouncyCastle），无 GPL 传染；
   第三方声明见 [NOTICE](../../NOTICE)，并已随二进制打进 APK 的 `assets/NOTICE.txt`。
 
+### 5.1 协议路由层与 AA（GPL）决策（2026-12-07，维护者拍板）
+
+维护者已明确决定：**为接入 Android Auto 协议栈，接受打破上条「无 GPL 传染」约定。**
+
+- 主仓新增 [protocol/LinkRouter](../../app/src/main/java/io/github/shaonialife/carptocar/protocol/LinkRouter.kt)
+  中间层，把 CarLife 源的数据按选中的连接协议（CarPlay / AA / 未来协议）直通到对应实现。
+  路由层本身是 MIT 自研代码，**不含 GPL**。默认 `CARPLAY`，行为与改动前逐字节一致。
+- AA 协议实现拟采用 [AARE](https://github.com/prototux/AARE)（GPL-3.0-or-later）。
+  **一旦把该源码编进主仓 APK，本项目的分发许可须随之调整为 GPL-3.0**（或采取
+  「主发行版不含 AA、仅单独实验构建链接」的隔离方案二选一）。此项在引入 GPL 代码前必须落实，
+  并同步更新 [LICENSE](../../LICENSE) 与 [NOTICE](../../NOTICE)。
+- 截至本次提交，**GPL 代码尚未进入主仓**：只有 MIT 路由骨架 + CARPLAY 委托，
+  APK 仍为纯 MIT 依赖。AA sink 实现落地时才触发上述许可义务。
+
 仍需注意：
 
 - `docs/` 里的实测记录包含协议细节与时间线，属于「研究记录」性质。保留可以，

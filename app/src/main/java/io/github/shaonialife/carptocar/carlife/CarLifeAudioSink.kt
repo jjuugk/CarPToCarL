@@ -278,13 +278,15 @@ internal class CarLifeAudioSink(
         // 导航播报走独立的 101 AltAudio/default（见 CarLifeAudioSink 类注释）：
         // 那条流真的在跑时，9241 的 PCM 直接投给它；不在跑就丢掉——绝不回落到媒体流，
         // 否则导航声音会和音乐混在同一条 RTP 里，又变回被删掉的那套混音。
-        val target: AudioSink? =
+        // 走协议路由（默认委托回 SessionController 的两个 sender，逐字节旧行为）；
+        // 切换协议后这里不变，路由层把 PCM 转给新协议的音频 sink。
+        val target: AudioSink =
             if (isNavigation) {
-                io.github.shaonialife.carptocar.SessionController.navAudioSender?.takeIf { it.isRunning }
+                io.github.shaonialife.carptocar.protocol.LinkRouter.navAudio
             } else {
-                io.github.shaonialife.carptocar.SessionController.audioSender?.takeIf { it.isRunning }
+                io.github.shaonialife.carptocar.protocol.LinkRouter.mediaAudio
             }
-        if (target == null) return
+        if (!target.isRunning) return
         target.feedPcm(pcm, size, srcRate, srcChannels)
     }
 

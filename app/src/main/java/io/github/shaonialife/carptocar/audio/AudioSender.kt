@@ -598,7 +598,7 @@ class AudioSender(
      * 起同步包线程（RTP↔NTP 锚点）与打开发包闸门。
      */
     @Synchronized
-    fun onRecorded() {
+    override fun onRecorded() {
         if (!running.get() || record != null) return
         if (!readyToSend.compareAndSet(false, true)) return
         startSyncLoop()
@@ -738,7 +738,7 @@ class AudioSender(
     }
 
     /** 车机 `/feedback` 报欠载时由主控调用；返回是否被采纳（起流 1s 内反馈会被过滤）。 */
-    fun noteUnderflow(): Boolean {
+    override fun noteUnderflow(): Boolean {
         val accepted = queueGovernor.noteUnderflow()
         if (accepted) {
             log(
@@ -776,7 +776,7 @@ class AudioSender(
     }
 
     /** 清空尚未发出的 PCM（车机暂停/静音时立即止声）。RTP 时间轴保持连续。 */
-    fun clearPcm() {
+    override fun clearPcm() {
         synchronized(pcmLock) { pcmLen = 0 }
         synchronized(pendingLock) { pendingFrames.clear() }
     }
@@ -800,7 +800,7 @@ class AudioSender(
      *   看上去像按钮坏了，实际是这里放弃了、上层也没接手。
      */
     @Synchronized
-    fun restartPipeline(reason: String): Boolean {
+    override fun restartPipeline(reason: String): Boolean {
         if (!running.get()) {
             log("AUDIO: 发送端没在运行，无法重置缓冲（$reason）——需重建整条音频流")
             return false
@@ -946,7 +946,7 @@ class AudioSender(
      * 音量时，第二次恢复会用旧值把它覆盖回去。
      */
     @Synchronized
-    fun stop() {
+    override fun stop() {
         if (!stopped.compareAndSet(false, true)) return
         running.set(false)
         runCatching { record?.stop() }
