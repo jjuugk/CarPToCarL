@@ -100,6 +100,9 @@ class SenderApp : Application() {
                 navAudio = DelegatingAudioSink { SessionController.navAudioSender },
             ),
         )
+        // AA 协议槽位（GPL-3.0 实验项）：只注册 sink，不建会话；用户选中 AA 后由
+        // AapLinkManager.connect() 注入 Transport 才真正启动会话。默认 CarPlay 下零影响。
+        io.github.shaonialife.carptocar.aap.AapLinkManager.install()
         // 完整会话报文录制（files/session_trace.log）：与上面的过程日志分开两份文件，
         // 原因见 SessionTrace 注释（报文量大会挤掉过程日志）。必须在业务起来之前 attach。
         SessionTrace.attach(this)

@@ -1,0 +1,742 @@
+package net.prototux.aare.aap.wireless
+
+import aap_protobuf.aaw.StatusOuterClass.Status
+import aap_protobuf.aaw.WifiConnectionRejectionOuterClass.WifiConnectionRejection
+import aap_protobuf.aaw.WifiConnectionStatusOuterClass.WifiConnectionStatus
+import aap_protobuf.aaw.WifiInfoResponseOuterClass.WifiInfoResponse
+import aap_protobuf.aaw.WifiPing.WifiPingRequest
+import aap_protobuf.aaw.WifiStartRequestOuterClass.WifiStartRequest
+import aap_protobuf.aaw.WifiStartResponseOuterClass.WifiStartResponse
+import aap_protobuf.aaw.WifiVersionRequestOuterClass.WifiVersionRequest
+import aap_protobuf.aaw.WifiVersionResponseOuterClass.WifiVersionResponse
+import aap_protobuf.aaw.WifiVersionResponseOuterClass.WppWifiDeviceInfo
+import com.google.protobuf.InvalidProtocolBufferException
+import net.prototux.aare.aap.AapLog
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+/** The access point the head unit asked us to join. [toString] leaves the password out. */
+class WifiCredentials(
+    val ssid: String,
+    val password: String,
+    /** "AA:BB:CC:DD:EE:FF", or null when the head unit sent none (some send an empty string). */
+    val bssid: String?,
+    val security: WifiSecurity,
+    /** The raw wire value, see [WppSecurityMode]. */
+    val securityMode: Int,
+    /** 0 STATIC (the phone may remember the network), 1 DYNAMIC; null when absent. */
+    val accessPointType: Int?,
+) {
+    override fun toString() =
+        "ssid=\"$ssid\" bssid=${bssid ?: "-"} security=$security(mode $securityMode) apType=${accessPointType ?: "-"} " +
+            "password=${if (password.isEmpty()) "none" else "${password.length} chars"}"
+}
+
+/** Outcome of [WirelessBootstrap.Listener.connectWifi]. */
+sealed interface JoinResult {
+    /** The phone is on the network. [gateway] stands in for the head unit if it sent no IP. */
+    class Joined(val localAddress: String? = null, val gateway: String? = null) : JoinResult
+
+    /** [status] is a [WppStatus] code reported to the head unit, e.g. [WppStatus.PHONE_WIFI_DISABLED]. */
+    class Failed(val status: Int, val message: String) : JoinResult
+}
+
+/** The order and contents of the phone's answers in the bootstrap, see [WirelessBootstrap.Options.handshake]. */
+enum class WirelessHandshake {
+    /**
+     * What strict built-in head units need: a version response carrying the device serial and
+     * phone_info, the credentials asked for at once after the start request, the start response
+     * and the connection status once joined, and phone pings throughout.
+     */
+    BUILT_IN,
+
+    /**
+     * What some aftermarket wireless adapters need, which follow the official phone's exact order
+     * and give up on anything else: a status-only version response (6.1), a status-only start
+     * response right after the start request and only then the info request, nothing but the
+     * connection status once joined, and no pings from the phone (theirs are still answered).
+     */
+    ADAPTER,
+}
+
+class WirelessBootstrapException(
+    message: String,
+    val status: Int = WppStatus.WIFI_NETWORK_UNAVAILABLE,
+    cause: Throwable? = null,
+    /**
+     * Failed before the head unit told us its endpoint and network (it hung up, went silent,
+     * or sent something unusable): a car that isn't ready yet, so trying again later can work.
+     */
+    val whileNegotiating: Boolean = false,
+    /**
+     * The head unit answered our version response but sent no WifiStartRequest before the message
+     * timeout: one that waits for the phone to ask, see [WirelessBootstrap.Options.phoneStartDelayMs].
+     */
+    val noStartRequest: Boolean = false,
+) : Exception(message, cause)
+
+/**
+ * Phone side of the Bluetooth RFCOMM bootstrap of wireless Android Auto: learn the head unit's
+ * AAP endpoint and access point, join it, report back. Blocking; call [run] on a dedicated thread.
+ *
+ * The orders seen in the wild are all accepted: version request then start request (openauto
+ * sends both back to back, real cars too), a bare start request (WirelessAndroidAutoDongle, which
+ * aborts unless the next thing it reads is our WifiInfoRequest), and credentials sent without
+ * being asked. The head unit is only told "success" once [Listener.connectWifi] says the phone
+ * really is on the network. A head unit that answers our version response and then waits can be
+ * sent our own WifiStartRequest (see [Options.phoneStartDelayMs]).
+ *
+ * Threads: a reader thread answers pings at once and queues everything else for [run]; while
+ * the phone joins the network a keepalive thread pings the head unit, because some cars give up
+ * on a silent RFCOMM link within ~15 s and the user may still be looking at Android's
+ * "connect to device" dialog. After a WifiVersionRequest a pinger thread does that instead, for
+ * the rest of the link.
+ *
+ * [Options.handshake] picks between two answer orders (see [WirelessHandshake]): built-in head
+ * units and aftermarket adapters each refuse the other's.
+ */
+class WirelessBootstrap(
+    private val input: InputStream,
+    private val output: OutputStream,
+    private val listener: Listener,
+    private val log: AapLog,
+    private val options: Options = Options(),
+) {
+    interface Listener {
+        /**
+         * Join the head unit's access point and block until the phone has an address on it, or
+         * it failed. Called on the [run] thread; it must bound its own wait (the head unit will
+         * not wait forever either, ~45 s on open-headunit and aa-proxy-rs).
+         */
+        fun connectWifi(credentials: WifiCredentials): JoinResult
+
+        /**
+         * The head unit was told we are on its network: open the AAP TCP connection to [ip]:[port]
+         * now. Called on the [run] thread, which afterwards keeps the RFCOMM link alive (see
+         * [Options.holdLink]), so hand the connect off to another thread or return promptly.
+         */
+        fun onReady(ip: String, port: Int)
+    }
+
+    /** A data class so a caller can [copy] it for one attempt (see [isDongle]). */
+    data class Options(
+        /** Longest silence from the head unit, after its first message, while we still need something from it. */
+        val messageTimeoutMs: Long = 15_000,
+        /**
+         * How long the head unit may take to send its first message after the RFCOMM connect:
+         * 12 s, and [DONGLE_FIRST_MESSAGE_TIMEOUT_MS] on its first try with an adapter.
+         */
+        val firstMessageTimeoutMs: Long = 12_000,
+        /**
+         * Re-send WifiInfoRequest this often while the credentials have not come; the message
+         * timeout still bounds the wait.
+         */
+        val infoRetryMs: Long = 3_000,
+        /** Ping interval while joining the network; 0 disables. aa-proxy-rs uses 2 s for picky cars. */
+        val keepaliveIntervalMs: Long = 2_000,
+        /**
+         * Minimum spacing between our frames. openauto parses at most one frame per socket read,
+         * so two frames that arrive together leave the second one stuck in its buffer.
+         */
+        val frameGapMs: Long = 100,
+        /**
+         * After [Listener.onReady], keep reading (answering pings) until the link closes or
+         * [close] is called, as the official phone does: open-headunit holds the channel for the
+         * whole session and Android Auto re-dials a dropped one. If false, [run] returns right
+         * after [Listener.onReady] and the reader keeps answering pings until [close].
+         */
+        val holdLink: Boolean = true,
+        /** Sent as device_serial in WifiVersionResponse, like the official phone; null to omit. */
+        val deviceSerial: String? = null,
+        /**
+         * Sent as phone_info.instance_id in WifiVersionResponse, like the official phone; null omits
+         * phone_info. Google's receiver library drops every message from a phone without it except
+         * pings and version responses.
+         */
+        val instanceId: String? = null,
+        /** phone_info.device_name (the head unit may show it); only sent with [instanceId]. */
+        val deviceName: String? = null,
+        /**
+         * After answering a WifiVersionRequest, send a WifiPingRequest this often for the rest of the
+         * link (Android Auto: 1 s; Google's receiver library closes the link after 10 s without one);
+         * 0 disables.
+         */
+        val pingIntervalMs: Long = 1_000,
+        /**
+         * The order of our answers. [WirelessHandshake.ADAPTER] leaves out [deviceSerial],
+         * [instanceId] and every phone ping, whatever [keepaliveIntervalMs] and [pingIntervalMs] say.
+         */
+        val handshake: WirelessHandshake = WirelessHandshake.BUILT_IN,
+        /**
+         * The frequencies (MHz) the phone's Wi-Fi can use (see [bandFrequencies]), for the channel
+         * check of the version exchange (see [versionStatus], only logged); null when unknown, which
+         * skips it.
+         */
+        val phoneWifiFrequencies: () -> Set<Int>? = { null },
+        /**
+         * After a version exchange, send our own (empty) WifiStartRequest if the head unit has sent
+         * none after this long; 0 (the default) never does. For a redial to a head unit that
+         * waited for the phone last time ([WirelessBootstrapException.noStartRequest]); see
+         * [PHONE_START_DELAY_MS].
+         */
+        val phoneStartDelayMs: Long = 0,
+        /** Ask again this often while the head unit answers "not yet" or "already started" (2 s)... */
+        val phoneStartRetryMs: Long = 2_000,
+        /** ...until this long after our first WifiStartRequest (50 s). */
+        val phoneStartRetryLimitMs: Long = 50_000,
+    )
+
+    enum class State { NEW, NEGOTIATING, JOINING, READY, DONE, FAILED }
+
+    @Volatile var state = State.NEW
+        private set
+
+    /** The head unit's AAP server, from its WifiStartRequest or from its answer to ours ([phoneStarted]). */
+    private class Endpoint(val ip: String, val port: Int, val phoneStarted: Boolean)
+
+    private sealed class Inbound {
+        class Message(val frame: WppFrame) : Inbound()
+        class End(val error: Throwable?) : Inbound()
+    }
+
+    private val inbox = LinkedBlockingQueue<Inbound>()
+    private val started = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private val writeLock = Any()
+    private var lastWriteNs = 0L
+    /** Set once the head unit hung up; later sends are skipped. */
+    @Volatile private var linkEnded = false
+    /** The link pinger runs (see [Options.pingIntervalMs]). */
+    private var linkPinging = false
+    private val adapterOrder = options.handshake == WirelessHandshake.ADAPTER
+    /** WPP version (major, minor) from the head unit's WifiVersionRequest; null before one (or if unparsable). */
+    @Volatile private var headUnitVersion: Pair<Int, Int>? = null
+
+    /**
+     * Runs the bootstrap: returns once the link ended after a successful [Listener.onReady] (or
+     * right after it, without [Options.holdLink]). Throws [WirelessBootstrapException] when the
+     * bootstrap fails, after telling the head unit why where that makes sense; the streams are
+     * closed then.
+     */
+    fun run() {
+        check(started.compareAndSet(false, true)) { "WirelessBootstrap.run() called twice" }
+        thread(name = "wpp-reader", isDaemon = true) { readLoop() }
+        try {
+            state = State.NEGOTIATING
+            val (endpoint, credentials) = negotiate()
+            state = State.JOINING
+            val joined = join(credentials)
+            val ip = endpoint.ip.trim().takeUnless { it.isEmpty() || it == "0.0.0.0" } ?: joined.gateway
+            if (ip.isNullOrEmpty()) {
+                sendConnectionStatus(WppStatus.INVALID_HOST)
+                throw fail("head unit sent no IP address and the network has no gateway", WppStatus.INVALID_HOST)
+            }
+            if (ip != endpoint.ip) log.w("wireless: head unit sent no usable IP (\"${endpoint.ip}\"), using the gateway $ip")
+
+            // Order as the official phone (aa-proxy-rs and open-headunit both expect 7 then 6). The
+            // dongle hangs up after reading two frames, so failing to send these is not fatal: the
+            // head unit already knows everything it needs and the TCP connect is the real test.
+            // A head unit that answered our own WifiStartRequest has nothing to get a response to, and
+            // the adapter order already acknowledged the start request when it came.
+            if (!adapterOrder && !endpoint.phoneStarted) sendQuietly(WppMessageId.START_RESPONSE, startResponse(joined.localAddress, WppStatus.SUCCESS))
+            sendConnectionStatus(WppStatus.SUCCESS)
+            ensureOpen()
+            state = State.READY
+            log.i("wireless: on the head unit's network, AAP server at $ip:${endpoint.port}")
+            listener.onReady(ip, endpoint.port)
+            if (options.holdLink) hold()
+            state = State.DONE
+        } catch (e: Throwable) {
+            state = State.FAILED
+            close()
+            if (e is WirelessBootstrapException) throw e
+            throw WirelessBootstrapException("wireless bootstrap failed: ${e.message}", cause = e)
+        }
+    }
+
+    /** Ends the bootstrap or the held link: closes both streams, which unblocks [run]. Idempotent. */
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { input.close() }
+        runCatching { output.close() }
+        // offer, not put: the queue is unbounded, and put() throws when close() runs on an
+        // interrupted thread (an AAP session closing from its own timer).
+        inbox.offer(Inbound.End(null))
+    }
+
+    // ---- phase 1: learn the endpoint and the credentials ----
+
+    /** Waits until we have both the endpoint and the credentials, whatever their order. */
+    private fun negotiate(): Pair<Endpoint, WifiCredentials> {
+        var start: Endpoint? = null
+        var credentials: WifiCredentials? = null
+        var infoRequests = 0
+        var infoRequestedAt = 0L
+        var heardFromHeadUnit = false
+        var versionAnswered = false
+        var deadline = now() + options.firstMessageTimeoutMs
+        // Our own WifiStartRequest: when the next one is due, and when the first one went out.
+        var phoneStartDueAt = Long.MAX_VALUE
+        var phoneStartFirstAt = 0L
+
+        fun requestInfo() {
+            send(WppMessageId.INFO_REQUEST, ByteArray(0))
+            infoRequests++
+            infoRequestedAt = now()
+        }
+
+        while (start == null || credentials == null) {
+            val infoDueAt = if (infoRequests > 0 && credentials == null) infoRequestedAt + options.infoRetryMs else Long.MAX_VALUE
+            val event = inbox.poll(maxOf(0, minOf(deadline, infoDueAt, phoneStartDueAt) - now()), TimeUnit.MILLISECONDS)
+            ensureOpen()
+            if (event == null) {
+                if (now() >= deadline) {
+                    val waitingFor = when {
+                        !heardFromHeadUnit -> "the head unit's first message (is a projection already running on the head unit?)"
+                        start == null && credentials == null -> "a WifiStartRequest (is a projection already running on the head unit?)"
+                        start == null -> "a WifiStartRequest after the credentials"
+                        else -> "a WifiInfoResponse"
+                    }
+                    val waitedMs = if (heardFromHeadUnit) options.messageTimeoutMs else options.firstMessageTimeoutMs
+                    throw fail("timed out after $waitedMs ms waiting for $waitingFor", noStartRequest = start == null && versionAnswered)
+                }
+                if (now() >= infoDueAt) {
+                    // Also nudges openauto if our first request got stuck behind another frame.
+                    log.w("wireless: no credentials yet, asking again")
+                    requestInfo()
+                }
+                if (now() >= phoneStartDueAt) {
+                    log.i("wireless: no WifiStartRequest from the head unit, sending ours")
+                    if (phoneStartFirstAt == 0L) phoneStartFirstAt = now()
+                    phoneStartDueAt = Long.MAX_VALUE
+                    send(WppMessageId.START_REQUEST, ByteArray(0))
+                }
+                continue
+            }
+            val frame = when (event) {
+                is Inbound.End -> throw fail(
+                    "head unit closed the Bluetooth link before sending " +
+                        if (start == null) "its WifiStartRequest" else "the Wi-Fi credentials",
+                    cause = event.error,
+                )
+                is Inbound.Message -> event.frame
+            }
+            if (!heardFromHeadUnit) {
+                heardFromHeadUnit = true
+                deadline = now() + options.messageTimeoutMs
+            }
+            when (frame.id) {
+                WppMessageId.VERSION_REQUEST -> {
+                    answerVersionRequest(frame.payload)
+                    versionAnswered = true
+                    // Each exchange (re)starts the wait for the head unit's own request.
+                    phoneStartFirstAt = 0L
+                    phoneStartDueAt = if (start == null && options.phoneStartDelayMs > 0) now() + options.phoneStartDelayMs else Long.MAX_VALUE
+                    deadline = now() + options.messageTimeoutMs
+                }
+                WppMessageId.START_REQUEST -> {
+                    val request = parse("WifiStartRequest") { WifiStartRequest.parseFrom(frame.payload) }
+                    log.i("wireless: head unit AAP server ${request.ipAddress}:${request.port}" +
+                        if (request.hasReason()) " (reason ${request.reason})" else "")
+                    checkPort(request.port, request.hasPort())
+                    if (start != null) log.w("wireless: repeated WifiStartRequest, using the latest one")
+                    start = Endpoint(request.ipAddress, request.port, phoneStarted = false)
+                    phoneStartDueAt = Long.MAX_VALUE
+                    // Adapters wait for this acknowledgement before they take the info request.
+                    if (adapterOrder) send(WppMessageId.START_RESPONSE, startResponse(null, WppStatus.SUCCESS))
+                    // A phone that already has the credentials skips the info request.
+                    if (credentials == null && infoRequests == 0) requestInfo()
+                    deadline = now() + options.messageTimeoutMs
+                }
+                WppMessageId.START_RESPONSE -> {
+                    deadline = now() + options.messageTimeoutMs
+                    if (phoneStartFirstAt == 0L || start != null) {
+                        log.w("wireless: ignoring a WifiStartResponse we did not wait for")
+                        continue
+                    }
+                    val response = parse("WifiStartResponse") { WifiStartResponse.parseFrom(frame.payload) }
+                    when (val status = response.status.number) {
+                        WppStatus.SUCCESS -> {
+                            log.i("wireless: head unit accepted our WifiStartRequest, AAP server ${response.ipAddress}:${response.port}")
+                            checkPort(response.port, response.hasPort())
+                            start = Endpoint(response.ipAddress, response.port, phoneStarted = true)
+                            if (credentials == null && infoRequests == 0) requestInfo()
+                        }
+                        // Keep asking through these, 2 s apart, for 50 s.
+                        WppStatus.WIFI_NOT_YET_STARTED, WppStatus.PROJECTION_ALREADY_STARTED ->
+                            if (now() - phoneStartFirstAt <= options.phoneStartRetryLimitMs) {
+                                log.i("wireless: head unit answered our WifiStartRequest with status $status, asking again")
+                                phoneStartDueAt = now() + options.phoneStartRetryMs
+                            } else {
+                                log.w("wireless: head unit still answers our WifiStartRequest with status $status, no longer asking")
+                            }
+                        WppStatus.WIFI_DISABLED -> log.w("wireless: the head unit's Wi-Fi is off, no longer asking it to start")
+                        else -> log.w("wireless: head unit answered our WifiStartRequest with status $status")
+                    }
+                }
+                WppMessageId.INFO_RESPONSE -> {
+                    credentials = parseCredentials(frame.payload)
+                    log.i("wireless: credentials $credentials" + if (start == null) " (unsolicited, waiting for WifiStartRequest)" else "")
+                    deadline = now() + options.messageTimeoutMs
+                }
+                else -> onOtherMessage(frame)
+            }
+        }
+        return start to credentials
+    }
+
+    /**
+     * The port is not checked below WPP 4.5 (port 0 then fails at the TCP
+     * connect) and wants one from 0 to 65535 from 4.5. One we cannot even dial is refused like a bad
+     * address, which it reports in a WifiConnectionStatus.
+     */
+    private fun checkPort(port: Int, hasPort: Boolean) {
+        if (port in 0..65535 && (hasPort || !headUnitAtLeast(4, 5))) return
+        sendConnectionStatus(WppStatus.INVALID_HOST)
+        throw fail("head unit sent an invalid port $port", WppStatus.INVALID_HOST)
+    }
+
+    /** Answers a WifiVersionRequest, always with SUCCESS. */
+    private fun answerVersionRequest(payload: ByteArray) {
+        val request = runCatching { WifiVersionRequest.parseFrom(payload) }.getOrNull()
+        if (request == null) {
+            log.w("wireless: unparsable WifiVersionRequest (${payload.size} B), answering anyway")
+        } else {
+            val car = request.carInfo
+            log.i("wireless: head unit WPP version ${request.major}.${request.minor}" +
+                (if (request.hasCarInfo()) " car=\"${car.make} ${car.model}\" hu=\"${car.headUnitMake} ${car.headUnitModel}\"" else "") +
+                (if (request.hasSupportedWifiChannelType()) " channelType=${request.supportedWifiChannelType}" else "") +
+                (if (request.hasWppInfo()) " (offers WPP over TCP at ${request.wppInfo.ipAddress}:${request.wppInfo.port}, unsupported)" else ""))
+        }
+        if (request != null) headUnitVersion = request.major to request.minor
+        // Always SUCCESS: refusing a version or the channels could stop head units that work today.
+        // What the stricter rules would say is logged, for reports from cars that misbehave.
+        val strict = versionStatus(request?.major ?: 0, request?.minor ?: 0, request?.supportedWifiChannelsList.orEmpty(), options.phoneWifiFrequencies())
+        if (strict != WppStatus.SUCCESS) log.i("wireless: answering the version request with SUCCESS (stricter version and channel rules would answer $strict)")
+        if (adapterOrder) {
+            send(WppMessageId.VERSION_RESPONSE, WifiVersionResponse.newBuilder()
+                .setMajor(6).setMinor(1).setStatus(WppStatus.SUCCESS).build().toByteArray())
+            return
+        }
+        // Gearhead's answer: echo the version, the device serial, phone_info and the Wi-Fi channel
+        // type the head unit said it supports. Some strict OEM head units (e.g. Toyota, #46) withhold
+        // the WifiStartRequest until they get a satisfactory response, not just a bare SUCCESS.
+        val response = WifiVersionResponse.newBuilder()
+            .setMajor(request?.takeIf { it.hasMajor() }?.major ?: 1)
+            .setMinor(request?.takeIf { it.hasMinor() }?.minor ?: 0)
+            .setStatus(WppStatus.SUCCESS)
+        options.deviceSerial?.let { response.setDeviceSerial(it) }
+        // No bluetooth_address: reading the phone's own MAC needs the privileged LOCAL_MAC_ADDRESS
+        // permission, which AARE does not request; the receiver knows the link by its RFCOMM peer address.
+        options.instanceId?.let { id ->
+            response.setDeviceInfo(WppWifiDeviceInfo.newBuilder().setDeviceId(id).apply { options.deviceName?.let { deviceName = it } })
+        }
+        request?.takeIf { it.hasSupportedWifiChannelType() }?.let { response.setSelectedWifiChannelType(it.supportedWifiChannelType) }
+        send(WppMessageId.VERSION_RESPONSE, response.build().toByteArray())
+        startLinkPinger()
+    }
+
+    /**
+     * Pings the head unit until the link ends, as Android Auto does after the version exchange (see
+     * [Options.pingIntervalMs]); head units that send no WifiVersionRequest get none.
+     */
+    private fun startLinkPinger() {
+        if (options.pingIntervalMs <= 0 || linkPinging || adapterOrder) return
+        linkPinging = true
+        log.i("wireless: pinging the head unit every ${options.pingIntervalMs} ms")
+        thread(name = "wpp-ping", isDaemon = true) {
+            while (!linkEnded && !closed.get()) {
+                Thread.sleep(options.pingIntervalMs)
+                val ping = WifiPingRequest.newBuilder().setTimestamp(System.currentTimeMillis()).build()
+                sendQuietly(WppMessageId.PING_REQUEST, ping.toByteArray())
+            }
+        }
+    }
+
+    /**
+     * The credentials as the head unit sent them, when [parseCredentials] took quotes off them: the
+     * join falls back to these if the unquoted ones fail.
+     */
+    private var quotedCredentials: WifiCredentials? = null
+
+    private fun parseCredentials(payload: ByteArray): WifiCredentials {
+        val info = parse("WifiInfoResponse") { WifiInfoResponse.parseFrom(payload) }
+        val bssid = info.bssid.trim().takeIf { MAC.matches(it) && it != "00:00:00:00:00:00" }
+        if (info.bssid.isNotBlank() && bssid == null) log.w("wireless: ignoring malformed BSSID \"${info.bssid}\"")
+        // One pair of surrounding double quotes is dropped from both for head units
+        // below WPP 4.5 (or without a version request): some send them in Android's quoted form.
+        val unquote = !headUnitAtLeast(4, 5)
+        fun credentials(ssid: String, password: String) = WifiCredentials(
+            ssid = ssid,
+            password = password,
+            bssid = bssid?.uppercase(),
+            security = WppSecurityMode.toSecurity(info.securityMode, info.password),
+            securityMode = info.securityMode,
+            accessPointType = if (info.hasAccessPointType()) info.accessPointType.number else null,
+        )
+        val ssid = if (unquote) unquoted(info.ssid) else info.ssid
+        val password = if (unquote) unquoted(info.password) else info.password
+        quotedCredentials = if (ssid != info.ssid || password != info.password) credentials(info.ssid, info.password) else null
+        return credentials(ssid, password)
+    }
+
+    // ---- phase 2: join the network ----
+
+    private fun join(credentials: WifiCredentials): JoinResult.Joined {
+        val invalid = when {
+            credentials.ssid.isEmpty() -> "head unit sent an empty SSID"
+            credentials.security == WifiSecurity.UNSUPPORTED -> "unsupported Wi-Fi security mode ${credentials.securityMode}"
+            // An open network (or one without a passphrase) lets anyone in range impersonate the head unit.
+            credentials.security == WifiSecurity.OPEN -> "refusing an open Wi-Fi network (security mode ${credentials.securityMode})"
+            credentials.password.isEmpty() -> "head unit sent no Wi-Fi passphrase"
+            else -> null
+        }
+        val result = if (invalid != null) {
+            JoinResult.Failed(WppStatus.WIFI_INCORRECT_CREDENTIALS, invalid)
+        } else {
+            val keepalive = Keepalive().also { it.start() }
+            try {
+                val first = connectWifi(credentials)
+                val quoted = quotedCredentials
+                // The quotes may be part of the real name or passphrase: try them as sent, once.
+                if (first is JoinResult.Failed && quoted != null && first.status != WppStatus.PHONE_WIFI_DISABLED && !closed.get()) {
+                    log.w("wireless: joining without the quotes failed (${first.message}), trying the credentials as sent")
+                    connectWifi(quoted)
+                } else {
+                    first
+                }
+            } finally {
+                keepalive.stop()
+            }
+        }
+        ensureOpen()
+        return when (result) {
+            is JoinResult.Joined -> {
+                log.i("wireless: joined \"${credentials.ssid}\" as ${result.localAddress ?: "?"} (gateway ${result.gateway ?: "?"})")
+                result
+            }
+            is JoinResult.Failed -> {
+                // Only type 6 means "the phone could not get onto the network"; a failed type 7
+                // would tell the head unit its endpoint was refused.
+                sendConnectionStatus(result.status)
+                Thread.sleep(FAIL_LINGER_MS) // let the status leave before the caller drops the link
+                throw fail("could not join \"${credentials.ssid}\": ${result.message}", result.status)
+            }
+        }
+    }
+
+    private fun connectWifi(credentials: WifiCredentials): JoinResult =
+        try {
+            listener.connectWifi(credentials)
+        } catch (e: Exception) {
+            log.w("wireless: joining \"${credentials.ssid}\" threw", e)
+            JoinResult.Failed(WppStatus.WIFI_NETWORK_UNAVAILABLE, e.message ?: e.toString())
+        }
+
+    /** Pings the head unit while [Listener.connectWifi] blocks. */
+    private inner class Keepalive {
+        private val stopped = CountDownLatch(1)
+
+        fun start() {
+            if (options.keepaliveIntervalMs <= 0 || linkPinging || adapterOrder) return
+            thread(name = "wpp-keepalive", isDaemon = true) {
+                while (!stopped.await(options.keepaliveIntervalMs, TimeUnit.MILLISECONDS) && !linkEnded && !closed.get()) {
+                    val ping = WifiPingRequest.newBuilder().setTimestamp(System.currentTimeMillis()).build()
+                    sendQuietly(WppMessageId.PING_REQUEST, ping.toByteArray())
+                }
+            }
+        }
+
+        fun stop() = stopped.countDown()
+    }
+
+    // ---- phase 3: keep the link while the session runs ----
+
+    private fun hold() {
+        while (true) {
+            when (val event = inbox.take()) {
+                is Inbound.End -> {
+                    if (!closed.get()) log.i("wireless: head unit closed the Bluetooth link" + (event.error?.let { " ($it)" } ?: ""))
+                    return
+                }
+                is Inbound.Message -> when (event.frame.id) {
+                    WppMessageId.INFO_RESPONSE -> log.d("wireless: late ${event.frame}")
+                    else -> onOtherMessage(event.frame)
+                }
+            }
+        }
+    }
+
+    /** Messages that do not drive the exchange; pings never get here (see [readLoop]). */
+    private fun onOtherMessage(frame: WppFrame) {
+        when (frame.id) {
+            WppMessageId.PING_RESPONSE -> log.d("wireless: ping answered")
+            WppMessageId.CONNECTION_REJECTION -> {
+                val reason = runCatching { WifiConnectionRejection.parseFrom(frame.payload).reason }.getOrNull()
+                if (state == State.READY) log.w("wireless: head unit sent a connection rejection (reason $reason)")
+                else throw fail("head unit rejected the connection (reason $reason)", WppStatus.INSTRUCT_USER_TO_CHECK_THE_PHONE)
+            }
+            WppMessageId.START_REQUEST, WppMessageId.VERSION_REQUEST ->
+                log.w("wireless: ignoring ${WppMessageId.name(frame.id)} during the session")
+            else -> log.i("wireless: ignoring $frame")
+        }
+    }
+
+    // ---- I/O ----
+
+    private fun readLoop() {
+        var error: Throwable? = null
+        try {
+            while (true) {
+                val frame = readWppFrame(input) ?: break
+                log.d("wireless: <- $frame")
+                // Possibly a desynchronised stream; accepted anyway, so head units that send such frames keep working.
+                if (frame.payload.size > WPP_MAX_PAYLOAD) log.w("wireless: unusually long frame from the head unit: $frame")
+                if (frame.id == WppMessageId.PING_REQUEST) {
+                    // Answered here so pings are answered even while connectWifi() blocks.
+                    sendQuietly(WppMessageId.PING_RESPONSE, frame.payload)
+                } else {
+                    inbox.offer(Inbound.Message(frame))
+                }
+            }
+        } catch (e: IOException) {
+            if (!closed.get()) error = e
+        }
+        linkEnded = true
+        inbox.offer(Inbound.End(error))
+    }
+
+    private fun send(id: Int, payload: ByteArray) {
+        if (linkEnded) throw IOException("link closed")
+        synchronized(writeLock) {
+            val waitMs = (lastWriteNs + options.frameGapMs * 1_000_000 - System.nanoTime()) / 1_000_000
+            if (lastWriteNs != 0L && waitMs > 0) Thread.sleep(waitMs)
+            log.d("wireless: -> ${WppMessageId.name(id)} (${payload.size} B)")
+            writeWppFrame(output, id, payload)
+            lastWriteNs = System.nanoTime()
+        }
+    }
+
+    /** Sends unless the link is gone; for messages whose loss must not end the bootstrap. */
+    private fun sendQuietly(id: Int, payload: ByteArray) {
+        if (linkEnded || closed.get()) return
+        try {
+            send(id, payload)
+        } catch (e: IOException) {
+            if (!closed.get()) log.w("wireless: could not send ${WppMessageId.name(id)}: $e")
+        }
+    }
+
+    private fun startResponse(localAddress: String?, status: Int): ByteArray =
+        WifiStartResponse.newBuilder()
+            // "the address it will connect from" (open-headunit); head units only log it
+            .apply { if (localAddress != null) ipAddress = localAddress }
+            .setStatus(Status.forNumber(status) ?: Status.STATUS_WIFI_NETWORK_UNAVAILABLE)
+            .build().toByteArray()
+
+    /**
+     * Reports how joining the network went, with an error_message only for
+     * [WppStatus.PHONE_WIFI_DISABLED]: a text the head unit may show the driver (so never our
+     * internal error text).
+     */
+    private fun sendConnectionStatus(status: Int) {
+        val message = if (status == WppStatus.PHONE_WIFI_DISABLED) PHONE_WIFI_DISABLED_MESSAGE else null
+        val payload = WifiConnectionStatus.newBuilder()
+            .setStatus(Status.forNumber(status) ?: Status.STATUS_WIFI_NETWORK_UNAVAILABLE)
+            .apply { if (message != null) errorMessage = message }
+            .build().toByteArray()
+        sendQuietly(WppMessageId.CONNECTION_STATUS, payload)
+    }
+
+    private inline fun <T> parse(what: String, block: () -> T): T =
+        try {
+            block()
+        } catch (e: InvalidProtocolBufferException) {
+            throw fail("malformed $what from the head unit", cause = e)
+        }
+
+    private fun ensureOpen() {
+        if (closed.get()) throw WirelessBootstrapException("wireless bootstrap cancelled")
+    }
+
+    private fun fail(message: String, status: Int = WppStatus.WIFI_NETWORK_UNAVAILABLE, cause: Throwable? = null, noStartRequest: Boolean = false) =
+        WirelessBootstrapException(message, status, cause, whileNegotiating = state == State.NEGOTIATING, noStartRequest = noStartRequest)
+            .also { log.e("wireless: $message", cause) }
+
+    private fun now() = System.nanoTime() / 1_000_000
+
+    /** Whether the head unit's WifiVersionRequest announced at least WPP [major].[minor]. */
+    private fun headUnitAtLeast(major: Int, minor: Int): Boolean {
+        val (m, n) = headUnitVersion ?: return false
+        return m > major || (m == major && n >= minor)
+    }
+
+    companion object {
+        private val MAC = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+        private const val FAIL_LINGER_MS = 300L
+
+        /** First-message timeout on the first try with an adapter (see [isDongle]). */
+        const val DONGLE_FIRST_MESSAGE_TIMEOUT_MS = 3_700L
+        private val DONGLE_NAMES = listOf("Intercooler", "AndroidAuto-")
+
+        /**
+         * Whether a head unit's Bluetooth name marks a wireless adapter, by the adapters' usual
+         * names (case-sensitive substrings). It gives those a short first-message
+         * timeout on the first try only ([DONGLE_FIRST_MESSAGE_TIMEOUT_MS]): a quick redial helps an
+         * adapter that missed the first connection.
+         */
+        fun isDongle(bluetoothName: String?): Boolean = bluetoothName != null && DONGLE_NAMES.any { it in bluetoothName }
+
+        /**
+         * [Options.phoneStartDelayMs] for a redial to a head unit that waited for the phone last
+         * time: it gets 5 s to start by itself before we ask.
+         */
+        const val PHONE_START_DELAY_MS = 5_000L
+
+        /** error_message of WifiConnectionStatus(PHONE_WIFI_DISABLED), meant for the driver. */
+        internal const val PHONE_WIFI_DISABLED_MESSAGE = "Turn on Wi-Fi on your phone to use wireless Android Auto"
+
+        /**
+         * The WifiVersionResponse.status stricter version rules would give, only logged (we always
+         * answer SUCCESS): a request without a version (major 0) and WPP 1 and 4 to 6 pass, 2, 3
+         * and 7+ get NO_COMPATIBLE_VERSION, and below 4.5 one of the head unit's channels must be
+         * usable (see [channelsUsable]) or it is NO_SUPPORTED_WIFI_CHANNELS.
+         */
+        internal fun versionStatus(major: Int, minor: Int, headUnitChannels: List<Int>, phoneFrequencies: Set<Int>?): Int = when {
+            major == 0 -> WppStatus.SUCCESS
+            major != 1 && major !in 4..6 -> WppStatus.NO_COMPATIBLE_VERSION
+            major > 4 || (major == 4 && minor >= 5) -> WppStatus.SUCCESS
+            !channelsUsable(headUnitChannels, phoneFrequencies) -> WppStatus.NO_SUPPORTED_WIFI_CHANNELS
+            else -> WppStatus.SUCCESS
+        }
+
+        /** [s] without one pair of surrounding double quotes. */
+        internal fun unquoted(s: String): String =
+            if (s.length > 1 && s.startsWith('"') && s.endsWith('"')) s.substring(1, s.length - 1) else s
+
+        /**
+         * The channel check of WifiVersionRequest.supported_wifi_channels: passes if any entry is
+         * one the phone's Wi-Fi can use, below 2400 (channel numbers, not frequencies: not
+         * checkable) or exactly 5000 (a placeholder some head units send). So a head unit that lists
+         * no channel fails it, unless the phone's frequencies are unknown (null): then it passes.
+         */
+        internal fun channelsUsable(headUnitChannels: List<Int>, phoneFrequencies: Set<Int>?): Boolean =
+            phoneFrequencies == null || headUnitChannels.any { it < 2400 || it == 5000 || it in phoneFrequencies }
+
+        /**
+         * Every frequency (MHz) of the Wi-Fi bands a phone supports, for [Options.phoneWifiFrequencies]:
+         * apps only learn the bands, not which channels the phone may use where it is.
+         */
+        fun bandFrequencies(band24GHz: Boolean, band5GHz: Boolean, band6GHz: Boolean): Set<Int> = buildSet {
+            if (band24GHz) addAll(2400..2500)
+            if (band5GHz) addAll(5150..5895)
+            if (band6GHz) addAll(5925..7125)
+        }
+    }
+}

@@ -2499,6 +2499,25 @@ class MainActivity : AppCompatActivity() {
             )
             log("TIMING: 墙钟 NTP64 实验开关切到 ${if (checked) "开" else "关"}（下次连接起效）")
         }
+        // 车机连接协议：CarPlay / AirPlay（默认）与 Android Auto（GPL 实验）。
+        // 只切 LinkRouter 的转发目标并落盘偏好；当前会话不受影响，下次连接按新协议装配。
+        val aaSwitch = findViewById<SwitchCompat>(R.id.switchLinkProtocolAa)
+        aaSwitch.isChecked = io.github.shaonialife.carptocar.protocol.LinkRouter.current ==
+            io.github.shaonialife.carptocar.protocol.LinkProtocol.AA
+        aaSwitch.setOnCheckedChangeListener { _, checked ->
+            val target = if (checked) {
+                io.github.shaonialife.carptocar.protocol.LinkProtocol.AA
+            } else {
+                io.github.shaonialife.carptocar.protocol.LinkProtocol.CARPLAY
+            }
+            io.github.shaonialife.carptocar.protocol.LinkRouter.select(target)
+            snack(if (checked) {
+                "已选 Android Auto 协议（实验）——下次连接生效；需车机支持 AA 并配置连接"
+            } else {
+                "已回到 CarPlay / AirPlay 协议——下次连接生效"
+            })
+            log("PROTOCOL: 连接协议切到 ${target.prefKey}（下次连接生效）")
+        }
         // 「立即重启一次」：不用下车按键也能验证这套动作通不通（同一段代码）。
         findViewById<TextView>(R.id.btnRestartAudio).setOnClickListener {
             if (!SessionController.isStreaming()) {

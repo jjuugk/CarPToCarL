@@ -116,3 +116,30 @@ does not apply to them.
   obtaining whatever separate licenses may be required from those third parties.
 
   See docs/LEGAL-NOTES.md for the project's own reading of these risks.
+
+--------------------------------------------------------------------------------
+7. AARE — Android Auto protocol core  (GNU GPL v3, or later)
+--------------------------------------------------------------------------------
+  Copyright (c) 2025-2026 prototux and AARE contributors
+
+  Source: https://github.com/prototux/AARE  (tag v1.6.0)
+  License: GNU General Public License, version 3 or (at your option) any later
+           version. Full text: https://www.gnu.org/licenses/gpl-3.0.html
+
+  The 'aap' module of this application contains the AARE protocol core
+  (Kotlin sources under net/prototux/aare/aap and generated protobuf Java
+  classes under aap_protobuf), distributed under GPL-3.0-or-later. This
+  component is included in the APK regardless of whether the Android Auto
+  connection mode is selected at runtime.
+
+  Accordingly, any distribution of this application that includes the 'aap'
+  module must be made under the terms of the GNU GPL version 3 or later.
+  The MIT license in LICENSE covers only the project's own code and does not
+  apply to this component. The complete corresponding source for the AARE
+  portion is available from the upstream URL above; the integration glue in
+  this repository is provided alongside the source distribution.
+
+  One adaptation was made to the upstream sources: AapSession.kt replaced
+  four root-package-qualified references (aap_protobuf.xxx) with equivalent
+  import short names, required by this project's Kotlin 2.0.21 compiler.
+  No protocol logic was changed.

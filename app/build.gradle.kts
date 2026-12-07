@@ -143,5 +143,9 @@ dependencies {
     // AirPlay 配对密码学：X25519/Ed25519/ChaCha20-Poly1305/HKDF-SHA512
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
 
+    // Android Auto 协议核（AARE v1.6.0，GPL-3.0，纯 JVM）：默认不参与 CarPlay 链路。
+    // 只在用户选 AA 协议时才实例化；ABI/R8 见 proguard-rules.pro。
+    implementation(project(":aap"))
+
     testImplementation("junit:junit:4.13.2")
 }

@@ -88,8 +88,17 @@
   **一旦把该源码编进主仓 APK，本项目的分发许可须随之调整为 GPL-3.0**（或采取
   「主发行版不含 AA、仅单独实验构建链接」的隔离方案二选一）。此项在引入 GPL 代码前必须落实，
   并同步更新 [LICENSE](../../LICENSE) 与 [NOTICE](../../NOTICE)。
-- 截至本次提交，**GPL 代码尚未进入主仓**：只有 MIT 路由骨架 + CARPLAY 委托，
-  APK 仍为纯 MIT 依赖。AA sink 实现落地时才触发上述许可义务。
+- **2026-12-07 晚：GPL 代码已实际进入主仓**。`aap/` 独立 module 原样搬入 AARE v1.6.0
+  协议核（18 Kotlin + 275 protobuf 生成类，GPL-3.0-or-later）；app 侧新增
+  `aap/` 包的 sink 装配（`AapVideoSink` / `AapAudioSink` / `AapLinkManager`）。
+  **含 `:aap` module 的 APK 分发须按 GPL-3.0-or-later**，义务已落实：
+  [NOTICE](../../NOTICE) §7 收录 AARE 版权与许可全文来源，根 LICENSE 的 MIT 仅覆盖
+  本项目自研代码（MIT 允许被 GPL 作品包含）。默认 CarPlay 链路不实例化 AA 会话，
+  但**协议核已静态编进 APK**，因此许可义务与用户是否选 AA 无关。
+  - AARE 源码仅 1 处必要适配：`AapSession.kt` 把 4 处根包完全限定引用改成 import 短名
+    （主仓 Kotlin 2.0.21 编译器限制，逻辑零变化）；其余逐字节未改。
+  - 上游仓库：https://github.com/prototux/AARE ，版本 tag v1.6.0；
+    许可 GPL-3.0-or-later（https://www.gnu.org/licenses/gpl-3.0.html）。
 
 仍需注意：
 
