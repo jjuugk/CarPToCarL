@@ -102,7 +102,29 @@ class SenderApp : Application() {
         )
         // AA 协议槽位（GPL-3.0 实验项）：只注册 sink，不建会话；用户选中 AA 后由
         // AapLinkManager.connect() 注入 Transport 才真正启动会话。默认 CarPlay 下零影响。
-        io.github.shaonialife.carptocar.aap.AapLinkManager.install(this)
+        io.github.shaonialife.carptocar.aap.AapLinkManager
+            .install(this)
+        // DHU ADB 隧道调试入口（标志文件触发，替代在部分 ROM 上送达不了的静态广播）：
+        // adb 写入 files/start_aap_tcp（内容=端口）后重启进程，onCreate 读到此文件即
+        // 切协议到 AA 并开 TCP server。文件不存在时完全无副作用。调试完删掉文件即可。
+        runCatching {
+            val flag = java.io.File(filesDir, "start_aap_tcp")
+            if (flag.exists()) {
+                val port = flag.readText().trim().toIntOrNull() ?: 5277
+                flag.delete()
+                io.github.shaonialife.carptocar.aap.egress.ChannelOrchestrator.switchTo(
+                    this,
+                    io.github.shaonialife.carptocar.aap.egress.EgressChannel.CHANNEL_AAP,
+                )
+                Thread(
+                    {
+                        io.github.shaonialife.carptocar.aap.AapLinkManager
+                            .connectTcpServer(port)
+                    },
+                    "aap-tcp-boot",
+                ).apply { isDaemon = true }.start()
+            }
+        }
         // 完整会话报文录制（files/session_trace.log）：与上面的过程日志分开两份文件，
         // 原因见 SessionTrace 注释（报文量大会挤掉过程日志）。必须在业务起来之前 attach。
         SessionTrace.attach(this)
@@ -121,25 +143,26 @@ class SenderApp : Application() {
         // 息屏卡顿一次性诊断（2026-12-02）：日志此前完全没有屏幕状态，
         // 导致「锁屏 → 音乐卡一下」只能靠时间戳猜。动态注册、随进程存活；
         // 只写 DIAG 日志 + 更新 ScreenStateDiag，不改变任何连接/播放行为。
-        IntentFilter().apply {
-            addAction(Intent.ACTION_SCREEN_OFF)
-            addAction(Intent.ACTION_SCREEN_ON)
-        }.also { filter ->
-            registerReceiver(
-                object : BroadcastReceiver() {
-                    override fun onReceive(
-                        context: Context,
-                        intent: Intent,
-                    ) {
-                        ScreenStateDiag.onScreenEvent(
-                            context.applicationContext,
-                            on = intent.action == Intent.ACTION_SCREEN_ON,
-                        )
-                    }
-                },
-                filter,
-            )
-        }
+        IntentFilter()
+            .apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }.also { filter ->
+                registerReceiver(
+                    object : BroadcastReceiver() {
+                        override fun onReceive(
+                            context: Context,
+                            intent: Intent,
+                        ) {
+                            ScreenStateDiag.onScreenEvent(
+                                context.applicationContext,
+                                on = intent.action == Intent.ACTION_SCREEN_ON,
+                            )
+                        }
+                    },
+                    filter,
+                )
+            }
     }
 
     companion object {

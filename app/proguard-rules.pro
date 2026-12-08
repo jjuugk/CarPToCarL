@@ -12,5 +12,12 @@
     native <methods>;
 }
 
+# protobuf-javalite 4.x 的 GeneratedMessageLite.parseFrom 走 MessageSchema 反射，
+# 读取生成类的 bitField0_/memoized* 等成员；R8 会误判为未引用而裁剪，导致
+# "Field bitField0_ ... not found" 解析失败（DHU 服务发现阶段即断链）。
+# 保留生成类全部字段与 protobuf 运行时；只影响裁剪率，不开启混淆。
+-keepclassmembers class aap_protobuf.** { <fields>; }
+-keep class com.google.protobuf.** { *; }
+
 # Bouncy Castle 仅通过轻量 API 使用，未走 Provider/反射注册；未引用算法由 R8 裁剪。
 -dontwarn org.bouncycastle.**

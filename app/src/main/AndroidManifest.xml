@@ -202,5 +202,14 @@
                 <data android:scheme="package" />
             </intent-filter>
         </receiver>
+
+        <!-- DHU ADB tunnel debug entry, triggered by a broadcast with the private action below. -->
+        <receiver
+            android:name=".aap.AapTcpServerReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="io.github.shaonialife.carptocar.aap.TCP_SERVER" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

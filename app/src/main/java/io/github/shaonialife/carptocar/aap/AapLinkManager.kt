@@ -16,11 +16,13 @@ import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.protocol.ProtocolSinks
 import net.prototux.aare.aap.AapLog
 import net.prototux.aare.aap.PhoneIdentity
+import net.prototux.aare.aap.SocketTransport
 import net.prototux.aare.aap.Transport
 import net.prototux.aare.aap.channels.VideoChannel
 import net.prototux.aare.aap.host.AapFrameBridge
 import net.prototux.aare.aap.host.AapSessionHost
 import net.prototux.aare.aap.host.TouchMapper
+import java.net.ServerSocket
 
 /**
  * Android Auto 连接管理器（协议栈在 app 侧的装配点）。
@@ -48,6 +50,25 @@ object AapLinkManager {
     @Volatile private var identityProvider: (() -> PhoneIdentity)? = null
 
     @Volatile private var appContext: Context? = null
+
+    @Volatile private var tcpServer: ServerSocket? = null
+
+    /** 当前 TCP server 监听端口，未监听为 null（供调试入口/日志查询）。 */
+    fun tcpServerPort(): Int? = tcpServer?.localPort
+
+    /**
+     * 落盘诊断：部分国产 ROM（如荣耀）会加密/吞掉第三方 App 的 logcat，
+     * 关键握手节点写入私有文件，adb shell run-as 可读。仅追加，失败静默。
+     */
+    private fun diag(msg: String) {
+        val ctx = appContext ?: return
+        runCatching {
+            java.io.FileOutputStream(java.io.File(ctx.filesDir, "aap_tcp_diag.log"), true).use { out ->
+                out.write("${System.currentTimeMillis()} $msg\n".toByteArray(Charsets.UTF_8))
+                out.flush()
+            }
+        }
+    }
 
     /** App 启动调用一次：把 AA 协议注册进中间件（不实例化会话）。 */
     fun install(context: Context? = null) {
@@ -151,12 +172,15 @@ object AapLinkManager {
         identityProvider: (() -> PhoneIdentity)? = null,
         deviceName: String = "CarPToCarL",
     ): Boolean {
+        diag("connect enter current=${LinkRouter.current}")
         if (LinkRouter.current != LinkProtocol.AA) {
+            diag("connect ABORT protocol=${LinkRouter.current}")
             Log.w(TAG, "connect() ignored: current protocol is ${LinkRouter.current}")
             return false
         }
         this.transportFactory = transportFactory
         this.identityProvider = identityProvider ?: defaultIdentityProvider()
+        diag("connect identity=${this.identityProvider?.invoke()?.certificate?.subjectX500Principal?.name}")
         stopInternal()
 
         val h =
@@ -169,7 +193,60 @@ object AapLinkManager {
                 listener = HostListener(),
             )
         host = h
-        return h.start(this.identityProvider)
+        val started = h.start(this.identityProvider)
+        diag("connect h.start returned $started")
+        return started
+    }
+
+    /**
+     * DHU ADB 隧道调试入口：在本机监听 TCP 端口，接受车机连入后把 socket 包成
+     * [SocketTransport] 喂给 [connect]。DHU 侧用 `desktop-head-unit --adb=<端口>` +
+     * `adb forward tcp:<端口> tcp:<端口>` 连过来；DHU 是握手发起方，方向与本栈一致。
+     *
+     * 端口被占用/accept 失败时打日志并返回 false。重复调用会先停掉旧监听，保证幂等。
+     * 必须在主线程外调用（accept 阻塞）。
+     */
+    fun connectTcpServer(port: Int): Boolean {
+        diag("connectTcpServer enter port=$port current=${LinkRouter.current}")
+        if (LinkRouter.current != LinkProtocol.AA) {
+            diag("connectTcpServer ABORT protocol=${LinkRouter.current}")
+            Log.w(TAG, "connectTcpServer() ignored: current protocol is ${LinkRouter.current}")
+            return false
+        }
+        stopTcpServer()
+        return try {
+            val server = ServerSocket(port)
+            tcpServer = server
+            diag("connectTcpServer listening on $port")
+            Log.i(TAG, "connectTcpServer: listening on $port")
+            // 单连接服务端：DHU 连一次即进入会话；accept 在子线程，收到后交给 connect()。
+            Thread(
+                {
+                    try {
+                        val socket = server.accept()
+                        diag("connectTcpServer accepted ${socket.remoteSocketAddress}")
+                        Log.i(TAG, "connectTcpServer: accepted ${socket.remoteSocketAddress}")
+                        val ok = connect(transportFactory = { SocketTransport(socket) })
+                        diag("connectTcpServer connect() returned $ok host=$host")
+                    } catch (e: Throwable) {
+                        diag("connectTcpServer accept/connect EX ${e.javaClass.simpleName}: ${e.message}")
+                        Log.w(TAG, "connectTcpServer: accept/connect failed: ${e.message}")
+                    }
+                },
+                "aap-tcp-accept",
+            ).apply { isDaemon = true }.start()
+            true
+        } catch (e: Throwable) {
+            diag("connectTcpServer bind $port EX ${e.javaClass.simpleName}: ${e.message}")
+            Log.w(TAG, "connectTcpServer: bind $port failed: ${e.message}")
+            false
+        }
+    }
+
+    /** 停止 TCP 监听（不影响已建立的会话）。幂等。 */
+    fun stopTcpServer() {
+        tcpServer?.let { runCatching { it.close() } }
+        tcpServer = null
     }
 
     /** 停止 AA 会话并清空 sink 运行态。幂等。 */
@@ -228,6 +305,7 @@ object AapLinkManager {
         }
 
         override fun onRunning() {
+            diag("AA session RUNNING")
             Log.i(TAG, "AA session RUNNING")
         }
 
@@ -235,6 +313,7 @@ object AapLinkManager {
             reason: String,
             error: Throwable?,
         ) {
+            diag("AA session CLOSED reason=$reason error=${error?.javaClass?.simpleName}: ${error?.message}")
             Log.w(TAG, "AA session closed: $reason", error)
             touchMapper.reset()
             videoSink.detachBridge()
