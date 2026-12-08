@@ -398,6 +398,21 @@ class AirPlayResourceStateTest {
     }
 
     @Test
+    fun `借用未结束时车机直接接管，借用栈必须随接管清空`() {
+        // 实测：借屏（transferType=3，车机不给 borrowID）期间车机直接发 transferType=1 接管，
+        // 此后每次 requestUI 都被「尊重借屏」挡住，手机再也不申请取回主屏——车机侧表现是灰屏。
+        val state = AirPlayResourceState()
+        state.initialize(null)
+        state.applyCarChange(resource(1, 3, "transferPriority" to 500, "unborrowConstraint" to 1000))
+        state.applyCarChange(resource(1, 1, "takeConstraint" to 500, "borrowConstraint" to 100))
+        assertFalse("接管后主屏仍归车机", state.phoneOwnsScreen)
+        assertFalse("借用栈必须随接管清空", state.screenBorrowedByCar)
+        assertFalse("takeConstraint=500 允许用户级申请取回", state.screenTakeBlocked)
+        assertTrue(state.acquireScreen(fromRequestUi = true, respectBorrow = true) { true })
+        assertTrue(state.phoneOwnsScreen)
+    }
+
+    @Test
     fun `车机永久接管且禁抢时门控挡住自动重试`() {
         val state = AirPlayResourceState()
         state.initialize(resource(1, 1, "takeConstraint" to 1000))

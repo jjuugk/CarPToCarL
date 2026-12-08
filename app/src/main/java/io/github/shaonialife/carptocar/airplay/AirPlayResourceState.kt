@@ -435,6 +435,10 @@ class AirPlayResourceState {
                     resource.takeConstraint = (item["takeConstraint"] as? Number)?.toInt()
                     resource.borrowConstraint = (item["borrowConstraint"] as? Number)?.toInt()
                     resource.phoneBorrowing = false
+                    // 接管比归还更彻底：车机已永久持有，借用栈没有意义。不清会让
+                    // screenBorrowedByCar 永远为 true，实验开关「尊重借屏」下每次 requestUI
+                    // 都被自己挡住，手机再也不申请取回主屏（车机侧表现=灰屏/黑屏）。
+                    resource.borrowers.clear()
                 }
                 // 2 归还：永久归属还给手机，并且这次资源上所有借用同时结束。
                 // 只改 permanentEntity 不够：entity 只要还有 borrowers 就一直返回车机，
