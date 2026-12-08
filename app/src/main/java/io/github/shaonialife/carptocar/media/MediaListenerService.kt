@@ -6,8 +6,11 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.service.notification.NotificationListenerService
-import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
+import io.github.shaonialife.carptocar.media.lyric.PlayerLyricIdentity
+import io.github.shaonialife.carptocar.media.lyric.PlayerLyricNotification
+import io.github.shaonialife.carptocar.media.lyric.PlayerLyricState
 
 /**
  * 通知监听服务：借通知使用权枚举系统活跃媒体会话，向应用提供「正在播放」状态
@@ -63,7 +66,72 @@ class MediaListenerService : NotificationListenerService() {
         // 重装后监听器未被系统绑定，卡片长时间停在旧状态）。
         MediaSessionsState.publish(null)
         // 注销回调再清集合：只 clear() 会让 MediaController 侧的回调一直挂着（重绑后叠加）。
+        lyricState.clear()
         unregisterAll()
+    }
+
+    /**
+     * 播放器通知更新：从通知里取逐行歌词。
+     *
+     * 这条回调每条通知都会来（微信、天气、下载进度…），所以第一件事是快速否掉：
+     * 包名不是当前正在播的那个就直接返回，一次字符串比较的开销。
+     *
+     * 判定与取词全部在 [io.github.shaonialife.carptocar.media.lyric.PlayerLyricNotification]
+     * 里，这里只负责「用当前曲目作为基准」和「把结果发出去」。
+     */
+    override fun onNotificationPosted(sbn: android.service.notification.StatusBarNotification?) {
+        val posted = sbn ?: return
+        if (posted.packageName == packageName) return
+        val np = MediaSessionsState.nowPlaying ?: return
+        // 不是当前在播的那个 App 发的通知：与本曲无关（可能是上一个播放器残留的通知）。
+        if (np.pkg != null && np.pkg != posted.packageName) return
+        val value =
+            PlayerLyricNotification.read(
+                packageName = posted.packageName,
+                notification = posted.notification,
+                targetToken = MediaSessionsState.activeController?.sessionToken,
+                targetTitle = np.title,
+                targetArtist = np.artist,
+            ) ?: return
+        val accepted =
+            lyricState.accept(
+                packageName = posted.packageName,
+                notificationKey = posted.key,
+                // postTime 是墙钟，与 select() 的时间基准一致；到达时刻另用单调钟。
+                postedAtMs = posted.postTime,
+                receivedAtMs = android.os.SystemClock.elapsedRealtime(),
+                text = value.text,
+                live = value.live,
+                titleHint = value.titleHint,
+            )
+        if (accepted) publishCurrentLyric()
+    }
+
+    /** 通知被撤销：只清掉属于该通知的那一份，别的通知的歌词不受影响。 */
+    override fun onNotificationRemoved(sbn: android.service.notification.StatusBarNotification?) {
+        val removed = sbn ?: return
+        if (lyricState.remove(removed.key, removed.postTime)) publishCurrentLyric()
+    }
+
+    /**
+     * 把「此刻该显示哪句歌词」发出去。
+     *
+     * 取 [PlayerLyricState.current] 而不是直接取最后一条：实时句停更超过窗口会作废，
+     * 此时应回落到整份全文，而不是继续挂着那句已经过时的词。
+     */
+    private fun publishCurrentLyric() {
+        val np = MediaSessionsState.nowPlaying
+        val current = lyricState.current(android.os.SystemClock.elapsedRealtime(), np?.playing == true)
+        MediaSessionsState.publishLyric(
+            current?.let {
+                MediaSessionsState.Lyric(
+                    text = it.text,
+                    live = it.live,
+                    pkg = np?.pkg,
+                    atMs = android.os.SystemClock.elapsedRealtime(),
+                )
+            },
+        )
     }
 
     override fun onDestroy() {
@@ -78,6 +146,7 @@ class MediaListenerService : NotificationListenerService() {
         if (MediaSessionsState.resyncHook != null) MediaSessionsState.resyncHook = null
         runCatching { artExecutor.shutdownNow() }
         cachedArt = null
+        lyricState.clear()
         MediaSessionsState.publish(null)
         super.onDestroy()
     }
@@ -106,6 +175,16 @@ class MediaListenerService : NotificationListenerService() {
     private val watched = HashMap<android.media.session.MediaSession.Token, MediaController.Callback>()
 
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /**
+     * 通知歌词状态机（`media/lyric`）。
+     *
+     * 只在**本服务实例**内保留：歌词与当前曲目强绑定，服务重绑后必须从零开始，
+     * 否则重连会把上一次会话的歌词当成新曲的。
+     */
+    private val lyricState =
+        io.github.shaonialife.carptocar.media.lyric
+            .PlayerLyricState()
 
     /** 兜底轮询：部分播放器不触发回调/回调丢失时保证卡片信息更新。 */
     private val periodicRefresh =
@@ -234,6 +313,35 @@ class MediaListenerService : NotificationListenerService() {
                 )
             }
         MediaSessionsState.publish(now)
+        syncLyricTrack(picked, now)
+        publishCurrentLyric()
+    }
+
+    /**
+     * 曲目变化时重置歌词状态机。
+     *
+     * 换曲必须立刻作废旧歌词：播放器的通知更新有延迟，新曲的通知往往还没到，
+     * 不作废就会把上一首的最后一句挂到新歌上。
+     */
+    private fun syncLyricTrack(
+        controller: android.media.session.MediaController?,
+        np: MediaSessionsState.NowPlaying?,
+    ) {
+        val identity =
+            if (controller == null || np == null) {
+                null
+            } else {
+                PlayerLyricIdentity(
+                    packageName = controller.packageName,
+                    mediaId = controller.metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID),
+                    title = np.title.orEmpty(),
+                    artist = np.artist.orEmpty(),
+                    album = np.album.orEmpty(),
+                )
+            }
+        // 返回 true = 换曲（含从「无」到「有」）。内部状态已清，外部那份由
+        // publishCurrentLyric() 统一发空，不在这里重复通知一次。
+        lyricState.select(identity, System.currentTimeMillis())
     }
 
     /**
@@ -404,6 +512,28 @@ object MediaSessionsState {
         private set
 
     /**
+     * 播放器通知里取到的歌词（通知使用权那条路，见 `media/lyric`）。
+     *
+     * 与 [nowPlaying] 分开：歌词是**逐行变化**的高频数据，混进 NowPlaying 会让每次
+     * 换行都触发整张卡片重绘，也会把 CarPlay 的 `0x5001` 去重键打乱。
+     *
+     * 目前只有 AA 侧消费（`AapNowPlaying` 用它顶掉 metadata 的 song 字段）。
+     */
+    data class Lyric(
+        val text: String,
+        /** true = 当前这一行；false = 整份歌词全文（部分播放器只推全文）。 */
+        val live: Boolean,
+        /** 歌词来源包名（QQ 音乐 / 网易云 …），null = 来源未知。 */
+        val pkg: String?,
+        /** 采样时刻（`SystemClock.elapsedRealtime()`），供上层判新鲜度。 */
+        val atMs: Long,
+    )
+
+    @Volatile
+    var lyric: Lyric? = null
+        private set
+
+    /**
      * 当前活跃音乐会话的控制器（refresh 时由服务更新）。
      *
      * 用于「车机媒体键 → 手机音乐 App」的直投：`AudioManager.dispatchMediaKeyEvent`
@@ -489,6 +619,9 @@ object MediaSessionsState {
     fun publish(value: NowPlaying?) {
         val old = nowPlaying
         nowPlaying = value
+        // 没有活跃会话时必须连带清掉歌词：否则切到别的播放器后，旧歌的歌词会继续
+        // 挂在仪表上（歌词更新频率远低于元数据，等它自己过期要 20 秒）。
+        if (value == null && lyric != null) publishLyric(null)
         // 位置每秒都在变（1s 兜底轮询）——日志只看内容键，避免刷屏；
         // listeners 仍每次通知（UI 据此刷新进度文本）
         val contentChanged =
@@ -507,6 +640,20 @@ object MediaSessionsState {
         // 内容未变（仅位置锚点随轮询更新）不通知：进度走秒由 UI 侧 mediaTick 每秒自刷新
         // ——此前 anchoredAtMs 恒变导致每秒全量通知监听者，与 mediaTick 形成双路重复渲染
         if (!contentChanged) return
+        listeners.forEach { runCatching { it() } }
+    }
+
+    /**
+     * 发布一条歌词行。
+     *
+     * 只有**文本或形态**变化才通知监听者：播放器每秒可能重发同一条通知，逐条通知会让
+     * AA 侧每秒重建一次 metadata（车机卡片闪烁）。时间戳仍每次都更新，[lyric] 的
+     * `atMs` 因此始终代表「最后一次确认这行还在」，新鲜度判断不受影响。
+     */
+    fun publishLyric(value: Lyric?) {
+        val old = lyric
+        lyric = value
+        if (old?.text == value?.text && old?.live == value?.live) return
         listeners.forEach { runCatching { it() } }
     }
 
