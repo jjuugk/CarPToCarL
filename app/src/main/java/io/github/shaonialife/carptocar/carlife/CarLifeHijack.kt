@@ -366,6 +366,15 @@ object CarLifeHijack {
         naviNextTurnListeners.remove(listener)
     }
 
+    /**
+     * 调试注入：把一条导航诱导按**真实路径**扇出。
+     *
+     * 走 [onNaviNextTurn]，所以 `latestNaviNextTurn`、计数、所有监听器（CarPlay 的 iAP2
+     * 与 AA 的 `NavigationStatusService`）看到的与引擎真推 `0x10030` 完全一致。
+     * 只给 debug 注入通道用——DHU 不会导航，没有这个入口就无法验证仪表箭头。
+     */
+    fun injectNaviNextTurn(info: CarLifeNaviNextTurn) = onNaviNextTurn(info)
+
     private fun onNaviNextTurn(info: CarLifeNaviNextTurn) {
         latestNaviNextTurn = info
         latestNaviNextTurnAtMs = android.os.SystemClock.elapsedRealtime()

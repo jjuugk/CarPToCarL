@@ -98,8 +98,7 @@ class AapNowPlaying(
             .onSuccess {
                 Log.i(TAG, "metadata ${info.song} - ${info.artist}")
                 diag("AA nowplaying metadata ${info.song} - ${info.artist}")
-            }
-            .onFailure { Log.w(TAG, "metadata failed", it) }
+            }.onFailure { Log.w(TAG, "metadata failed", it) }
     }
 
     private fun pushStatus() {
@@ -124,7 +123,6 @@ class AapNowPlaying(
             .onSuccess {
                 Log.i(TAG, "status $state")
                 diag("AA nowplaying status $state")
-            }
-            .onFailure { Log.w(TAG, "status failed", it) }
+            }.onFailure { Log.w(TAG, "status failed", it) }
     }
 }

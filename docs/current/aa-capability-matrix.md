@@ -26,12 +26,12 @@
 | 蓝牙通道 | 已接入 | 车机列了 `bluetoothService` 就打开；本机地址拿不到（Android 隐藏）时不发配对请求 |
 | Wi-Fi 投影通道 | 已接入 | 车机列了就打开（部分车机据此判断能力匹配） |
 | 无线自动连接 | 已接入 | `WirelessAutoStarter` 常驻进程；仅 AA 协议 + 无会话时发起 |
+| 导航状态（仪表箭头） | 已接入（未真车） | `AapNaviGuide`：CarLife `0x10030` / 高德 → `NavigationStatusService`。1.6+ 发 `NavigationState`+`CurrentPosition`，1.5 及更老发 `NextTurnEvent`+`DistanceEvent`；两源按 `amap_navi_source` 互斥 |
 
 ## 3. 仍未接入
 
 | 能力 | 现状 | 影响 / 代价 |
 |---|---|---|
-| 导航状态（仪表箭头） | `NavigationStatusChannel` 已建但从不发 | 仪表/副屏不显示转弯箭头。要做需把 CarLife `CarLifeNaviNextTurn` 映射到 AA 的 maneuver 枚举 + 距离/ETA，工作量中等 |
 | 通话状态（`PhoneStatusChannel`） | 未建通道 | 车机不能显示/操作通话。通话本身走蓝牙 HFP，不影响通话可用性 |
 | 传感器（车速/挡位/日夜/手刹） | 通道建了，数据丢弃 | CarLife 用手机 GPS 与自身日夜模式；车机数据没有回灌引擎 |
 | 车机麦克风 | 通道建了，数据丢弃 | 语音键走 CarLife `VR_START` → 手机麦；车机麦没有消费者 |

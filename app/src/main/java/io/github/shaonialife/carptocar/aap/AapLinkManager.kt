@@ -6,9 +6,11 @@ import aap_protobuf.service.inputsource.message.InputReportOuterClass.InputRepor
 import aap_protobuf.service.media.shared.message.AudioConfigurationOuterClass.AudioConfiguration
 import aap_protobuf.service.media.sink.message.AudioStreamTypeOuterClass.AudioStreamType
 import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
+import aap_protobuf.service.navigationstatus.message.NavigationStatusOuterClass.NavigationStatus
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.hardware.usb.UsbManager
+import android.os.SystemClock
 import android.util.Log
 import io.github.shaonialife.carptocar.BuildConfig
 import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
@@ -16,7 +18,11 @@ import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
 import io.github.shaonialife.carptocar.aap.transport.WirelessConnector
 import io.github.shaonialife.carptocar.aap.transport.WirelessPermissionException
 import io.github.shaonialife.carptocar.aap.wireless.WirelessAutoStarter
+import io.github.shaonialife.carptocar.amap.AmapNaviEmission
+import io.github.shaonialife.carptocar.amap.AmapNaviSource
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide
+import io.github.shaonialife.carptocar.carlife.CarLifeNaviNextTurn
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol.HardKey
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
@@ -50,12 +56,32 @@ object AapLinkManager {
 
     private val WHITESPACE = Regex("\\s+")
 
+    /** 会话开始补发导航时，多久以内的诱导还算「当前」：高德 1Hz、CarLife 变化即推。 */
+    private const val NAVI_REPLAY_WINDOW_MS = 15_000L
+
     val videoSink = AapVideoSink()
     val audioSink = AapAudioSink()
     val navAudioSink = AapAudioSink()
 
     /** 车机自绘媒体卡片/仪表的 Now-Playing 推送（CarLife 媒体信息 → AAP playback 通道）。 */
     private val nowPlaying = AapNowPlaying(::diag)
+
+    /**
+     * 仪表/HUD 导航诱导：CarLife `0x10030` 或高德 linksdk → `NavigationStatusService`。
+     *
+     * 两个数据源**互斥**，判据与 CarPlay 侧完全一致（`AmapNaviSource.isReplacingCarLife()`）：
+     * 开关打开时只认高德，CarLife 那条在回调里直接丢弃。两路同时推会让车机箭头互相顶。
+     */
+    @Volatile private var naviActive = false
+
+    /** 已向车机报过 ACTIVE；避免每帧重复发 status。 */
+    @Volatile private var naviStatusActive = false
+
+    /** 已提示过「车机没有导航状态通道」，只报一次。 */
+    @Volatile private var naviNoChannelLogged = false
+
+    private var naviCarlifeListener: ((CarLifeNaviNextTurn) -> Unit)? = null
+    private var naviAmapListener: ((AmapNaviEmission) -> Unit)? = null
 
     /** 车机状态栏电量上报（control msg 23）；RUNNING 时启动，会话关闭停止。 */
     @Volatile private var batteryReporter: AapBatteryReporter? = null
@@ -456,6 +482,7 @@ object AapLinkManager {
         // 切回 CarPlay 或重连时不能留下一个还在 accept 的 AA 端口：
         // 那个线程会收到 socket 却因协议不是 AA 而丢弃，造成 fd 泄漏。
         stopTcpServer()
+        stopNaviGuide()
         batteryReporter?.stop()
         batteryReporter = null
         nowPlaying.stop()
@@ -469,6 +496,96 @@ object AapLinkManager {
         videoSink.stop()
         audioSink.stop()
         navAudioSink.stop()
+    }
+
+    /**
+     * 仪表导航：挂上数据源。
+     *
+     * CarLife 引擎的 `0x10030` 与协议无关，AA 会话下照样在推，所以这里不需要额外
+     * 从引擎拉数据，只要把进程级监听器接到 `NavigationStatusService` 上。
+     *
+     * 高德那条同理走 [AmapNaviSource] 的旁路监听器——与 CarPlay 共用同一份状态机输出，
+     * 保证「同一个开关在两套协议下行为一致」。
+     */
+    private fun startNaviGuide() {
+        if (naviActive) return
+        naviActive = true
+        naviStatusActive = false
+        naviNoChannelLogged = false
+        val carlife: (CarLifeNaviNextTurn) -> Unit = { info ->
+            // 开关打开时 CarLife 的诱导一律丢弃（替换语义，见 AmapNaviSource 类注释）。
+            if (!AmapNaviSource.isReplacingCarLife()) onNaviGuide(info)
+        }
+        naviCarlifeListener = carlife
+        CarLifeHijack.addNaviNextTurnListener(carlife)
+        val amap: (AmapNaviEmission) -> Unit = { e ->
+            when (e) {
+                is AmapNaviEmission.Guide -> onNaviGuide(e.turn)
+                AmapNaviEmission.Clear -> onNaviGuideEnd("高德清除")
+            }
+        }
+        naviAmapListener = amap
+        AmapNaviSource.addEmissionListener(amap)
+        // 会话开始时导航可能已经在跑：补一帧当前状态，否则车机要等到下一个路口才亮。
+        CarLifeHijack.latestNaviNextTurn?.let { info ->
+            val fresh = SystemClock.elapsedRealtime() - CarLifeHijack.latestNaviNextTurnAtMs < NAVI_REPLAY_WINDOW_MS
+            if (fresh && info.action != CarLifeNaviGuide.ACTION_END && !AmapNaviSource.isReplacingCarLife()) {
+                onNaviGuide(info)
+            }
+        }
+        diag("AA navi attached source=${if (AmapNaviSource.isReplacingCarLife()) "amap" else "carlife"}")
+    }
+
+    private fun stopNaviGuide() {
+        naviCarlifeListener?.let { CarLifeHijack.removeNaviNextTurnListener(it) }
+        naviCarlifeListener = null
+        naviAmapListener?.let { AmapNaviSource.removeEmissionListener(it) }
+        naviAmapListener = null
+        naviActive = false
+        naviStatusActive = false
+    }
+
+    /**
+     * 一条导航诱导到达（CarLife 或高德，已统一成 [CarLifeNaviNextTurn]）。
+     *
+     * `action == END` 单独走清除，不发 steps：带着上一路口的箭头说「结束」，
+     * 车机会把它当成新的下一步继续挂着。
+     */
+    private fun onNaviGuide(info: CarLifeNaviNextTurn) {
+        if (!runningSession) return
+        if (info.action == CarLifeNaviGuide.ACTION_END) {
+            onNaviGuideEnd("诱导结束")
+            return
+        }
+        val channel = host?.navStatus
+        if (channel == null) {
+            // 车机没声明 NavigationStatusService（DHU 的 `instrumentcluster=false`、
+            // 部分低配车机）时 host 不建通道。只报一次，否则每秒一条把 diag 刷满。
+            if (!naviNoChannelLogged) {
+                naviNoChannelLogged = true
+                diag("AA navi 丢弃：车机未声明 NavigationStatusService（无 navStatus 通道）")
+            }
+            return
+        }
+        if (!naviStatusActive) {
+            channel.status(NavigationStatus.NavigationStatusEnum.ACTIVE)
+            naviStatusActive = true
+        }
+        channel.update(
+            AapNaviGuide.state(info),
+            AapNaviGuide.position(info),
+            AapNaviGuide.turnEvent(info),
+            AapNaviGuide.distanceEvent(info),
+        )
+        diag("AA navi ${AapNaviGuide.brief(info)}")
+    }
+
+    private fun onNaviGuideEnd(why: String) {
+        if (!runningSession) return
+        val channel = host?.navStatus ?: return
+        channel.status(NavigationStatus.NavigationStatusEnum.INACTIVE)
+        naviStatusActive = false
+        diag("AA navi end ($why) → INACTIVE")
     }
 
     /**
@@ -619,6 +736,8 @@ object AapLinkManager {
             }
             // 车机自绘的媒体卡片/仪表：CarLife 媒体信息推过去。
             nowPlaying.start(host?.playback)
+            // 仪表/HUD 导航诱导：CarLife 0x10030 或高德，按同一判据二选一。
+            startNaviGuide()
             diag("AA session RUNNING focusAsked=$focusAsked playback=${host?.playback != null}")
             Log.i(TAG, "AA session RUNNING focusAsked=$focusAsked playback=${host?.playback != null}")
         }
@@ -632,6 +751,7 @@ object AapLinkManager {
             batteryReporter?.stop()
             batteryReporter = null
             nowPlaying.stop()
+            stopNaviGuide()
             onHostClosed()
             touchMapper.reset()
             CarLifeHijack.detach()
@@ -803,6 +923,31 @@ object AapLinkManager {
                 val down = parts.getOrNull(3)?.lowercase() != "up"
                 CarLifeHijack.handleTouch(0, x, y, down)
                 diag("INJECT touch $x,$y down=$down")
+            }
+            // navi <icon> <remainMeters> [road...]：走 CarLifeHijack 的真实扇出路径，
+            // 与引擎推 0x10030 完全同一条（含 latestNaviNextTurn 与所有监听器）。
+            // DHU 不会导航，没有这条命令就无法验证仪表箭头链路。
+            "navi" -> {
+                val icon = parts.getOrNull(1)?.toIntOrNull() ?: return diag("INJECT 非法 navi 行：$line")
+                val remain = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                val road = parts.drop(3).joinToString(" ")
+                val info =
+                    CarLifeNaviNextTurn(
+                        action = CarLifeNaviGuide.ACTION_UPDATE,
+                        nextTurn = icon,
+                        rawNextTurn = 0,
+                        roadName = road,
+                        totalDistance = remain,
+                        remainDistance = remain,
+                    )
+                CarLifeHijack.injectNaviNextTurn(info)
+                diag("INJECT navi icon=$icon remain=${remain}m road=$road")
+            }
+            "naviend" -> {
+                CarLifeHijack.injectNaviNextTurn(
+                    CarLifeNaviNextTurn(action = CarLifeNaviGuide.ACTION_END),
+                )
+                diag("INJECT naviend")
             }
             else -> diag("INJECT 未知命令：$line")
         }

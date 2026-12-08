@@ -60,6 +60,24 @@ internal object AmapNaviSource {
     var onEmission: ((AmapNaviEmission) -> Unit)? = null
 
     /**
+     * 额外消费者（当前只有 Android Auto 的仪表通道）。
+     *
+     * 与 [onEmission] 单槽并存而不是替换：CarPlay 那条是 `SessionController` 装配的
+     * iAP2 出口，AA 这条是 `AapLinkManager` 装配的 `NavigationStatusService` 出口，
+     * 两条**不会同时活跃**（协议切换是互斥的），但装配时机不同，谁都不该把对方顶掉。
+     */
+    private val emissionListeners =
+        java.util.concurrent.CopyOnWriteArrayList<(AmapNaviEmission) -> Unit>()
+
+    fun addEmissionListener(listener: (AmapNaviEmission) -> Unit) {
+        emissionListeners.add(listener)
+    }
+
+    fun removeEmissionListener(listener: (AmapNaviEmission) -> Unit) {
+        emissionListeners.remove(listener)
+    }
+
+    /**
      * 媒体卡片（iAP2 `0x5001` NowPlaying 覆盖层）用的引导。
      *
      * 与仪表那条 [onEmission] 是**同一份数据、两条出口**：仪表吃 `0x5201/0x5202`，
@@ -241,6 +259,8 @@ internal object AmapNaviSource {
         // 0x5001 重推，读到的还是上一帧的转向。
         guide = emission.toGuide()
         onEmission?.invoke(emission)
+        // 旁路消费者（AA 仪表）单独跑：它抛异常不能影响 CarPlay 那条出口。
+        emissionListeners.forEach { runCatching { it(emission) } }
     }
 
     /**
