@@ -2,6 +2,7 @@ package io.github.shaonialife.carptocar.aap
 
 import aap_protobuf.service.inputsource.message.InputReportOuterClass.InputReport
 import aap_protobuf.service.media.shared.message.AudioConfigurationOuterClass.AudioConfiguration
+import aap_protobuf.service.media.sink.message.AudioStreamTypeOuterClass.AudioStreamType
 import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
 import android.content.Context
 import android.hardware.usb.UsbManager
@@ -11,10 +12,13 @@ import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
 import io.github.shaonialife.carptocar.aap.transport.WirelessConnector
 import io.github.shaonialife.carptocar.aap.transport.WirelessPermissionException
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLifeProtocol.HardKey
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.protocol.ProtocolSinks
+import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
 import net.prototux.aare.aap.AapLog
+import net.prototux.aare.aap.AapSession
 import net.prototux.aare.aap.PhoneIdentity
 import net.prototux.aare.aap.SocketTransport
 import net.prototux.aare.aap.Transport
@@ -53,6 +57,38 @@ object AapLinkManager {
 
     @Volatile private var tcpServer: ServerSocket? = null
 
+    /** 本次会话使用的证书主体（连接阶段卡片只读，避免每次 tick 重新抽取证书）。 */
+    @Volatile private var identitySubject: String? = null
+
+    /**
+     * 车机在服务发现里声明、本会话挑中的视频档位；null = 还没收到。
+     *
+     * 这是 AA 侧**唯一**的分辨率来源：没有 `/info` 那种自由像素，只有固定枚举档位。
+     * 界面（英雄卡 / 显示卡片 / 连接阶段卡）都读 [carVideoInfo]，不要各自解析 proto。
+     */
+    @Volatile private var carVideo: VideoConfiguration? = null
+
+    /** 车机声明的视频档位（像素 + 帧率 + 车机自留边距）；未收到返回 null。 */
+    data class CarVideoInfo(
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val widthMargin: Int,
+        val heightMargin: Int,
+    )
+
+    fun carVideoInfo(): CarVideoInfo? {
+        val config = carVideo ?: return null
+        val size = AapVideoConfig.sizeOf(config) ?: return null
+        return CarVideoInfo(
+            width = size.width,
+            height = size.height,
+            fps = AapVideoConfig.fpsOf(config),
+            widthMargin = config.widthMargin,
+            heightMargin = config.heightMargin,
+        )
+    }
+
     /** 会话是否在握手/等待车机连入——首页「正在连接」用它，不再借用 CarPlay 的 sessionStarting。 */
     @Volatile private var connecting = false
 
@@ -67,6 +103,57 @@ object AapLinkManager {
 
     /** AA 会话是否已 RUNNING（连接成功的唯一判据）。 */
     fun isConnected(): Boolean = runningSession && host != null
+
+    /**
+     * 首页「连接阶段」卡片的 AA 只读快照：只报本机确认到的事实。
+     * 注意 audioChannelReady 看的是 AudioChannel 是否真的 START——当前 AA 音频
+     * 触发点还没接，所以这里会如实显示未就绪，不会拿 CarPlay 的 RECORD 冒充。
+     */
+    fun connectionStageSnapshot(): ConnectionStageSnapshot {
+        val h = host
+        val state = h?.session?.state
+        val video = h?.video
+        val audios = h?.audioChannels().orEmpty()
+        val (frames, _) = videoSink.stageStats()
+        val streams =
+            audios.joinToString(" / ") { ch ->
+                "${ch.streamType}:${if (ch.started) "START" else "READY"}"
+            }
+        val car = carVideoInfo()
+        val stream = CarLifeHijack.actualStreamSize
+        return ConnectionStageSnapshot(
+            protocol = LinkProtocol.AA,
+            active = connecting || runningSession,
+            hint =
+                when {
+                    runningSession -> "AA 会话已运行"
+                    connecting -> "AA 正在建链"
+                    else -> "尚未发起连接"
+                },
+            stage = state?.name ?: "空闲",
+            tlsReady =
+                state != null &&
+                    state != AapSession.State.CLOSED &&
+                    state.ordinal >= AapSession.State.AUTH.ordinal,
+            servicesReady =
+                state != null &&
+                    state != AapSession.State.CLOSED &&
+                    state.ordinal >= AapSession.State.DISCOVERY.ordinal,
+            transport = h?.transport?.name,
+            identity = identitySubject,
+            videoChannelReady = video?.started == true,
+            audioChannelReady = audios.any { it.started },
+            videoFrames = frames,
+            videoAcks = video?.streamAcks?.toLong() ?: 0L,
+            videoFocused = video?.focused == true,
+            audioStreams = streams.ifEmpty { null },
+            sourceFrames = CarLifeHijack.framesDelivered,
+            // AA 口径：displaySize = 车机在服务发现里声明的档位（枚举 → 像素）；
+            // videoFormat = CarLife 引擎实际编码的尺寸（SPS 确认值，未确认就留空）。
+            displaySize = car?.let { "${it.width}×${it.height}@${it.fps}" },
+            videoFormat = stream?.let { "码流 ${it.first}×${it.second}" },
+        )
+    }
 
     /**
      * 落盘诊断：部分国产 ROM（如荣耀）会加密/吞掉第三方 App 的 logcat，
@@ -192,7 +279,13 @@ object AapLinkManager {
         }
         this.transportFactory = transportFactory
         this.identityProvider = identityProvider ?: defaultIdentityProvider()
-        diag("connect identity=${this.identityProvider?.invoke()?.certificate?.subjectX500Principal?.name}")
+        identitySubject =
+            this.identityProvider
+                ?.invoke()
+                ?.certificate
+                ?.subjectX500Principal
+                ?.name
+        diag("connect identity=$identitySubject")
         stopInternal()
         connecting = true
         runningSession = false
@@ -280,16 +373,22 @@ object AapLinkManager {
         host = null
         connecting = false
         runningSession = false
+        carVideo = null
     }
 
     /** 当前是否有连接层持有的 Transport（会话在跑即视为已绑定）。 */
     fun hasActiveTransport(): Boolean = host != null && transportFactory != null
 
     private fun stopInternal() {
+        // 切回 CarPlay 或重连时不能留下一个还在 accept 的 AA 端口：
+        // 那个线程会收到 socket 却因协议不是 AA 而丢弃，造成 fd 泄漏。
+        stopTcpServer()
         host?.stop("manager-stop")
         host = null
         connecting = false
         runningSession = false
+        identitySubject = null
+        carVideo = null
         CarLifeHijack.detach()
         videoSink.stop()
         audioSink.stop()
@@ -315,12 +414,57 @@ object AapLinkManager {
     private class HostListener(
         private val onVideoReady: () -> Unit,
     ) : AapSessionHost.Listener {
-        @Volatile private var audioChannels: List<net.prototux.aare.aap.channels.AudioChannel> = emptyList()
+        /**
+         * 车机在服务发现里给出一组固定档位，这里挑一档回 START。
+         *
+         * 挑选规则见 [AapVideoConfig.choose]；所有档位都落一行 diag——真车第一次接
+         * 就是靠这行确认「车机到底报了哪些分辨率」，不看 logcat 也能事后翻。
+         */
+        override fun chooseVideoConfiguration(
+            configs: List<VideoConfiguration>,
+            preferred: List<Int>,
+        ): Int {
+            val index = AapVideoConfig.choose(configs, preferred)
+            val table =
+                configs.mapIndexed { i, c ->
+                    "cfg[$i]=${AapVideoConfig.describe(c)}" + if (i in preferred) "（车机首选）" else ""
+                }
+            val line = "AA video 档位 ${configs.size} 个：${table.joinToString(" / ")} → 选 $index"
+            Log.i(TAG, line)
+            diag(line)
+            return index
+        }
 
         override fun onVideoReady(
             channel: VideoChannel,
             config: VideoConfiguration,
         ) {
+            // AA 车机分辨率在这里落定：档位 → 像素 → CarLife 98311 + 触摸视图域。
+            // 必须赶在 bridge 接源之前做：98311 会重建编码器，新 SPS 由源侧
+            // seedCsd 补种（CarLifeHijack 每拿到一组 SPS/PPS 就覆盖一次），
+            // 晚于 bridge 只会让车机先按旧尺寸解一帧。
+            carVideo = config
+            val size = AapVideoConfig.sizeOf(config)
+            if (size != null) {
+                // 触摸报文坐标系 = AA 帧像素域（含车机自留边距），与编码画布同尺寸。
+                // 不设这个值，CarLifeHijack.handleTouch 会因 viewW/viewH=0 直接吞掉触摸
+                // ——纯 AA 会话不走 SessionController，历史上没人调过 setViewSize。
+                CarLifeHijack.setViewSize(size.width, size.height)
+                // 引擎已按别的尺寸在编码时只有 force 能真正重建；没在编码（client 还没
+                // 起来）则只记申请值，等握手时随首条 98311 下发。
+                val actual = CarLifeHijack.actualStreamSize
+                val force = actual == null || actual.first != size.width || actual.second != size.height
+                CarLifeHijack.setRequestedResolution(size.width, size.height, force = force)
+                val line =
+                    "AA video start ${size.width}×${size.height}@${AapVideoConfig.fpsOf(config)}" +
+                        "（边距 ${config.widthMargin}×${config.heightMargin}，密度 ${config.density}）" +
+                        " → CarLife 98311 申请同尺寸，force=$force" +
+                        "（当前 SPS=${actual?.let { "${it.first}×${it.second}" } ?: "未确认"}）"
+                Log.i(TAG, line)
+                diag(line)
+            } else {
+                diag("AA video start 档位无法解析：${AapVideoConfig.describe(config)}")
+            }
             // bridge 只建一次：它持有 config 态与 buffer 池，focus 切换时重建会丢 config，
             // 而源侧不会重新 seedCsd，导致后续帧全部被 AARE 丢弃。
             videoSink.attachBridge(AapFrameBridge(channel))
@@ -344,19 +488,36 @@ object AapLinkManager {
             config: AudioConfiguration,
         ) {
             // host 的 audio 列表是共享的 CopyOnWriteArrayList，通过 host 引用读取最新快照。
-            audioChannels = AapLinkManager.host?.audioChannels().orEmpty()
-            audioSink.attachChannels(audioChannels)
-            navAudioSink.attachChannels(audioChannels)
+            val all = AapLinkManager.host?.audioChannels().orEmpty()
+            // 媒体/播报按流类型精确绑定，不能两个 sink 抢同一条通道。
+            audioSink.attachChannels(all) { it == AudioStreamType.AUDIO_STREAM_MEDIA }
+            navAudioSink.attachChannels(all) { it == AudioStreamType.AUDIO_STREAM_GUIDANCE }
+            // AARE 的 AudioChannel 不自己 START；必须显式触发，否则 CarLife PCM 全被丢弃。
+            audioSink.onRecorded()
+            navAudioSink.onRecorded()
+            val detail =
+                "AA audio ready streams=${all.joinToString {
+                    "${it.streamType.name}=" +
+                        "${it.config?.samplingRate}/${it.config?.numberOfChannels}ch " +
+                        "opts=[${it.allConfigs.joinToString { c -> "${c.samplingRate}/${c.numberOfChannels}" }}]"
+                }} " +
+                    "media=${audioSink.isRunning} nav=${navAudioSink.isRunning}"
+            Log.i(TAG, detail)
+            diag(detail)
         }
 
         override fun onInput(report: InputReport) {
             injectTouch(report)
+            injectKeys(report)
         }
 
         override fun onRunning() {
             // 首页只认这个时刻为「连接成功」——CarPlay 的 sessionStarting 与它无关。
             connecting = false
             runningSession = true
+            // 晚到的音频通道在 RUNNING 后才 READY，这里再触发一次（startPlayback 幂等）。
+            audioSink.onRecorded()
+            navAudioSink.onRecorded()
             diag("AA session RUNNING")
             Log.i(TAG, "AA session RUNNING")
         }
@@ -390,6 +551,48 @@ object AapLinkManager {
      * 各厂商不同；当前按 x/y 就是内容像素域处理（多数车机如此）。AADisplay 用 display metrics
      * + content rect 做精细归一，需真车采样几款车机后再决定是否需要引入同样的归一化表。
      */
+
+    /**
+     * 车机物理键 / 旋钮 → CarLife 源。AA 的 keycode 与 Android KeyEvent 同值；
+     * 旋钮走 RelativeEvent（keycode + delta），不是 KeyEvent。
+     */
+    private fun injectKeys(report: InputReport) {
+        if (report.hasKeyEvent()) {
+            // InputReport.keyEvent 是 repeated Key（不是单个 keycode/down），一帧可带多键。
+            for (key in report.keyEvent.keysList) {
+                val keycode = key.keycode
+                val down = key.down
+                val mapped = AapKeyMapper.map(keycode)
+                if (mapped == null) {
+                    Log.d(TAG, "AA key unmapped keycode=$keycode")
+                    continue
+                }
+                val ok =
+                    when (mapped.kind) {
+                        AapKeyMapper.Kind.MEDIA ->
+                            if (down) CarLifeHijack.sendMediaKey(keycode) else true
+                        AapKeyMapper.Kind.VOICE ->
+                            if (down) {
+                                CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_START)
+                            } else {
+                                CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_STOP)
+                            }
+                        AapKeyMapper.Kind.HARD ->
+                            if (down) CarLifeHijack.sendKnobHardKey(mapped.hardKey) else true
+                    }
+                Log.i(TAG, "AA key keycode=$keycode down=$down kind=${mapped.kind} sent=$ok")
+            }
+        }
+        if (report.hasRelativeEvent()) {
+            for (rel in report.relativeEvent.dataList) {
+                val step = AapKeyMapper.knobSteps(rel.delta) ?: continue
+                var sent = false
+                repeat(step.second) { sent = CarLifeHijack.sendKnobHardKey(step.first) || sent }
+                Log.i(TAG, "AA knob delta=${rel.delta} hardKey=0x%02X sent=$sent".format(step.first))
+            }
+        }
+    }
+
     private fun injectTouch(report: InputReport) {
         if (!report.hasTouchEvent()) return
         val cw = CarLifeHijack.canvasWidthPx

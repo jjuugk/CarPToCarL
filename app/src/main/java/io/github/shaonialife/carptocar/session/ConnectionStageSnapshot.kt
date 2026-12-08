@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.session
 
+import io.github.shaonialife.carptocar.protocol.LinkProtocol
+
 /**
  * 首页「连接阶段」卡片的**只读快照**。
  *
@@ -8,6 +10,8 @@ package io.github.shaonialife.carptocar.session
  * 用 null，界面显示「—」，绝不填一个看起来像真值的 0。
  */
 data class ConnectionStageSnapshot(
+    /** 快照来源协议：CarPlay 的 RECORD/iAP2 与 AA 的 TLS/服务发现口径不同。 */
+    val protocol: LinkProtocol = LinkProtocol.CARPLAY,
     val active: Boolean = false,
     val hint: String = "尚未发起连接",
     /** 当前 ConnectBudget 阶段名（等端点 / 热点 / 配对 / SETUP / 首帧 / 推流）。 */
@@ -31,6 +35,15 @@ data class ConnectionStageSnapshot(
     val timingRequests: Long = 0L,
     val timingReplies: Long = 0L,
     val timingReplyAgeMs: Long? = null,
+    /** AA 专有事实：传输、TLS、服务发现、视频通道、音频通道。 */
+    val tlsReady: Boolean = false,
+    val servicesReady: Boolean = false,
+    val transport: String? = null,
+    val identity: String? = null,
+    val videoFrames: Long = 0L,
+    val videoAcks: Long = 0L,
+    val videoFocused: Boolean = false,
+    val audioStreams: String? = null,
 ) {
     companion object {
         val EMPTY = ConnectionStageSnapshot()

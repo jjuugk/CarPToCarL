@@ -66,6 +66,9 @@ class AapSessionHost(
 
     @Volatile var session: AapSession? = null
         private set
+    /** 本次会话实际使用的传输（供宿主展示连接阶段，只读引用，不负责关闭）。 */
+    @Volatile var transport: Transport? = null
+        private set
     @Volatile var video: VideoChannel? = null
         private set
     private val audio = CopyOnWriteArrayList<AudioChannel>()
@@ -87,6 +90,7 @@ class AapSessionHost(
             PhoneIdentity(it.certificate, it.keyPair.private)
         }
         val transport = transportFactory()
+        this.transport = transport
         val s = AapSession(
             transport,
             id,
@@ -101,6 +105,7 @@ class AapSessionHost(
             log.e("aap host start failed", t)
             started.set(false)
             session = null
+            this.transport = null
             listener.onClosed("start-failed", t)
             return false
         }
@@ -112,6 +117,7 @@ class AapSessionHost(
         if (!started.getAndSet(false)) return
         session?.stop()
         session = null
+        transport = null
         video = null
         audio.clear()
         listener.onClosed(reason, null)
@@ -143,6 +149,7 @@ class AapSessionHost(
         override fun onClosed(session: AapSession, reason: String, error: Throwable?) {
             started.set(false)
             video = null
+            transport = null
             audio.clear()
             listener.onClosed(reason, error)
         }

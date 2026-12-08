@@ -6,6 +6,7 @@ import android.view.View
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import io.github.shaonialife.carptocar.R
+import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
 
 /**
@@ -13,9 +14,12 @@ import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
  *
  * 每一段文字单独着色：**绿色只表示这一项已被本机确认**，其余一律中性灰；
  * 不上来就把整行刷绿，避免「会话建立了」被误读成「车机已经出画面/出声」。
- * 数据来自 [SessionController.connectionStageSnapshot]，本类只读、不碰会话状态。
+ * 数据按当前协议来自 `SessionController.connectionStageSnapshot()`（CarPlay）
+ * 或 `AapLinkManager.connectionStageSnapshot()`（AA），本类只读、不碰会话状态。
  */
-class ConnectionStageCard(root: View) {
+class ConnectionStageCard(
+    root: View,
+) {
     private val dot: View = root.findViewById(R.id.stageDot)
     private val mode: TextView = root.findViewById(R.id.stageMode)
     private val hint: TextView = root.findViewById(R.id.stageHint)
@@ -34,13 +38,39 @@ class ConnectionStageCard(root: View) {
     private var lastSignature: String = ""
 
     fun render(s: ConnectionStageSnapshot) {
-        val signature = listOf(
-            s.active, s.hint, s.stage, s.recordAccepted, s.resourcesAccepted,
-            s.controlReady, s.wifiReady, s.videoChannelReady, s.audioChannelReady,
-            s.screenOwnedByPhone, s.displaySize, s.videoFormat, s.writtenFrames,
-            s.sourceFrames, s.uiRequests, s.screenRebuilds, s.audioPackets,
-            s.signalPackets, s.timingRequests, s.timingReplies, s.timingReplyAgeMs,
-        ).joinToString("|")
+        val signature =
+            listOf(
+                s.active,
+                s.hint,
+                s.stage,
+                s.recordAccepted,
+                s.resourcesAccepted,
+                s.controlReady,
+                s.wifiReady,
+                s.videoChannelReady,
+                s.audioChannelReady,
+                s.screenOwnedByPhone,
+                s.displaySize,
+                s.videoFormat,
+                s.writtenFrames,
+                s.sourceFrames,
+                s.uiRequests,
+                s.screenRebuilds,
+                s.audioPackets,
+                s.signalPackets,
+                s.timingRequests,
+                s.timingReplies,
+                s.timingReplyAgeMs,
+                s.protocol,
+                s.tlsReady,
+                s.servicesReady,
+                s.transport,
+                s.identity,
+                s.videoFrames,
+                s.videoAcks,
+                s.videoFocused,
+                s.audioStreams,
+            ).joinToString("|")
         if (signature == lastSignature) return
         lastSignature = signature
 
@@ -49,7 +79,13 @@ class ConnectionStageCard(root: View) {
         hint.text = if (s.active) "${s.hint} · ${s.stage}" else s.hint
 
         fun yes(text: String) = text to success
+
         fun no(text: String) = text to neutral
+
+        if (s.protocol == LinkProtocol.AA) {
+            renderAa(s, { yes(it) }, { no(it) })
+            return
+        }
 
         facts(
             activation,
@@ -105,8 +141,72 @@ class ConnectionStageCard(root: View) {
         )
     }
 
-    private fun age(ms: Long?): String =
-        if (ms == null) "暂无" else "${ms / 1000}s前"
+    /** AA 口径：不出现 RECORD / iAP2 / Wi-Fi 这些 CarPlay 概念，只报 AAP 会话事实。 */
+    private fun renderAa(
+        s: ConnectionStageSnapshot,
+        yes: (String) -> Pair<String, Int>,
+        no: (String) -> Pair<String, Int>,
+    ) {
+        val identity =
+            s.identity?.let { if (it.length > 26) it.take(26) + "…" else it } ?: "待读取"
+        facts(
+            activation,
+            "传输 " to neutral,
+            s.transport?.let { yes(it) } ?: no("等待接入"),
+            "   ·   TLS " to neutral,
+            if (!s.active) {
+                no("未建链")
+            } else if (s.tlsReady) {
+                yes("✓")
+            } else {
+                no("握手中")
+            },
+            "   ·   证书 " to neutral,
+            identity to neutral,
+        )
+        facts(
+            control,
+            "服务发现 " to neutral,
+            if (s.servicesReady) yes("✓") else no("等待"),
+            "   ·   会话阶段 " to neutral,
+            s.stage to if (s.active) success else neutral,
+        )
+        facts(
+            channels,
+            "视频 " to neutral,
+            if (s.videoChannelReady) yes("通道就绪") else no("等待通道"),
+            "   ·   音频 " to neutral,
+            if (s.audioChannelReady) yes("已启动") else no("未启动"),
+            "   ·   焦点 " to neutral,
+            if (s.videoFocused) yes("投影") else no("未投影"),
+        )
+        facts(
+            display,
+            "车机 " to neutral,
+            (s.displaySize ?: "待获取") to neutral,
+            "   ·   " to neutral,
+            (s.videoFormat ?: "码流待确认") to if (s.videoFormat != null) success else neutral,
+            "   ·   AA 帧 " to neutral,
+            s.videoFrames.toString() to if (s.videoFrames > 0) success else neutral,
+        )
+        facts(
+            timing,
+            "音频流 " to neutral,
+            (s.audioStreams ?: "—") to if (s.audioChannelReady) success else neutral,
+            "   ·   ACK " to neutral,
+            s.videoAcks.toString() to neutral,
+            "   ·   源帧 " to neutral,
+            s.sourceFrames.toString() to neutral,
+        )
+        facts(
+            tcp,
+            "传输 " to neutral,
+            (s.transport ?: "—") to neutral,
+            "（AA 通道）" to neutral,
+        )
+    }
+
+    private fun age(ms: Long?): String = if (ms == null) "暂无" else "${ms / 1000}s前"
 
     private fun facts(
         view: TextView,

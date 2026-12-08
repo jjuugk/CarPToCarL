@@ -149,6 +149,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ctaIcon: ImageView
     private lateinit var ctaLabel: TextView
     private lateinit var audioTag: TextView
+    private lateinit var protocolTabCarplay: TextView
+    private lateinit var protocolTabAa: TextView
+    private var protocolTabAaSelected: Boolean? = null
     private lateinit var readyCount: TextView
     private lateinit var ssidInput: EditText
     private lateinit var macInput: EditText
@@ -261,9 +264,10 @@ class MainActivity : AppCompatActivity() {
                     result.entries.joinToString { "${it.key.substringAfterLast('.')}=${it.value}" },
             )
             val missing =
-                result.filter { (permission, granted) ->
-                    !granted && permission != Manifest.permission.ANSWER_PHONE_CALLS
-                }.keys
+                result
+                    .filter { (permission, granted) ->
+                        !granted && permission != Manifest.permission.ANSWER_PHONE_CALLS
+                    }.keys
             when {
                 missing.isNotEmpty() -> {
                     connectionPermissionDenied.set(true)
@@ -512,6 +516,47 @@ class MainActivity : AppCompatActivity() {
             isDaemon = true
             name = "aa-connect"
         }.start()
+    }
+
+    /**
+     * 协议切换的唯一入口：首页两段按钮与设置页开关都走这里。
+     * 切 AA 时真停 CarPlay 链路；切回 CarPlay 时停 AA 并恢复蓝牙兼容监听。
+     */
+    private fun switchLinkProtocol(
+        target: LinkProtocol,
+        quietOnFailure: Boolean = false,
+    ) {
+        val changed = LinkRouter.select(target)
+        if (target == LinkProtocol.AA) {
+            SessionController.disconnect(this)
+            // DHU 验证台已在监听时不要再 connectDefault，避免抢占同一个 TCP server。
+            if (AapLinkManager.tcpServerPort() == null &&
+                !AapLinkManager.isConnected() &&
+                !AapLinkManager.isConnecting()
+            ) {
+                startAaConnection(quietOnFailure)
+            }
+            snack(if (changed) "已切到 Android Auto 协议——等待车机连入" else "当前已是 Android Auto 协议")
+        } else {
+            AapLinkManager.stop()
+            if (BtCompatPrefs.enabled(this)) {
+                SessionController.applyBtCompat(true, fromUser = true)
+            }
+            snack(if (changed) "已回到 CarPlay / AirPlay 协议——下次连接生效" else "当前已是 CarPlay / AirPlay 协议")
+        }
+        updateProtocolTabs()
+        log("PROTOCOL: 连接协议切到 ${target.prefKey} changed=$changed")
+    }
+
+    /** 首页两段按钮的选中态：颜色 + 背景一起切，不只靠颜色区分。 */
+    private fun updateProtocolTabs() {
+        val aa = LinkRouter.current == LinkProtocol.AA
+        if (protocolTabAaSelected == aa) return
+        protocolTabAaSelected = aa
+        protocolTabCarplay.setBackgroundResource(if (aa) R.drawable.bg_icon_tile else R.drawable.bg_cta_fill)
+        protocolTabCarplay.setTextColor(getColor(if (aa) R.color.m3_on_var else R.color.m3_on_primary))
+        protocolTabAa.setBackgroundResource(if (aa) R.drawable.bg_cta_fill else R.drawable.bg_icon_tile)
+        protocolTabAa.setTextColor(getColor(if (aa) R.color.m3_on_primary else R.color.m3_on_var))
     }
 
     /**
@@ -1136,6 +1181,8 @@ class MainActivity : AppCompatActivity() {
         ctaIcon = findViewById(R.id.ctaIcon)
         ctaLabel = findViewById(R.id.ctaLabel)
         audioTag = findViewById(R.id.audioTag)
+        protocolTabCarplay = findViewById(R.id.protocolTabCarplay)
+        protocolTabAa = findViewById(R.id.protocolTabAa)
         readyCount = findViewById(R.id.readyCount)
         ssidInput = findViewById(R.id.ssidInput)
         macInput = findViewById(R.id.macInput)
@@ -1360,6 +1407,11 @@ class MainActivity : AppCompatActivity() {
                 null -> {}
             }
         }
+
+        // 首页协议切换：只换 LinkRouter 转发目标，并真正停掉旧协议链路。
+        protocolTabCarplay.setOnClickListener { switchLinkProtocol(LinkProtocol.CARPLAY) }
+        protocolTabAa.setOnClickListener { switchLinkProtocol(LinkProtocol.AA) }
+        updateProtocolTabs()
 
         // ---- 连接准备 ----
         // 启动后自动连接：默认开启。打开 App 即发起连接，不必每次点英雄卡；
@@ -1908,7 +1960,14 @@ class MainActivity : AppCompatActivity() {
         }
         updateConnectedSubline()
         updateHeroStats()
-        connectionStageCard.render(SessionController.connectionStageSnapshot())
+        connectionStageCard.render(
+            if (LinkRouter.current == LinkProtocol.AA) {
+                AapLinkManager.connectionStageSnapshot()
+            } else {
+                SessionController.connectionStageSnapshot()
+            },
+        )
+        updateProtocolTabs()
         updateDisplayResolutionNote()
         updateAudioTag()
         updateReadyRow()
@@ -1964,12 +2023,20 @@ class MainActivity : AppCompatActivity() {
     private fun updateHeroStats() {
         if (heroState != HeroState.CONNECTED) return
         if (LinkRouter.current == LinkProtocol.AA) {
+            // AA 的分辨率有两个来源，界面要分开说：车机声明的档位（服务发现）与
+            // CarLife 引擎实际编码的尺寸（SPS 确认）。两者不一致时用 `→` 接起来，
+            // 和 CarPlay 分支同一口径。
             val size = CarLifeHijack.actualStreamSize
+            val car = AapLinkManager.carVideoInfo()
+            val carText = car?.let { "${it.width}×${it.height}" }
+            val streamText = size?.let { "${it.first}×${it.second}" }
             heroStats.text =
-                if (size != null) {
-                    "Android Auto · ${size.first}×${size.second} · 画面推送中"
-                } else {
-                    "Android Auto · 画面推送中"
+                when {
+                    carText != null && streamText != null && carText != streamText ->
+                        "Android Auto · 车机 $carText → 码流 $streamText"
+                    carText != null -> "Android Auto · 车机 $carText · 画面推送中"
+                    streamText != null -> "Android Auto · $streamText · 画面推送中"
+                    else -> "Android Auto · 画面推送中"
                 }
             return
         }
@@ -2003,12 +2070,19 @@ class MainActivity : AppCompatActivity() {
     private fun updateDisplayResolutionNote() {
         val target = displayResolutionNote
         if (LinkRouter.current == LinkProtocol.AA && AapLinkManager.isConnected()) {
+            // AA 没有 `/info`：车机分辨率来自服务发现的 video_configs 枚举档位，
+            // 码流尺寸仍以 SPS 为准（引擎可能白名单降档）。
+            val car = AapLinkManager.carVideoInfo()
             val size = CarLifeHijack.actualStreamSize
             val text =
-                if (size != null) {
-                    "Android Auto · CarLife 码流 ${size.first}×${size.second}"
-                } else {
-                    "Android Auto · 等待 CarLife 关键帧确认码流"
+                when {
+                    car != null && size != null ->
+                        "AA 车机 ${car.width}×${car.height}@${car.fps}" +
+                            " · CarLife 码流 ${size.first}×${size.second}"
+                    car != null ->
+                        "AA 车机 ${car.width}×${car.height}@${car.fps} · 等待 CarLife 关键帧确认码流"
+                    size != null -> "Android Auto · CarLife 码流 ${size.first}×${size.second}"
+                    else -> "Android Auto · 等待车机视频档位（服务发现后才有）"
                 }
             if (target.text != text) target.text = text
             return
@@ -2623,27 +2697,6 @@ class MainActivity : AppCompatActivity() {
                 },
             )
             log("TIMING: 墙钟 NTP64 实验开关切到 ${if (checked) "开" else "关"}（下次连接起效）")
-        }
-        // 车机连接协议：CarPlay / AirPlay（默认）与 Android Auto（GPL 实验）。
-        // 切换即停掉另一条协议的链路并启动当前协议；不再让两套会话同时转。
-        val aaSwitch = findViewById<SwitchCompat>(R.id.switchLinkProtocolAa)
-        aaSwitch.isChecked = LinkRouter.current == LinkProtocol.AA
-        aaSwitch.setOnCheckedChangeListener { _, checked ->
-            val target = if (checked) LinkProtocol.AA else LinkProtocol.CARPLAY
-            val changed = LinkRouter.select(target)
-            if (checked) {
-                // 切到 AA：CarPlay 链路必须真正停掉，不能只改转发目标。
-                SessionController.disconnect(this)
-                startAaConnection(quietOnFailure = true)
-                snack("已切到 Android Auto 协议——等待车机连入")
-            } else {
-                AapLinkManager.stop()
-                if (BtCompatPrefs.enabled(this)) {
-                    SessionController.applyBtCompat(true, fromUser = true)
-                }
-                snack("已回到 CarPlay / AirPlay 协议——下次连接生效")
-            }
-            log("PROTOCOL: 连接协议切到 ${target.prefKey} changed=$changed")
         }
         // 「立即重启一次」：不用下车按键也能验证这套动作通不通（同一段代码）。
         findViewById<TextView>(R.id.btnRestartAudio).setOnClickListener {

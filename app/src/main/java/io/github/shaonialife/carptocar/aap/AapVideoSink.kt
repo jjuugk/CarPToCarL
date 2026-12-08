@@ -37,6 +37,8 @@ class AapVideoSink : VideoSink {
         this.bridge = bridge
         ptsBaseNanos = System.nanoTime()
         csdSeeded = false
+        frameCount = 0
+        lastReportMs = 0L
         running.set(true)
     }
 
@@ -47,6 +49,9 @@ class AapVideoSink : VideoSink {
     }
 
     override val isRunning: Boolean get() = running.get() && bridge != null
+
+    /** 连接阶段卡片只读：本会话已喂给 AA 的帧数 / 参数集是否已种。 */
+    internal fun stageStats(): Pair<Long, Boolean> = if (bridge != null) frameCount.toLong() to csdSeeded else 0L to false
 
     /** 单调微秒时间戳（相对会话起点），避免墙钟跳变影响车机 PTS 判定。 */
     private fun nextPtsUs(): Long = (System.nanoTime() - ptsBaseNanos) / 1_000L
@@ -66,8 +71,11 @@ class AapVideoSink : VideoSink {
             val sc =
                 when {
                     data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte() -> 3
-                    i + 4 < data.size && data[i] == 0.toByte() && data[i + 1] == 0.toByte() &&
-                        data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> 4
+                    i + 4 < data.size &&
+                        data[i] == 0.toByte() &&
+                        data[i + 1] == 0.toByte() &&
+                        data[i + 2] == 0.toByte() &&
+                        data[i + 3] == 1.toByte() -> 4
                     else -> 0
                 }
             if (sc > 0) {
@@ -102,14 +110,20 @@ class AapVideoSink : VideoSink {
     ): Boolean {
         val b = bridge
         if (!csdSeeded && b != null) {
-            extractCsd(data)?.let { b.seedCsd(it); csdSeeded = true }
+            extractCsd(data)?.let {
+                b.seedCsd(it)
+                csdSeeded = true
+            }
         }
         val ok = b?.feed(data, nextPtsUs(), keyFrame, config = false) ?: false
         frameCount++
         val now = System.currentTimeMillis()
         if (now - lastReportMs >= 2000) {
-            Log.i(TAG, "frames=$frameCount lastOk=$ok bridge=${b != null} " +
-                "size=${data.size} key=$keyFrame csd=$csdSeeded running=${isRunning}")
+            Log.i(
+                TAG,
+                "frames=$frameCount lastOk=$ok bridge=${b != null} " +
+                    "size=${data.size} key=$keyFrame csd=$csdSeeded running=$isRunning",
+            )
             lastReportMs = now
         }
         return ok

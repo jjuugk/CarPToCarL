@@ -28,6 +28,4 @@
     <string name="nav_maneuver_rotate_label">换转向时换新 maneuver 索引</string>
     <string name="nav_maneuver_rotate_note">关（默认）：仪表 maneuver 索引恒为 2。仅在箭头卡住不跟着变时打开排查</string>
     <string name="steering_phone_permission_label">授权车机接听和挂断电话</string>
-    <string name="link_protocol_aa_label">用 Android Auto 协议连接（实验）</string>
-    <string name="link_protocol_aa_note">默认关，走现有 CarPlay / AirPlay 链路。打开后 CarLife 画面与声音改走 Android Auto（GPL-3.0 协议栈）；需车机支持 AA 且已配置连接，切换下次连接生效。</string>
 </resources>

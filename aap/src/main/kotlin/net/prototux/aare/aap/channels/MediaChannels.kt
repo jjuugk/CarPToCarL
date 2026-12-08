@@ -627,6 +627,10 @@ class AudioChannel(
     val config: AudioConfiguration?
         get() = service.mediaSinkService.audioConfigsList.getOrNull(configIndex)
 
+    /** All configurations the head unit advertised for this stream (for host-side selection). */
+    val allConfigs: List<AudioConfiguration>
+        get() = service.mediaSinkService.audioConfigsList
+
     private val configIndex: Int
         get() = chooseConfig(streamType, service.mediaSinkService.audioConfigsList, configIndices, session.headUnitAtLeast(1, 6))
     @Volatile var droppedChunks = 0L
