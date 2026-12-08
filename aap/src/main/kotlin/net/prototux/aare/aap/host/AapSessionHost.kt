@@ -1,6 +1,9 @@
 package net.prototux.aare.aap.host
 
 import aap_protobuf.service.ServiceOuterClass.Service
+import aap_protobuf.service.control.message.AudioFocusNotificationOuterClass.AudioFocusNotification
+import aap_protobuf.service.control.message.AudioFocusRequestTypeOuterClass.AudioFocusRequestType
+import aap_protobuf.service.control.message.AudioFocusStateTypeOuterClass.AudioFocusStateType
 import aap_protobuf.service.control.message.ServiceDiscoveryResponseOuterClass.ServiceDiscoveryResponse
 import aap_protobuf.service.inputsource.message.InputReportOuterClass.InputReport
 import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
@@ -14,12 +17,14 @@ import net.prototux.aare.aap.ServiceChannel
 import net.prototux.aare.aap.Transport
 import net.prototux.aare.aap.cert.SelfSignedCertificate
 import net.prototux.aare.aap.channels.AudioChannel
+import net.prototux.aare.aap.channels.BluetoothChannel
 import net.prototux.aare.aap.channels.InputChannel
 import net.prototux.aare.aap.channels.MediaPlaybackChannel
 import net.prototux.aare.aap.channels.MicrophoneChannel
 import net.prototux.aare.aap.channels.NavigationStatusChannel
 import net.prototux.aare.aap.channels.SensorChannel
 import net.prototux.aare.aap.channels.VideoChannel
+import net.prototux.aare.aap.channels.WifiProjectionChannel
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -39,6 +44,12 @@ class AapSessionHost(
     private val deviceName: String = "CarPToCarL",
     private val label: String = "CPL",
     private val instanceId: String? = null,
+    /**
+     * 本机蓝牙地址，仅用于 [BluetoothChannel] 的「我是哪台手机」声明。
+     * Android 对普通应用隐藏该值（多半读到 02:00:00:00:00:00），拿不到就传 null，
+     * 通道照样打开（部分车机要看到这个通道才肯把画面焦点交出来），只是不发配对请求。
+     */
+    private val phoneBluetoothAddress: String? = null,
     private val log: AapLog = AapLog.Stdout,
     private val listener: Listener,
 ) {
@@ -51,6 +62,8 @@ class AapSessionHost(
         fun onKeyFrameNeeded() {}
         /** 媒体音频通道就绪；可能有多个流（media / navigation / phone）。 */
         fun onAudioReady(channel: AudioChannel, config: AudioConfiguration) {}
+        /** 车机回复音频焦点（GAIN / LOSS / DUCK）。宿主据此放行或暂停 PCM。 */
+        fun onAudioFocus(state: AudioFocusStateType) {}
         /** 触控事件（车机 → 手机）。宿主负责转成 CarLife touch 回注。 */
         fun onInput(report: InputReport) {}
         /** 会话已 RUNNING。 */
@@ -71,6 +84,41 @@ class AapSessionHost(
         private set
     @Volatile var video: VideoChannel? = null
         private set
+    /** 输入通道：车机声明的触摸域（touchScreen 宽高）与按键绑定都在这里。 */
+    @Volatile var input: InputChannel? = null
+        private set
+    /** Now-playing 通道：车机自绘的媒体控件与仪表读它。 */
+    @Volatile var playback: MediaPlaybackChannel? = null
+        private set
+    /** 导航状态通道：仪表转弯箭头。 */
+    @Volatile var navStatus: NavigationStatusChannel? = null
+        private set
+    /** 蓝牙通道：车机据此知道连的是哪台手机（部分车机不给画面焦点直到知道）。 */
+    @Volatile var bluetooth: BluetoothChannel? = null
+        private set
+    /** Wi-Fi 投影通道：车机列了就必须开，否则部分车机认为能力对不上。 */
+    @Volatile var wifi: WifiProjectionChannel? = null
+        private set
+
+    /**
+     * 车机声明的触摸域（像素）。0×0 表示车机没声明（如 Hyundai GEN5 Wide 报 0×0），
+     * 调用方应回落到视频尺寸。宿主不猜，交给上层决定。
+     */
+    fun touchScreenSize(): Pair<Int, Int>? {
+        val ts = input?.touchScreen ?: return null
+        if (ts.width <= 0 || ts.height <= 0) return null
+        return ts.width to ts.height
+    }
+
+    /** 向车机申请音频焦点。部分车机（HUIG/VW）不授予就不放音，必须在 RUNNING 后调。 */
+    fun requestAudioFocus(type: AudioFocusRequestType = AudioFocusRequestType.AUDIO_FOCUS_GAIN): Boolean =
+        runCatching {
+            session?.requestAudioFocus(type)
+            true
+        }.getOrElse {
+            log.w("requestAudioFocus failed", it)
+            false
+        }
     private val audio = CopyOnWriteArrayList<AudioChannel>()
     private val started = AtomicBoolean(false)
 
@@ -119,6 +167,11 @@ class AapSessionHost(
         session = null
         transport = null
         video = null
+        input = null
+        playback = null
+        navStatus = null
+        bluetooth = null
+        wifi = null
         audio.clear()
         listener.onClosed(reason, null)
     }
@@ -133,22 +186,44 @@ class AapSessionHost(
                     s.hasMediaSourceService() -> MicrophoneChannel(s, object : MicrophoneChannel.Listener {
                         override fun onMicData(data: ByteArray, offset: Int, length: Int, timestampUs: Long) = Unit
                     })
-                    s.hasInputSourceService() -> InputChannel(s, object : InputChannel.Listener {
-                        override fun onInput(report: InputReport) = listener.onInput(report)
-                    })
+                    s.hasInputSourceService() ->
+                        InputChannel(s, object : InputChannel.Listener {
+                            override fun onInput(report: InputReport) = listener.onInput(report)
+                        }).also { input = it }
                     s.hasSensorSourceService() -> SensorChannel(s, object : SensorChannel.Listener {
                         override fun onSensors(batch: SensorBatch) = Unit
                     })
-                    s.hasNavigationStatusService() -> NavigationStatusChannel(s)
-                    s.hasMediaPlaybackService() -> MediaPlaybackChannel(s)
+                    s.hasNavigationStatusService() -> NavigationStatusChannel(s).also { navStatus = it }
+                    s.hasMediaPlaybackService() -> MediaPlaybackChannel(s).also { playback = it }
+                    // 蓝牙/Wi-Fi 通道本身不产生数据：车机列了就要开，否则真车会认为
+                    // 这台手机不是它认识的那一类（个别车机据此一直保持 native 焦点）。
+                    s.hasBluetoothService() ->
+                        BluetoothChannel(
+                            s,
+                            phoneBluetoothAddress,
+                            object : BluetoothChannel.Listener {
+                                override fun onPairingResponse(alreadyPaired: Boolean, ok: Boolean) =
+                                    log.i("bluetooth pairing response alreadyPaired=$alreadyPaired ok=$ok")
+                                override fun onAuthenticationData(authData: String) =
+                                    log.i("bluetooth auth data from head unit: $authData")
+                            },
+                        ).also { bluetooth = it }
+                    s.hasWifiProjectionService() -> WifiProjectionChannel(s).also { wifi = it }
                     else -> null
                 }
             }
 
         override fun onRunning(session: AapSession) = listener.onRunning()
+        override fun onAudioFocus(session: AapSession, notification: AudioFocusNotification) =
+            listener.onAudioFocus(notification.focusState)
         override fun onClosed(session: AapSession, reason: String, error: Throwable?) {
             started.set(false)
             video = null
+            input = null
+            playback = null
+            navStatus = null
+            bluetooth = null
+            wifi = null
             transport = null
             audio.clear()
             listener.onClosed(reason, error)

@@ -56,10 +56,34 @@ class AapAudioSink : AudioSink {
     internal fun detachChannels() {
         running.set(false)
         targets = emptyList()
+        focusPaused = false
         resampler.reset()
     }
 
     override val isRunning: Boolean get() = running.get() && targets.isNotEmpty()
+
+    /**
+     * 车机把音频焦点收回时置真（来电、车机自己的音源）。
+     *
+     * 只在**明确收到 LOSS / LOSS_TRANSIENT** 时才暂停：从没收到过通知（多数 DHU、
+     * 部分车机根本不发）时保持 false，音频照常送——不能因为「没批准」就静音。
+     */
+    @Volatile private var focusPaused = false
+
+    /** 暂停起点（nanoTime）：恢复时把这段空档补进 PTS，否则时间戳会落后于墙钟被判迟到。 */
+    @Volatile private var pausedAtNs = 0L
+
+    internal fun setFocusPaused(paused: Boolean) {
+        if (paused == focusPaused) return
+        focusPaused = paused
+        if (paused) {
+            pausedAtNs = System.nanoTime()
+        } else {
+            val gapUs = (System.nanoTime() - pausedAtNs) / 1_000L
+            if (gapUs > 0) ptsUs += gapUs
+            resampler.reset()
+        }
+    }
 
     override fun feedPcm(
         srcPcm: ByteArray,
@@ -68,6 +92,7 @@ class AapAudioSink : AudioSink {
         srcChannels: Int,
     ) {
         if (size <= 0) return
+        if (focusPaused) return
         val target = targets.firstOrNull { it.channel.hasRoom } ?: return
         // 只取前 size 字节：调用方可能复用更大的 buffer，尾部残留不能混进音频。
         val src = if (size == srcPcm.size) srcPcm else srcPcm.copyOf(size)

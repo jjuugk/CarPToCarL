@@ -1,9 +1,12 @@
 package io.github.shaonialife.carptocar.aap
 
+import aap_protobuf.service.control.message.AudioFocusRequestTypeOuterClass.AudioFocusRequestType
+import aap_protobuf.service.control.message.AudioFocusStateTypeOuterClass.AudioFocusStateType
 import aap_protobuf.service.inputsource.message.InputReportOuterClass.InputReport
 import aap_protobuf.service.media.shared.message.AudioConfigurationOuterClass.AudioConfiguration
 import aap_protobuf.service.media.sink.message.AudioStreamTypeOuterClass.AudioStreamType
 import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.hardware.usb.UsbManager
 import android.util.Log
@@ -12,6 +15,7 @@ import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
 import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
 import io.github.shaonialife.carptocar.aap.transport.WirelessConnector
 import io.github.shaonialife.carptocar.aap.transport.WirelessPermissionException
+import io.github.shaonialife.carptocar.aap.wireless.WirelessAutoStarter
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol.HardKey
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
@@ -49,6 +53,15 @@ object AapLinkManager {
     val videoSink = AapVideoSink()
     val audioSink = AapAudioSink()
     val navAudioSink = AapAudioSink()
+
+    /** 车机自绘媒体卡片/仪表的 Now-Playing 推送（CarLife 媒体信息 → AAP playback 通道）。 */
+    private val nowPlaying = AapNowPlaying(::diag)
+
+    /** 车机状态栏电量上报（control msg 23）；RUNNING 时启动，会话关闭停止。 */
+    @Volatile private var batteryReporter: AapBatteryReporter? = null
+
+    /** 无线 AA 的「车机进入蓝牙范围」监听；进程存活期间常驻，非 AA 协议时回调里直接忽略。 */
+    @Volatile private var wirelessAutoStarter: WirelessAutoStarter? = null
 
     @Volatile private var host: AapSessionHost? = null
 
@@ -179,6 +192,8 @@ object AapLinkManager {
         appContext?.let { runCatching { PhoneCertStore.ensureExtracted(it) } }
         // 按键注入通道与会话解耦：只要 app 活着就能用 adb 试键，不必先连上车机。
         startKeyInjectWatcher()
+        // 无线 AA：车机蓝牙 ACL 一上来就自动发起连接（仅当前协议是 AA 时生效）。
+        startWirelessAutoStarter()
         LinkRouter.register(
             LinkProtocol.AA,
             ProtocolSinks(video = videoSink, mediaAudio = audioSink, navAudio = navAudioSink),
@@ -190,6 +205,56 @@ object AapLinkManager {
      * AapSession 只消费单个身份，取 pick(context, 0)。
      */
     private fun defaultIdentityProvider(): (() -> PhoneIdentity)? = appContext?.let { ctx -> { PhoneCertStore.pick(ctx, 0) } }
+
+    /**
+     * 无线 AA 自动接入：监听已配对车机的蓝牙 ACL 连接事件。
+     *
+     * 没有这一步，切到 AA 之后只有「切协议那一刻」和「打开 App」两个时间点会去找车机；
+     * 车机晚一点开机、或者人先下车再上车，都得手动点一次。车机 ACL 一上来就发起，
+     * 与 CarPlay 的「靠近车机自动启动」对齐。
+     *
+     * 只在当前协议是 AA、且没有会话/监听在跑时才动作；其它情况直接忽略（不打扰 CarPlay）。
+     */
+    private fun startWirelessAutoStarter() {
+        val ctx = appContext ?: return
+        if (wirelessAutoStarter != null) return
+        val starter =
+            WirelessAutoStarter(
+                context = ctx,
+                log = aapLog,
+                onHeadUnit = { device ->
+                    val busy = isConnected() || isConnecting() || tcpServerPort() != null
+                    if (LinkRouter.current == LinkProtocol.AA && !busy) {
+                        diag("wireless: 车机 ${device.address} 进入范围，自动发起连接")
+                        Thread({ connectDefault() }, "aa-wireless-connect")
+                            .apply { isDaemon = true }
+                            .start()
+                    } else {
+                        diag(
+                            "wireless: 忽略 ${device.address}（协议=${LinkRouter.current} " +
+                                "connected=$runningSession connecting=$connecting tcp=${tcpServerPort()}）",
+                        )
+                    }
+                },
+            )
+        runCatching { starter.register() }
+            .onSuccess { wirelessAutoStarter = starter }
+            .onFailure { diag("wireless: 监听注册失败 ${it.javaClass.simpleName}: ${it.message}") }
+    }
+
+    /**
+     * 本机蓝牙地址（给 AA 的 bluetooth 通道声明「我是哪台手机」）。
+     *
+     * Android 对普通应用基本都返回 `02:00:00:00:00:00`，那种情况返回 null——宁可让车机
+     * 走常规配对，也不要拿一个假地址去发 PAIRING_REQUEST。
+     */
+    private fun phoneBluetoothAddress(): String? {
+        val ctx = appContext ?: return null
+        val addr =
+            runCatching { ctx.getSystemService(BluetoothManager::class.java)?.adapter?.address }
+                .getOrNull()
+        return addr?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
+    }
 
     /** 共享日志适配器（AARE 的 AapLog → Android Log）。 */
     private val aapLog =
@@ -301,6 +366,7 @@ object AapLinkManager {
                 deviceName = deviceName,
                 label = "CPL",
                 instanceId = "carpToCarL-aa",
+                phoneBluetoothAddress = phoneBluetoothAddress(),
                 log = aapLog,
                 listener = HostListener(onVideoReady = ::attachSourceIfNeeded),
             )
@@ -390,6 +456,9 @@ object AapLinkManager {
         // 切回 CarPlay 或重连时不能留下一个还在 accept 的 AA 端口：
         // 那个线程会收到 socket 却因协议不是 AA 而丢弃，造成 fd 泄漏。
         stopTcpServer()
+        batteryReporter?.stop()
+        batteryReporter = null
+        nowPlaying.stop()
         host?.stop("manager-stop")
         host = null
         connecting = false
@@ -518,6 +587,18 @@ object AapLinkManager {
             injectKeys(report)
         }
 
+        override fun onAudioFocus(state: AudioFocusStateType) {
+            // 车机收回焦点（来电、切到它自己的音源）时停送 PCM，否则两路声音叠在一起。
+            // 只认明确的 LOSS / LOSS_TRANSIENT：DUCK 不衰减（CarLife 侧没有音量控制面）。
+            val lost =
+                state == AudioFocusStateType.AUDIO_FOCUS_STATE_LOSS ||
+                    state == AudioFocusStateType.AUDIO_FOCUS_STATE_LOSS_TRANSIENT
+            audioSink.setFocusPaused(lost)
+            navAudioSink.setFocusPaused(lost)
+            diag("AA audio focus $state → paused=$lost")
+            Log.i(TAG, "AA audio focus $state paused=$lost")
+        }
+
         override fun onRunning() {
             // 首页只认这个时刻为「连接成功」——CarPlay 的 sessionStarting 与它无关。
             connecting = false
@@ -525,8 +606,21 @@ object AapLinkManager {
             // 晚到的音频通道在 RUNNING 后才 READY，这里再触发一次（startPlayback 幂等）。
             audioSink.onRecorded()
             navAudioSink.onRecorded()
-            diag("AA session RUNNING")
-            Log.i(TAG, "AA session RUNNING")
+            // 部分车机（HUIG / VW 系）不授予媒体焦点就不放音：RUNNING 后主动申请一次。
+            // 没有回执也不阻塞——绝大多数车机直接开始播。
+            val focusAsked = host?.requestAudioFocus(AudioFocusRequestType.AUDIO_FOCUS_GAIN) == true
+            // 车机状态栏电量：只在会话期间上报。
+            appContext?.let { ctx ->
+                val session = host?.session
+                if (session != null) {
+                    batteryReporter?.stop()
+                    batteryReporter = AapBatteryReporter(ctx).also { it.start(session) }
+                }
+            }
+            // 车机自绘的媒体卡片/仪表：CarLife 媒体信息推过去。
+            nowPlaying.start(host?.playback)
+            diag("AA session RUNNING focusAsked=$focusAsked playback=${host?.playback != null}")
+            Log.i(TAG, "AA session RUNNING focusAsked=$focusAsked playback=${host?.playback != null}")
         }
 
         override fun onClosed(
@@ -535,6 +629,9 @@ object AapLinkManager {
         ) {
             diag("AA session CLOSED reason=$reason error=${error?.javaClass?.simpleName}: ${error?.message}")
             Log.w(TAG, "AA session closed: $reason", error)
+            batteryReporter?.stop()
+            batteryReporter = null
+            nowPlaying.stop()
             onHostClosed()
             touchMapper.reset()
             CarLifeHijack.detach()
@@ -716,14 +813,27 @@ object AapLinkManager {
         val cw = CarLifeHijack.canvasWidthPx
         val ch = CarLifeHijack.canvasHeightPx
         if (cw <= 0 || ch <= 0) return
+        // 报文坐标系 = 车机触摸面板的像素域，**不一定是**视频尺寸：带副屏/仪表盘的车机
+        // 会把触摸面板单独声明（InputSourceService.touchscreen）。车机声明了就用它换算，
+        // 没声明（报 0×0 的车型）才回落到画布尺寸。
+        val (domainW, domainH) = host?.touchScreenSize() ?: (cw to ch)
         val ev = report.touchEvent
         val points = ev.pointerDataList.map { TouchMapper.Point(it.pointerId, it.x, it.y) }
         val edges = touchMapper.onEvent(ev.action.number, points)
         for (e in edges) {
-            // 坐标域：AA 报文坐标按比例映射到 CarLife 画布；同时夹紧到画布范围。
-            val x = e.x.coerceIn(0, cw - 1)
-            val y = e.y.coerceIn(0, ch - 1)
+            val x = scaleTo(e.x, domainW, cw)
+            val y = scaleTo(e.y, domainH, ch)
             CarLifeHijack.handleTouch(e.slot, x, y, e.down)
         }
+    }
+
+    /** 触摸面板坐标 → CarLife 画布坐标；同尺寸时原样返回（不引入舍入误差）。 */
+    private fun scaleTo(
+        v: Int,
+        domain: Int,
+        canvas: Int,
+    ): Int {
+        if (domain <= 0 || domain == canvas) return v.coerceIn(0, canvas - 1)
+        return (v.toLong() * canvas / domain).toInt().coerceIn(0, canvas - 1)
     }
 }
