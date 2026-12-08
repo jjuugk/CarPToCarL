@@ -190,7 +190,7 @@ object AapLinkManager {
                 label = "CPL",
                 instanceId = "carpToCarL-aa",
                 log = aapLog,
-                listener = HostListener(),
+                listener = HostListener(onVideoReady = ::attachSourceIfNeeded),
             )
         host = h
         val started = h.start(this.identityProvider)
@@ -263,12 +263,31 @@ object AapLinkManager {
     private fun stopInternal() {
         host?.stop("manager-stop")
         host = null
+        CarLifeHijack.detach()
         videoSink.stop()
         audioSink.stop()
         navAudioSink.stop()
     }
 
-    private class HostListener : AapSessionHost.Listener {
+    /**
+     * AA 会话的视频通道就绪后，把 CarLife 源接到 AA sink。
+     *
+     * 源侧的两个 attach 点都在 CarPlay/AirPlay 会话流程里（SessionController），
+     * 纯 AA 会话下不会触发——不补这一步则源帧永远只进 GOP 缓存，DHU 停在
+     * "Waiting for phone"。AA 也不需要 VideoSender.startPassthrough()：
+     * CarLife 引擎码流在 App 启动时 prewarm 已开始接收。
+     */
+    private fun attachSourceIfNeeded() {
+        runCatching {
+            if (CarLifeHijack.isAttached) CarLifeHijack.detach()
+            CarLifeHijack.attach(videoSink) { line -> Log.i(TAG, line) }
+            Log.i(TAG, "CarLife 源已接入 AapVideoSink (isAttached=${CarLifeHijack.isAttached})")
+        }.onFailure { Log.w(TAG, "attach CarLife 源失败", it) }
+    }
+
+    private class HostListener(
+        private val onVideoReady: () -> Unit,
+    ) : AapSessionHost.Listener {
         @Volatile private var audioChannels: List<net.prototux.aare.aap.channels.AudioChannel> = emptyList()
 
         override fun onVideoReady(
@@ -278,6 +297,9 @@ object AapLinkManager {
             // bridge 只建一次：它持有 config 态与 buffer 池，focus 切换时重建会丢 config，
             // 而源侧不会重新 seedCsd，导致后续帧全部被 AARE 丢弃。
             videoSink.attachBridge(AapFrameBridge(channel))
+            // AA 独立会话（无 CarPlay host）时，源侧的 attach 两处都在 CarPlay 流程里，
+            // 不会触发。这里补上：把 CarLife 劫持帧（App 启动时 prewarm 已缓存 GOP）接进 AA sink。
+            onVideoReady()
         }
 
         override fun onVideoFocus(projected: Boolean) {
@@ -316,6 +338,7 @@ object AapLinkManager {
             diag("AA session CLOSED reason=$reason error=${error?.javaClass?.simpleName}: ${error?.message}")
             Log.w(TAG, "AA session closed: $reason", error)
             touchMapper.reset()
+            CarLifeHijack.detach()
             videoSink.detachBridge()
             audioSink.detachChannels()
             navAudioSink.detachChannels()

@@ -1600,7 +1600,13 @@ object CarLifeHijack {
         }
         if (spsAt < 0 || ppsEnd <= spsAt) return
         val snapshot = data.copyOfRange(spsAt, ppsEnd)
-        if (snapshot.size > 4) spsPps = snapshot
+        if (snapshot.size > 4) {
+            spsPps = snapshot
+            // 源先于 sink attach 时（AA 会话：DHU 先连、CarLife 引擎后重连），
+            // attach 那一刻 spsPps 还是空的，seedCsd 没机会调用；此后每拿到一组
+            // SPS/PPS 就补种一次。VideoSender/AapVideoSink 的 seedCsd 都幂等覆盖。
+            sender?.seedCsd(snapshot)
+        }
     }
 
     /**

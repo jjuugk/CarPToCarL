@@ -104,6 +104,7 @@ class SenderApp : Application() {
         // AapLinkManager.connect() 注入 Transport 才真正启动会话。默认 CarPlay 下零影响。
         io.github.shaonialife.carptocar.aap.AapLinkManager
             .install(this)
+        Log.i(TAG, "PROTOCOL: 路由装配完成 ${io.github.shaonialife.carptocar.protocol.LinkRouter.describe()}")
         // DHU ADB 隧道调试入口（标志文件触发，替代在部分 ROM 上送达不了的静态广播）：
         // adb 写入 files/start_aap_tcp（内容=端口）后重启进程，onCreate 读到此文件即
         // 切协议到 AA 并开 TCP server。文件不存在时完全无副作用。调试完删掉文件即可。
