@@ -7,6 +7,7 @@ import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.Vide
 import android.content.Context
 import android.hardware.usb.UsbManager
 import android.util.Log
+import io.github.shaonialife.carptocar.BuildConfig
 import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
 import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
 import io.github.shaonialife.carptocar.aap.transport.WirelessConnector
@@ -42,6 +43,8 @@ import java.net.ServerSocket
  */
 object AapLinkManager {
     private const val TAG = "AapLinkManager"
+
+    private val WHITESPACE = Regex("\\s+")
 
     val videoSink = AapVideoSink()
     val audioSink = AapAudioSink()
@@ -174,6 +177,8 @@ object AapLinkManager {
         if (context != null) appContext = context.applicationContext
         // 首次启动主动准备证书：装了 Google AA 就提取 CarService 叶证书，否则落自签。
         appContext?.let { runCatching { PhoneCertStore.ensureExtracted(it) } }
+        // 按键注入通道与会话解耦：只要 app 活着就能用 adb 试键，不必先连上车机。
+        startKeyInjectWatcher()
         LinkRouter.register(
             LinkProtocol.AA,
             ProtocolSinks(video = videoSink, mediaAudio = audioSink, navAudio = navAudioSink),
@@ -303,6 +308,8 @@ object AapLinkManager {
         val started = h.start(this.identityProvider)
         if (!started) connecting = false
         diag("connect h.start returned $started")
+        // 会话一起来就挂上按键注入通道（debug 包），方便 adb 脚本化验证方控/语音/旋钮。
+        if (started) startKeyInjectWatcher()
         return started
     }
 
@@ -537,6 +544,11 @@ object AapLinkManager {
         }
     }
 
+    /** 调试按键注入线程（仅 debug 包装配，见 [startKeyInjectWatcher]）。 */
+    @Volatile private var keyInjectThread: Thread? = null
+
+    @Volatile private var keyInjectRunning = false
+
     /** 触控映射器（维护 pointerId→slot 稳定映射，会话重置时清空）。 */
     private val touchMapper = TouchMapper()
 
@@ -559,37 +571,143 @@ object AapLinkManager {
     private fun injectKeys(report: InputReport) {
         if (report.hasKeyEvent()) {
             // InputReport.keyEvent 是 repeated Key（不是单个 keycode/down），一帧可带多键。
-            for (key in report.keyEvent.keysList) {
-                val keycode = key.keycode
-                val down = key.down
-                val mapped = AapKeyMapper.map(keycode)
-                if (mapped == null) {
-                    Log.d(TAG, "AA key unmapped keycode=$keycode")
-                    continue
-                }
-                val ok =
-                    when (mapped.kind) {
-                        AapKeyMapper.Kind.MEDIA ->
-                            if (down) CarLifeHijack.sendMediaKey(keycode) else true
-                        AapKeyMapper.Kind.VOICE ->
-                            if (down) {
-                                CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_START)
-                            } else {
-                                CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_STOP)
-                            }
-                        AapKeyMapper.Kind.HARD ->
-                            if (down) CarLifeHijack.sendKnobHardKey(mapped.hardKey) else true
-                    }
-                Log.i(TAG, "AA key keycode=$keycode down=$down kind=${mapped.kind} sent=$ok")
-            }
+            for (key in report.keyEvent.keysList) dispatchKey(key.keycode, key.down)
         }
         if (report.hasRelativeEvent()) {
-            for (rel in report.relativeEvent.dataList) {
-                val step = AapKeyMapper.knobSteps(rel.delta) ?: continue
-                var sent = false
-                repeat(step.second) { sent = CarLifeHijack.sendKnobHardKey(step.first) || sent }
-                Log.i(TAG, "AA knob delta=${rel.delta} hardKey=0x%02X sent=$sent".format(step.first))
+            for (rel in report.relativeEvent.dataList) dispatchKnob(rel.delta)
+        }
+    }
+
+    /**
+     * 单个 keycode 分发到 CarLife 源。
+     *
+     * 车机 `InputReport` 与 adb 注入（[startKeyInjectWatcher]）共用这一条路径，
+     * 保证「注入测出来的行为」与「真车按键」完全一致，不会出现两套分支各说各话。
+     */
+    private fun dispatchKey(
+        keycode: Int,
+        down: Boolean,
+    ) {
+        val mapped = AapKeyMapper.map(keycode)
+        if (mapped == null) {
+            Log.d(TAG, "AA key unmapped keycode=$keycode")
+            return
+        }
+        val ok =
+            when (mapped.kind) {
+                AapKeyMapper.Kind.MEDIA ->
+                    if (down) CarLifeHijack.sendMediaKey(keycode) else true
+                AapKeyMapper.Kind.VOICE ->
+                    if (down) {
+                        CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_START)
+                    } else {
+                        CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_STOP)
+                    }
+                AapKeyMapper.Kind.HARD ->
+                    if (down) CarLifeHijack.sendKnobHardKey(mapped.hardKey) else true
             }
+        Log.i(TAG, "AA key keycode=$keycode down=$down kind=${mapped.kind} sent=$ok")
+    }
+
+    /** 旋钮相对事件分发：正 delta 顺时针，一次多格按 [AapKeyMapper.knobSteps] 的上限截断。 */
+    private fun dispatchKnob(delta: Int) {
+        val step = AapKeyMapper.knobSteps(delta) ?: return
+        var sent = false
+        repeat(step.second) { sent = CarLifeHijack.sendKnobHardKey(step.first) || sent }
+        Log.i(TAG, "AA knob delta=$delta hardKey=0x%02X sent=$sent".format(step.first))
+    }
+
+    /**
+     * 调试用按键注入：轮询 `files/aa_key_inject`，执行完立即删除该文件。
+     *
+     * ## 为什么需要它
+     *
+     * DHU 只能把 PC 键盘映射成有限几个键（方向键 / 回车 / 返回），方控键、语音键、
+     * 旋钮格数这些在 DHU 里按不出来；真车上每验一个键都要重新连一次。这条通道让
+     * adb 把任意 keycode 直接喂进**与车机完全相同**的分发路径（[dispatchKey] /
+     * [dispatchKnob]），一次写完多个命令、读一次日志就能对完。
+     *
+     * 用法（debug 包）：
+     * ```
+     * adb shell "run-as <pkg> sh -c 'cd files && printf \"key 87 down\nkey 87 up\nknob 3\ntouch 400 240 down\ntouch 400 240 up\n\" > aa_key_inject'"
+     * ```
+     *
+     * 支持 `key <keycode> down|up`、`knob <delta>`（正=顺时针）、`touch <x> <y> down|up`。
+     * release 包不装配（[BuildConfig.DEBUG] 为 false 时直接返回）。
+     */
+    private fun startKeyInjectWatcher() {
+        if (!BuildConfig.DEBUG) {
+            diag("INJECT watcher 跳过：非 debug 包")
+            return
+        }
+        if (keyInjectRunning) return
+        val ctx = appContext
+        if (ctx == null) {
+            diag("INJECT watcher 跳过：appContext 为空（install 尚未调用）")
+            return
+        }
+        keyInjectRunning = true
+        diag("INJECT watcher 启动 dir=${ctx.filesDir.absolutePath}/aa_key_inject")
+        keyInjectThread =
+            Thread {
+                val file = java.io.File(ctx.filesDir, "aa_key_inject")
+                var tick = 0
+                while (keyInjectRunning) {
+                    // 注入只是调试辅助：读盘/解析任何异常都不能碰到会话，但要留痕，
+                    // 否则 adb 写完没反应时无从判断是「没轮询到」还是「读不了」。
+                    try {
+                        if (file.exists()) {
+                            if (!file.canRead()) {
+                                diag("INJECT 文件存在但不可读：${file.absolutePath}")
+                                file.delete()
+                            } else {
+                                val lines = file.readLines()
+                                file.delete()
+                                lines.forEach { applyInjectCommand(it.trim()) }
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        diag("INJECT 轮询异常：${e.javaClass.simpleName}: ${e.message}")
+                    }
+                    if (++tick % 200 == 0) diag("INJECT 心跳 tick=$tick exists=${file.exists()}")
+                    try {
+                        Thread.sleep(300)
+                    } catch (_: InterruptedException) {
+                        diag("INJECT 线程被中断，退出")
+                        break
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                name = "aa-key-inject"
+            }
+        keyInjectThread?.start()
+    }
+
+    /** 解析一行注入命令；未知命令只记 diag，不影响后续行。 */
+    private fun applyInjectCommand(line: String) {
+        if (line.isEmpty() || line.startsWith("#")) return
+        val parts = line.split(WHITESPACE)
+        when (parts.firstOrNull()?.lowercase()) {
+            "key" -> {
+                val code = parts.getOrNull(1)?.toIntOrNull() ?: return diag("INJECT 非法 key 行：$line")
+                val down = parts.getOrNull(2)?.lowercase() != "up"
+                dispatchKey(code, down)
+                diag("INJECT key $code down=$down")
+            }
+            "knob" -> {
+                val delta = parts.getOrNull(1)?.toIntOrNull() ?: return diag("INJECT 非法 knob 行：$line")
+                dispatchKnob(delta)
+                diag("INJECT knob $delta")
+            }
+            "touch" -> {
+                val x = parts.getOrNull(1)?.toIntOrNull() ?: return diag("INJECT 非法 touch 行：$line")
+                val y = parts.getOrNull(2)?.toIntOrNull() ?: return diag("INJECT 非法 touch 行：$line")
+                val down = parts.getOrNull(3)?.lowercase() != "up"
+                CarLifeHijack.handleTouch(0, x, y, down)
+                diag("INJECT touch $x,$y down=$down")
+            }
+            else -> diag("INJECT 未知命令：$line")
         }
     }
 
