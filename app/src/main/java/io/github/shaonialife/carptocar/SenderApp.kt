@@ -105,27 +105,8 @@ class SenderApp : Application() {
         io.github.shaonialife.carptocar.aap.AapLinkManager
             .install(this)
         Log.i(TAG, "PROTOCOL: 路由装配完成 ${io.github.shaonialife.carptocar.protocol.LinkRouter.describe()}")
-        // DHU ADB 隧道调试入口（标志文件触发，替代在部分 ROM 上送达不了的静态广播）：
-        // adb 写入 files/start_aap_tcp（内容=端口）后重启进程，onCreate 读到此文件即
-        // 切协议到 AA 并开 TCP server。文件不存在时完全无副作用。调试完删掉文件即可。
-        runCatching {
-            val flag = java.io.File(filesDir, "start_aap_tcp")
-            if (flag.exists()) {
-                val port = flag.readText().trim().toIntOrNull() ?: 5277
-                flag.delete()
-                io.github.shaonialife.carptocar.aap.egress.ChannelOrchestrator.switchTo(
-                    this,
-                    io.github.shaonialife.carptocar.aap.egress.EgressChannel.CHANNEL_AAP,
-                )
-                Thread(
-                    {
-                        io.github.shaonialife.carptocar.aap.AapLinkManager
-                            .connectTcpServer(port)
-                    },
-                    "aap-tcp-boot",
-                ).apply { isDaemon = true }.start()
-            }
-        }
+        // DHU ADB 隧道调试入口：见 [consumeStartAapTcpFlag]。
+        consumeStartAapTcpFlag()
         // 完整会话报文录制（files/session_trace.log）：与上面的过程日志分开两份文件，
         // 原因见 SessionTrace 注释（报文量大会挤掉过程日志）。必须在业务起来之前 attach。
         SessionTrace.attach(this)
@@ -164,6 +145,30 @@ class SenderApp : Application() {
                     filter,
                 )
             }
+    }
+
+    /**
+     * DHU 验证台标志：adb 写入 `files/start_aap_tcp`（内容=端口）后启动/回到 App 即生效。
+     *
+     * 原来只在 [onCreate] 读，验证台脚本写标志时进程可能已经被其它入口拉起，
+     * 结果标志残留、TCP server 没起来、DHU 报 `Waiting for phone`。
+     * MainActivity.onResume 也调一次，冷启动/热回前台都能消费，且重复调用安全。
+     */
+    fun consumeStartAapTcpFlag() {
+        runCatching {
+            val flag = java.io.File(filesDir, "start_aap_tcp")
+            if (!flag.exists()) return
+            val port = flag.readText().trim().toIntOrNull() ?: 5277
+            flag.delete()
+            // 已经在监听说明上一次已消费，别再开第二个 ServerSocket。
+            if (io.github.shaonialife.carptocar.aap.AapLinkManager.tcpServerPort() != null) return
+            io.github.shaonialife.carptocar.aap.egress.ChannelOrchestrator.switchTo(
+                this,
+                io.github.shaonialife.carptocar.aap.egress.EgressChannel.CHANNEL_AAP,
+            )
+            // connectTcpServer 只做 bind + 起 accept 线程，主线程调用不会阻塞。
+            io.github.shaonialife.carptocar.aap.AapLinkManager.connectTcpServer(port)
+        }
     }
 
     companion object {

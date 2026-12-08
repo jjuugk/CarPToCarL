@@ -13,6 +13,8 @@ import androidx.core.app.NotificationCompat
 import io.github.shaonialife.carptocar.EXTRA_CAR_APPROACH
 import io.github.shaonialife.carptocar.MainActivity
 import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.protocol.LinkProtocol
+import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.util.Bg
 import io.github.shaonialife.carptocar.util.DebugFileLog
 
@@ -67,6 +69,11 @@ object CarApproachWake {
         address: String?,
         source: Source,
     ) {
+        // 「靠近车机」是 CarPlay/iAP2 的发现链路；AA 由 AapLinkManager 自己管连接。
+        if (LinkRouter.current != LinkProtocol.CARPLAY) {
+            DebugFileLog.append(context, "APPROACH: 当前协议=${LinkRouter.current.prefKey}，跳过 CarPlay 靠近唤醒")
+            return
+        }
         val target = TargetDevicePrefs.get(context) ?: return
         // 真正有会话 ≠ 正在重试：`isSessionRunning()` 包含「蓝牙客户端线程在跑」，
         // 而那个线程会一路退避重试，拿它当「已有会话」会永久挡掉靠近唤醒。

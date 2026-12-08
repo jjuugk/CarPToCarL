@@ -98,6 +98,7 @@ import io.github.shaonialife.carptocar.protocol.Capability
 import io.github.shaonialife.carptocar.protocol.CarLifeModule
 import io.github.shaonialife.carptocar.protocol.CarPlayModule
 import io.github.shaonialife.carptocar.protocol.Delivery
+import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
 import io.github.shaonialife.carptocar.protocol.ProtocolEvent
@@ -558,8 +559,14 @@ object SessionController {
         // 「车机只认苹果设备」兼容模式（默认开，2026-11-08 起）：App 一起来就挂上
         // 占位 SDP 并常开监听——车机是在 discovery/配对阶段就把设备判成「不支持
         // Apple CarPlay」的，等用户点「启动连接」才注册已经晚了。
-        startBtCompatWatchdog()
-        if (BtCompatPrefs.enabled(context.applicationContext)) applyBtCompat(true)
+        // 蓝牙兼容监听是 CarPlay 发现层的一部分：选了 AA 就别再常驻占位 SDP/iAP2 监听，
+        // 否则手机面上「正在连接」其实是 CarPlay 的监听线程在转。
+        if (LinkRouter.current == LinkProtocol.CARPLAY) {
+            startBtCompatWatchdog()
+            if (BtCompatPrefs.enabled(context.applicationContext)) applyBtCompat(true)
+        } else {
+            appendLog("PROTOCOL: 当前为 AA，跳过 CarPlay 蓝牙兼容监听")
+        }
     }
 
     /** 媒体看门狗是否已启动（幂等）。 */
@@ -2833,7 +2840,8 @@ object SessionController {
         fromUser: Boolean = false,
     ) {
         val server = bluetoothServer ?: return
-        if (!enabled) {
+        // AA 协议下只允许关、不允许开——防止任何路径把 CarPlay 监听悄悄拉回来。
+        if (!enabled || LinkRouter.current != LinkProtocol.CARPLAY) {
             idleListening = false
             server.stopProbe()
             return
@@ -2871,6 +2879,7 @@ object SessionController {
                     return@Thread
                 }
                 val ctx = appContext ?: continue
+                if (LinkRouter.current != LinkProtocol.CARPLAY) continue
                 if (!BtCompatPrefs.enabled(ctx) || compatSuppressed) continue
                 // 连接流程/推流中由它们自己维护监听，这里不插手
                 if (sessionStarting || isStreaming()) continue
@@ -3498,6 +3507,15 @@ object SessionController {
      * 还在等车机下发信息 / 空转，用户一眼能判断「要不要点断开」。
      */
     fun notificationSummary(): String {
+        // AA 会话由 AapLinkManager 管；别再拿 CarPlay 的 phaseHint 冒充当前协议状态。
+        if (LinkRouter.current == LinkProtocol.AA) {
+            val aap = io.github.shaonialife.carptocar.aap.AapLinkManager
+            return when {
+                aap.isConnected() -> "Android Auto 已连接成功（点「断开」可停止）"
+                aap.isConnecting() -> "Android Auto 正在连接车机…"
+                else -> "Android Auto 协议——等待车机连入"
+            }
+        }
         val hint = phaseHint
         return when {
             videoSender?.isRunning == true -> "已连上车机，正在镜像手机画面（点「断开」可停止）"
@@ -3512,6 +3530,13 @@ object SessionController {
      * 幂等：已有会话时 BT 组件的 start() 自行短路，不会双开。
      */
     fun startConnection(context: Context) {
+        // 协议门闸：AA 下绝不启动 CarPlay/iAP2/AirPlay 链路。
+        // 只切 LinkRouter 不够——蓝牙兼容监听、自动拉起、通知栏都会汇到这里。
+        if (LinkRouter.current != LinkProtocol.CARPLAY) {
+            appendLog("SESSION: 当前协议=${LinkRouter.current.prefKey}，跳过 CarPlay 连接入口")
+            uiHintSink?.invoke("当前为 Android Auto 协议，已跳过 CarPlay 连接")
+            return
+        }
         connectCancelled = false
         // 新一轮 = 新的一致性审计：清空上一轮的问题清单，并把输出口接到本控制器的
         // appendLog（logcat + 文件 + 界面三路都走它，用户导出日志即带走整份清单）。

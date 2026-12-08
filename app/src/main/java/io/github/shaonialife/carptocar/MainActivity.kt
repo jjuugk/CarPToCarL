@@ -32,6 +32,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
+import io.github.shaonialife.carptocar.aap.AapLinkManager
 import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
@@ -67,6 +68,8 @@ import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.legal.DisclaimerDialog
 import io.github.shaonialife.carptocar.legal.DisclaimerPrefs
 import io.github.shaonialife.carptocar.legal.needsDisclaimerAtLaunch
+import io.github.shaonialife.carptocar.protocol.LinkProtocol
+import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.service.KeepAliveMediaOption
 import io.github.shaonialife.carptocar.session.ConnectionPreflight
 import io.github.shaonialife.carptocar.session.PermissionRepair
@@ -405,6 +408,21 @@ class MainActivity : AppCompatActivity() {
 
     /** 「取消连接」确认弹窗（防误触）：中止当前连接尝试并断开蓝牙/WiFi 链路。 */
     private fun promptCancelConnecting() {
+        if (LinkRouter.current == LinkProtocol.AA) {
+            DarkMessageDialog.show(
+                activity = this,
+                title = "取消连接？",
+                message = "将停止当前的 Android Auto 会话。",
+                actions =
+                    listOf(
+                        DarkMessageDialog.Action("继续连接") {},
+                        DarkMessageDialog.Action("取消连接", DarkMessageDialog.Emphasis.DANGER) {
+                            AapLinkManager.stop()
+                        },
+                    ),
+            )
+            return
+        }
         DarkMessageDialog.show(
             activity = this,
             title = "取消连接？",
@@ -460,12 +478,40 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!DisclaimerPrefs.hasAcceptedCurrent(this)) return
-        if (SessionController.isSessionRunning() || SessionController.sessionStarting) return
         if (heroState != HeroState.IDLE) return
 
         autoConnectRequested = false
+        if (LinkRouter.current == LinkProtocol.AA) {
+            // AA 不走 CarPlay 的「启动连接」：不查蓝牙 Mac、不拉 iAP2/AirPlay。
+            // DHU 验证台的 TCP 标志已经自己起 server 时也不要重复 connectDefault。
+            if (AapLinkManager.tcpServerPort() != null) {
+                log("AUTOCONNECT: AA TCP 验证台已在监听，跳过 connectDefault")
+                return
+            }
+            if (!AapLinkManager.isConnected() && !AapLinkManager.isConnecting()) {
+                log("AUTOCONNECT: 当前协议 AA，发起 Android Auto 连接")
+                startAaConnection()
+            }
+            return
+        }
+        if (SessionController.isSessionRunning() || SessionController.sessionStarting) return
         log("AUTOCONNECT: 打开 App 即自动发起连接（可在「连接准备」里关闭）")
         proceedToConnect { ensureBluetoothReady { startConnectionNow() } }
+    }
+
+    /** AA 连接入口：后台线程做 RFCOMM/WiFi/TLS，成功失败都只走 AA 自己的状态。 */
+    private fun startAaConnection(quietOnFailure: Boolean = false) {
+        Thread {
+            val ok = AapLinkManager.connectDefault()
+            runOnUiThread {
+                if (!ok && !quietOnFailure) {
+                    snack("已选 Android Auto，但未发现可达车机；请确认车机支持 AA 并已配对/接入 USB")
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "aa-connect"
+        }.start()
     }
 
     /**
@@ -685,6 +731,21 @@ class MainActivity : AppCompatActivity() {
      * 且投屏授权随保活服务停止而失效（下次要车机侧声音需重新授权）。
      */
     private fun promptDisconnect() {
+        if (LinkRouter.current == LinkProtocol.AA) {
+            DarkMessageDialog.show(
+                activity = this,
+                title = "断开连接？",
+                message = "将停止 Android Auto 会话，车机画面会立即中断。",
+                actions =
+                    listOf(
+                        DarkMessageDialog.Action("取消") {},
+                        DarkMessageDialog.Action("断开", DarkMessageDialog.Emphasis.DANGER) {
+                            AapLinkManager.stop()
+                        },
+                    ),
+            )
+            return
+        }
         DarkMessageDialog.show(
             activity = this,
             title = "断开连接？",
@@ -937,6 +998,11 @@ class MainActivity : AppCompatActivity() {
      */
     private fun startConnectionNow(allowDiscoverable: Boolean = false) {
         runOnUiThread {
+            // 协议门闸：即使从权限回调等旧路径进来，也不再启动 CarPlay 链路。
+            if (LinkRouter.current == LinkProtocol.AA) {
+                startAaConnection()
+                return@runOnUiThread
+            }
             // 通知权限（API 33+）：前台服务通知可见；拒绝也不影响保活。
             // **每个进程只问一次**——以前每点一次「启动连接」就问一遍，用户会以为
             // App 在反复索要权限（这个框同样带应用名）。拒绝后不再纠缠。
@@ -1280,9 +1346,13 @@ class MainActivity : AppCompatActivity() {
                 HeroState.CONNECTED -> promptDisconnect()
                 // 前置检查：蓝牙权限/开关 → 音频选择（Shizuku 已移除，不再有硬门禁）
                 HeroState.IDLE ->
-                    proceedToConnect {
-                        ensureBluetoothReady(allowDiscoverable = true) {
-                            startConnectionNow(allowDiscoverable = true)
+                    if (LinkRouter.current == LinkProtocol.AA) {
+                        startAaConnection()
+                    } else {
+                        proceedToConnect {
+                            ensureBluetoothReady(allowDiscoverable = true) {
+                                startConnectionNow(allowDiscoverable = true)
+                            }
                         }
                     }
                 // 连接中可取消：卡在错误网络/等待回连时用户主动脱身（弹窗防误触）
@@ -1793,6 +1863,8 @@ class MainActivity : AppCompatActivity() {
                 !CarLifeHijack.isEnabled(this) -> "CarLife 劫持已在设置里关闭 —— 不会有车机画面"
                 // 判定一律以「真实视频流」为准（用户明确要求）：帧真正写进车机通道才算在投，
                 // 不认 CarLife 进程/握手状态——否则会出现「显示已劫持、车机却在等视频」的误判。
+                LinkRouter.current == LinkProtocol.AA && LinkRouter.video.isRunning ->
+                    "车机画面来自 CarLife+（Android Auto 投屏中）"
                 SessionController.videoSender?.isVideoFlowing == true -> "车机画面来自 CarLife+（视频流正常）"
                 CarLifeHijack.isAttached -> "已接管 CarLife+，但暂无视频流送达车机"
                 CarLifeHijack.sourceActive -> "已劫持 CarLife+ 画面 —— 点「启动连接」推到车机"
@@ -1803,12 +1875,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun tickHero() {
+        // 首页状态必须跟当前协议走：AA 会话由 AapLinkManager 管，
+        // 再拿 CarPlay 的 sessionStarting 判「正在连接」就会出现「AA 已连、首页还在转」。
         val s =
-            when {
-                SessionController.videoSender?.isRunning == true -> HeroState.CONNECTED
-                SessionController.isSessionRunning() || SessionController.sessionStarting ->
-                    HeroState.CONNECTING
-                else -> HeroState.IDLE
+            if (LinkRouter.current == LinkProtocol.AA) {
+                when {
+                    AapLinkManager.isConnected() -> HeroState.CONNECTED
+                    AapLinkManager.isConnecting() -> HeroState.CONNECTING
+                    else -> HeroState.IDLE
+                }
+            } else {
+                when {
+                    SessionController.videoSender?.isRunning == true -> HeroState.CONNECTED
+                    SessionController.isSessionRunning() || SessionController.sessionStarting ->
+                        HeroState.CONNECTING
+                    else -> HeroState.IDLE
+                }
             }
         if (s != heroState) {
             if (s == HeroState.CONNECTED) connectedAt = SystemClock.elapsedRealtime()
@@ -1817,7 +1899,12 @@ class MainActivity : AppCompatActivity() {
         }
         // 连接中：副标题跟随阶段提示（英雄卡内即可见，不必划到底部看日志）
         if (s == HeroState.CONNECTING) {
-            heroSubline.text = SessionController.phaseHint ?: DEFAULT_CONNECTING_HINT
+            heroSubline.text =
+                if (LinkRouter.current == LinkProtocol.AA) {
+                    "Android Auto 握手 / 服务发现中…"
+                } else {
+                    SessionController.phaseHint ?: DEFAULT_CONNECTING_HINT
+                }
         }
         updateConnectedSubline()
         updateHeroStats()
@@ -1876,6 +1963,16 @@ class MainActivity : AppCompatActivity() {
      */
     private fun updateHeroStats() {
         if (heroState != HeroState.CONNECTED) return
+        if (LinkRouter.current == LinkProtocol.AA) {
+            val size = CarLifeHijack.actualStreamSize
+            heroStats.text =
+                if (size != null) {
+                    "Android Auto · ${size.first}×${size.second} · 画面推送中"
+                } else {
+                    "Android Auto · 画面推送中"
+                }
+            return
+        }
         val sent = SessionController.videoSender?.framesSentTotal ?: 0
         if (sent < lastSentFrames) lastSentFrames = sent
         val fps = sent - lastSentFrames
@@ -1905,6 +2002,17 @@ class MainActivity : AppCompatActivity() {
      */
     private fun updateDisplayResolutionNote() {
         val target = displayResolutionNote
+        if (LinkRouter.current == LinkProtocol.AA && AapLinkManager.isConnected()) {
+            val size = CarLifeHijack.actualStreamSize
+            val text =
+                if (size != null) {
+                    "Android Auto · CarLife 码流 ${size.first}×${size.second}"
+                } else {
+                    "Android Auto · 等待 CarLife 关键帧确认码流"
+                }
+            if (target.text != text) target.text = text
+            return
+        }
         val running = SessionController.videoSender?.isRunning == true
         val text =
             if (running && SessionController.activeCarWidth > 0) {
@@ -1988,7 +2096,8 @@ class MainActivity : AppCompatActivity() {
             when (s) {
                 HeroState.IDLE -> "未连接"
                 HeroState.CONNECTING -> "正在连接"
-                HeroState.CONNECTED -> "已连接"
+                HeroState.CONNECTED ->
+                    if (LinkRouter.current == LinkProtocol.AA) "连接成功" else "已连接"
             }
         heroProgress.visibility = if (s == HeroState.CONNECTING) View.VISIBLE else View.GONE
         heroStats.visibility = if (s == HeroState.CONNECTED) View.VISIBLE else View.GONE
@@ -2008,7 +2117,12 @@ class MainActivity : AppCompatActivity() {
                 audioTag.visibility = View.GONE
             }
             HeroState.CONNECTING -> {
-                heroSubline.text = SessionController.phaseHint ?: DEFAULT_CONNECTING_HINT
+                heroSubline.text =
+                    if (LinkRouter.current == LinkProtocol.AA) {
+                        "Android Auto 握手 / 服务发现中…"
+                    } else {
+                        SessionController.phaseHint ?: DEFAULT_CONNECTING_HINT
+                    }
                 styleCta(R.drawable.bg_cta_fill, R.color.m3_on_primary, R.drawable.ic_close, "取消连接")
                 audioTag.visibility = View.GONE
             }
@@ -2047,6 +2161,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateConnectedSubline() {
         if (heroState != HeroState.CONNECTED) return
+        if (LinkRouter.current == LinkProtocol.AA) {
+            val elapsed = SystemClock.elapsedRealtime() - connectedAt
+            heroSubline.text =
+                String.format(
+                    Locale.US,
+                    "Android Auto 已连接 · %02d:%02d · 画面推送中",
+                    elapsed / 60_000,
+                    elapsed % 60_000 / 1_000,
+                )
+            return
+        }
         val elapsed = SystemClock.elapsedRealtime() - connectedAt
         val mm = elapsed / 60_000
         val ss = elapsed % 60_000 / 1_000
@@ -2500,35 +2625,25 @@ class MainActivity : AppCompatActivity() {
             log("TIMING: 墙钟 NTP64 实验开关切到 ${if (checked) "开" else "关"}（下次连接起效）")
         }
         // 车机连接协议：CarPlay / AirPlay（默认）与 Android Auto（GPL 实验）。
-        // 只切 LinkRouter 的转发目标并落盘偏好；当前会话不受影响，下次连接按新协议装配。
+        // 切换即停掉另一条协议的链路并启动当前协议；不再让两套会话同时转。
         val aaSwitch = findViewById<SwitchCompat>(R.id.switchLinkProtocolAa)
-        aaSwitch.isChecked = io.github.shaonialife.carptocar.protocol.LinkRouter.current ==
-            io.github.shaonialife.carptocar.protocol.LinkProtocol.AA
+        aaSwitch.isChecked = LinkRouter.current == LinkProtocol.AA
         aaSwitch.setOnCheckedChangeListener { _, checked ->
-            val target = if (checked) {
-                io.github.shaonialife.carptocar.protocol.LinkProtocol.AA
-            } else {
-                io.github.shaonialife.carptocar.protocol.LinkProtocol.CARPLAY
-            }
-            io.github.shaonialife.carptocar.protocol.LinkRouter.select(target)
+            val target = if (checked) LinkProtocol.AA else LinkProtocol.CARPLAY
+            val changed = LinkRouter.select(target)
             if (checked) {
-                // AA 连接含阻塞的 RFCOMM/WiFi bootstrap/TLS，必须后台线程；
-                // 无可达车机时 connectDefault 返回 false 并打日志，不影响 UI。
-                Thread {
-                    val ok = io.github.shaonialife.carptocar.aap.AapLinkManager.connectDefault()
-                    runOnUiThread {
-                        snack(if (ok) {
-                            "已选 Android Auto 协议并连接车机（实验）"
-                        } else {
-                            "已选 Android Auto 协议（实验），但未发现可达车机；请确认车机支持 AA 并已配对/接入 USB"
-                        })
-                    }
-                }.apply { isDaemon = true; name = "aa-connect" }.start()
+                // 切到 AA：CarPlay 链路必须真正停掉，不能只改转发目标。
+                SessionController.disconnect(this)
+                startAaConnection(quietOnFailure = true)
+                snack("已切到 Android Auto 协议——等待车机连入")
             } else {
-                io.github.shaonialife.carptocar.aap.AapLinkManager.stop()
+                AapLinkManager.stop()
+                if (BtCompatPrefs.enabled(this)) {
+                    SessionController.applyBtCompat(true, fromUser = true)
+                }
                 snack("已回到 CarPlay / AirPlay 协议——下次连接生效")
             }
-            log("PROTOCOL: 连接协议切到 ${target.prefKey}")
+            log("PROTOCOL: 连接协议切到 ${target.prefKey} changed=$changed")
         }
         // 「立即重启一次」：不用下车按键也能验证这套动作通不通（同一段代码）。
         findViewById<TextView>(R.id.btnRestartAudio).setOnClickListener {
@@ -3622,6 +3737,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 验证台标志可能在 Application.onCreate 之后才写入（脚本/外部入口竞态），
+        // 每次回前台再消费一次；没标志时零副作用，已监听也不会重复 bind。
+        (application as? SenderApp)?.consumeStartAapTcpFlag()
         // 界面在前台 = 用户正看着：车机远离 30 秒后的收摊要让路（别把正在看的界面掐掉）
         AppUiPresence.markResumed()
         mainHandler.post(heroTick)

@@ -53,8 +53,20 @@ object AapLinkManager {
 
     @Volatile private var tcpServer: ServerSocket? = null
 
+    /** 会话是否在握手/等待车机连入——首页「正在连接」用它，不再借用 CarPlay 的 sessionStarting。 */
+    @Volatile private var connecting = false
+
+    /** 会话是否真正 RUNNING——首页「连接成功」只认这个，不被 CarPlay 状态带偏。 */
+    @Volatile private var runningSession = false
+
     /** 当前 TCP server 监听端口，未监听为 null（供调试入口/日志查询）。 */
     fun tcpServerPort(): Int? = tcpServer?.localPort
+
+    /** AA 是否正在建链（含 DHU TCP 等待连入）。 */
+    fun isConnecting(): Boolean = connecting && !runningSession
+
+    /** AA 会话是否已 RUNNING（连接成功的唯一判据）。 */
+    fun isConnected(): Boolean = runningSession && host != null
 
     /**
      * 落盘诊断：部分国产 ROM（如荣耀）会加密/吞掉第三方 App 的 logcat，
@@ -182,6 +194,8 @@ object AapLinkManager {
         this.identityProvider = identityProvider ?: defaultIdentityProvider()
         diag("connect identity=${this.identityProvider?.invoke()?.certificate?.subjectX500Principal?.name}")
         stopInternal()
+        connecting = true
+        runningSession = false
 
         val h =
             AapSessionHost(
@@ -194,6 +208,7 @@ object AapLinkManager {
             )
         host = h
         val started = h.start(this.identityProvider)
+        if (!started) connecting = false
         diag("connect h.start returned $started")
         return started
     }
@@ -217,6 +232,8 @@ object AapLinkManager {
         return try {
             val server = ServerSocket(port)
             tcpServer = server
+            connecting = true
+            runningSession = false
             diag("connectTcpServer listening on $port")
             Log.i(TAG, "connectTcpServer: listening on $port")
             // 单连接服务端：DHU 连一次即进入会话；accept 在子线程，收到后交给 connect()。
@@ -247,6 +264,7 @@ object AapLinkManager {
     fun stopTcpServer() {
         tcpServer?.let { runCatching { it.close() } }
         tcpServer = null
+        if (!runningSession) connecting = false
     }
 
     /** 停止 AA 会话并清空 sink 运行态。幂等。 */
@@ -257,12 +275,21 @@ object AapLinkManager {
     /** AA 会话是否存活（供 USB 入口替身判定协议是否可用）。 */
     fun isSessionLive(): Boolean = host != null
 
+    /** 会话自己报告关闭：清掉宿主引用，避免 USB 入口把死会话当成还活着。 */
+    private fun onHostClosed() {
+        host = null
+        connecting = false
+        runningSession = false
+    }
+
     /** 当前是否有连接层持有的 Transport（会话在跑即视为已绑定）。 */
     fun hasActiveTransport(): Boolean = host != null && transportFactory != null
 
     private fun stopInternal() {
         host?.stop("manager-stop")
         host = null
+        connecting = false
+        runningSession = false
         CarLifeHijack.detach()
         videoSink.stop()
         audioSink.stop()
@@ -327,6 +354,9 @@ object AapLinkManager {
         }
 
         override fun onRunning() {
+            // 首页只认这个时刻为「连接成功」——CarPlay 的 sessionStarting 与它无关。
+            connecting = false
+            runningSession = true
             diag("AA session RUNNING")
             Log.i(TAG, "AA session RUNNING")
         }
@@ -337,6 +367,7 @@ object AapLinkManager {
         ) {
             diag("AA session CLOSED reason=$reason error=${error?.javaClass?.simpleName}: ${error?.message}")
             Log.w(TAG, "AA session closed: $reason", error)
+            onHostClosed()
             touchMapper.reset()
             CarLifeHijack.detach()
             videoSink.detachBridge()
