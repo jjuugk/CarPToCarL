@@ -290,8 +290,14 @@ class BluetoothChannel(service: Service, private val phoneAddress: String?, priv
         // Announce the phone to the car. Some head units withhold the projected screen until they
         // know which phone is connected (they keep video focus "native"); this pairing request over
         // the Bluetooth service channel is how the official phone identifies itself. Only when we
-        // have a real phone Bluetooth address; Android hides it from apps on most devices.
-        phoneAddress?.let { requestPairing(it) }
+        // have a real phone Bluetooth address (the app's own setting; Android hides it from apps).
+        val address = phoneAddress
+        if (address == null) {
+            session.log.i("bluetooth: 本机地址未知 → 不发 PAIRING_REQUEST（车机走常规配对）")
+            return
+        }
+        session.log.i("bluetooth: PAIRING_REQUEST → ${canonicalAddress(address)}")
+        requestPairing(address)
     }
 
     /**

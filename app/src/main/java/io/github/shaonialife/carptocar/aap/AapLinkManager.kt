@@ -7,7 +7,6 @@ import aap_protobuf.service.media.shared.message.AudioConfigurationOuterClass.Au
 import aap_protobuf.service.media.sink.message.AudioStreamTypeOuterClass.AudioStreamType
 import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
 import aap_protobuf.service.navigationstatus.message.NavigationStatusOuterClass.NavigationStatus
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.hardware.usb.UsbManager
 import android.os.SystemClock
@@ -28,6 +27,7 @@ import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.protocol.ProtocolSinks
 import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
+import io.github.shaonialife.carptocar.util.DeviceIdentity
 import net.prototux.aare.aap.AapLog
 import net.prototux.aare.aap.AapSession
 import net.prototux.aare.aap.PhoneIdentity
@@ -271,15 +271,21 @@ object AapLinkManager {
     /**
      * 本机蓝牙地址（给 AA 的 bluetooth 通道声明「我是哪台手机」）。
      *
-     * Android 对普通应用基本都返回 `02:00:00:00:00:00`，那种情况返回 null——宁可让车机
-     * 走常规配对，也不要拿一个假地址去发 PAIRING_REQUEST。
+     * **与 CarPlay 链路同一个来源**（[DeviceIdentity]：手填优先 → 已解析缓存），
+     * 不读 `BluetoothAdapter.address`——Android 8+ 对普通应用一律返回
+     * `02:00:00:00:00:00`，拿它去发 PAIRING_REQUEST 等于向车机报一台不存在的手机。
+     *
+     * 地址为空时返回 null，[BluetoothChannel.onOpened] 就不发配对请求，让车机走
+     * 常规配对：宁可少发，也不要发假地址（VW Play 会把手机列成两台，通话走不过去）。
      */
     private fun phoneBluetoothAddress(): String? {
         val ctx = appContext ?: return null
-        val addr =
-            runCatching { ctx.getSystemService(BluetoothManager::class.java)?.adapter?.address }
-                .getOrNull()
-        return addr?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }
+        val override = DeviceIdentity.overrideBluetoothMac(ctx)
+        val mac =
+            override
+                ?: DeviceIdentity.cachedBluetoothMac()?.takeIf { it != DeviceIdentity.PLACEHOLDER_MAC }
+        diag("AA bluetooth address=${mac ?: "未填写"}（${if (override != null) "手填" else "缓存"}）")
+        return mac
     }
 
     /** 共享日志适配器（AARE 的 AapLog → Android Log）。 */
