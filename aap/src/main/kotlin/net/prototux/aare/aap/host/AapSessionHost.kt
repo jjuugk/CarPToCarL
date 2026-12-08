@@ -56,6 +56,11 @@ class AapSessionHost(
     interface Listener {
         /** 视频通道就绪（服务发现后）。宿主可在此刻 seedCsd / 开始推帧。 */
         fun onVideoReady(channel: VideoChannel, config: VideoConfiguration)
+        /**
+         * 仪表盘视频通道就绪（`display_type = CLUSTER`）。不实现就没人推帧，车机仪表是黑的，
+         * 但主屏完全不受影响——所以这是可选的。
+         */
+        fun onClusterVideoReady(channel: VideoChannel, config: VideoConfiguration) {}
         /** 视频焦点变化：false 时宿主应停止推帧，true 时补发关键帧。 */
         fun onVideoFocus(projected: Boolean) {}
         /** 车机要求关键帧（拥塞恢复）。 */
@@ -83,6 +88,16 @@ class AapSessionHost(
     @Volatile var transport: Transport? = null
         private set
     @Volatile var video: VideoChannel? = null
+        private set
+    /**
+     * 仪表盘视频通道（`display_type = CLUSTER`），车机声明了富仪表屏才有。
+     *
+     * 与 [video] **必须分开存**：真车会同时列「主屏」和「仪表」两个 MediaSink，
+     * 以前共用一个字段，后声明的会把先声明的顶掉，主屏 START 时拿到的却是仪表通道。
+     * 宿主不实现 [Listener.onClusterVideoReady] 时通道照样打开、帧没人推——车机侧
+     * 仪表就是黑的，但主屏不受影响。
+     */
+    @Volatile var clusterVideo: VideoChannel? = null
         private set
     /** 输入通道：车机声明的触摸域（touchScreen 宽高）与按键绑定都在这里。 */
     @Volatile var input: InputChannel? = null
@@ -167,6 +182,7 @@ class AapSessionHost(
         session = null
         transport = null
         video = null
+        clusterVideo = null
         input = null
         playback = null
         navStatus = null
@@ -180,8 +196,33 @@ class AapSessionHost(
         override fun onServiceDiscovery(session: AapSession, response: ServiceDiscoveryResponse): List<ServiceChannel> =
             response.channelsList.mapNotNull { s: Service ->
                 when {
+                    // 车机可以同时列主屏与仪表两个视频 sink，按 display_type 分流。
+                    // 0 = MAIN（缺省值），1 = CLUSTER，2 = AUXILIARY（暂不接）。
                     s.hasMediaSinkService() && s.mediaSinkService.videoConfigsCount > 0 ->
-                        VideoChannel(s, VideoListener()).also { video = it }
+                        when (s.mediaSinkService.displayType.number) {
+                            1 ->
+                                if (clusterVideo == null) {
+                                    val l = VideoListener(cluster = true)
+                                    VideoChannel(s, l).also {
+                                        l.channel = it
+                                        clusterVideo = it
+                                        log.i("video sink #${s.id}: CLUSTER ${s.mediaSinkService.videoConfigsCount} 档")
+                                    }
+                                } else {
+                                    null
+                                }
+                            0 ->
+                                if (video == null) {
+                                    val l = VideoListener(cluster = false)
+                                    VideoChannel(s, l).also {
+                                        l.channel = it
+                                        video = it
+                                    }
+                                } else {
+                                    null
+                                }
+                            else -> null
+                        }
                     s.hasMediaSinkService() -> AudioChannel(s, AudioListener()).also { audio += it }
                     s.hasMediaSourceService() -> MicrophoneChannel(s, object : MicrophoneChannel.Listener {
                         override fun onMicData(data: ByteArray, offset: Int, length: Int, timestampUs: Long) = Unit
@@ -219,6 +260,7 @@ class AapSessionHost(
         override fun onClosed(session: AapSession, reason: String, error: Throwable?) {
             started.set(false)
             video = null
+            clusterVideo = null
             input = null
             playback = null
             navStatus = null
@@ -230,12 +272,40 @@ class AapSessionHost(
         }
     }
 
-    private inner class VideoListener : VideoChannel.Listener {
-        override fun chooseConfiguration(configs: List<VideoConfiguration>, preferred: List<Int>): Int =
-            listener.chooseVideoConfiguration(configs, preferred)
-        override fun onVideoStart(index: Int, config: VideoConfiguration) = listener.onVideoReady(requireNotNull(video), config)
-        override fun onVideoFocus(projected: Boolean) = listener.onVideoFocus(projected)
-        override fun onKeyFrameNeeded() = listener.onKeyFrameNeeded()
+    private inner class VideoListener(
+        /** true = 这条属于仪表盘（display_type CLUSTER），焦点/关键帧不转给主屏宿主。 */
+        private val cluster: Boolean,
+    ) : VideoChannel.Listener {
+        /**
+         * 本 listener 所属的通道。`VideoChannel` 构造时要 listener，listener 又要回传通道，
+         * 所以先建 listener 再回填——两者在同一个 `also` 里配对，不存在半初始化状态。
+         */
+        lateinit var channel: VideoChannel
+
+        override fun chooseConfiguration(
+            configs: List<VideoConfiguration>,
+            preferred: List<Int>,
+        ): Int =
+            // 仪表的档位由它自己挑（通常只有一档、且是小屏），不能复用主屏那套偏好，
+            // 否则 START 回给车机的下标可能指向主屏想要的档位。
+            if (cluster) {
+                preferred.firstOrNull()?.takeIf { it in configs.indices } ?: 0
+            } else {
+                listener.chooseVideoConfiguration(configs, preferred)
+            }
+
+        override fun onVideoStart(
+            index: Int,
+            config: VideoConfiguration,
+        ) = if (cluster) listener.onClusterVideoReady(channel, config) else listener.onVideoReady(channel, config)
+
+        override fun onVideoFocus(projected: Boolean) {
+            if (!cluster) listener.onVideoFocus(projected)
+        }
+
+        override fun onKeyFrameNeeded() {
+            if (!cluster) listener.onKeyFrameNeeded()
+        }
     }
 
     private inner class AudioListener : AudioChannel.Listener {

@@ -682,6 +682,23 @@ object AapLinkManager {
             videoSink.requestKeyFrame()
         }
 
+        /**
+         * 车机声明了富仪表屏（`display_type = CLUSTER`）——这是**第二条视频流**，
+         * 和主屏互不影响（见 [AapSessionHost.clusterVideo]）。
+         *
+         * 我们目前只推主屏画面，所以这里只留一条诊断：真车一插就能确认车机到底有没有
+         * 仪表视频能力，不必再靠猜。接上推帧需要单独渲染一屏（导航转向卡 / 正在播放），
+         * 那是下一步的事。
+         */
+        override fun onClusterVideoReady(
+            channel: VideoChannel,
+            config: VideoConfiguration,
+        ) {
+            val line = "AA cluster video ready ch=${channel.id} ${AapVideoConfig.describe(config)}（暂不推帧）"
+            Log.i(TAG, line)
+            diag(line)
+        }
+
         override fun onAudioReady(
             channel: net.prototux.aare.aap.channels.AudioChannel,
             config: AudioConfiguration,
