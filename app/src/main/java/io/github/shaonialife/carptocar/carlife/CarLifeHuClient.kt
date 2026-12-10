@@ -85,6 +85,13 @@ class CarLifeHuClient(
     /** 收到媒体播放进度（0x10036，ms，约每秒一条）。 */
     private val onMediaProgress: (progressMs: Int) -> Unit = {},
     /**
+     * 收到 8.9.1 随进度下发的逐行歌词（`0x10036` 的 protobuf field 2 `mediaLyric`）。
+     *
+     * 老版本（8.6.8/8.8.5）没有这一项，整个回调不会被调用。上层把它合成一条
+     * `CarLifeMediaInfo` 歌词行，走与 0x10035 歌词完全相同的管线（见 CarLifeHijack）。
+     */
+    private val onMediaLyric: (lyric: String) -> Unit = {},
+    /**
      * 收到手机端导航诱导信息（0x10030 / `CarlifeNaviNextTurnInfo`）。
      *
      * 导航开始/结束/每条诱导都会走这里。解析函数自己吞异常，畸形包不会拆链。
@@ -296,6 +303,9 @@ class CarLifeHuClient(
      * 把真正要看的那几行挤没。这两类信息对定位问题价值很低，限流后每周转一圈即可。
      */
     private val progressLog = LogThrottle(10_000L)
+
+    /** 0x10036 歌词行的提示限频：歌词正常每秒一行，不挡会刷屏。 */
+    private val lyricProgressLog = LogThrottle(10_000L)
     private val emptyMediaLog = LogThrottle(5_000L)
     /** 导航诱导每秒多拍，日志限流 10 秒一行；回调本身不受限流影响。 */
     private val naviLog = LogThrottle(10_000L)
@@ -1239,17 +1249,27 @@ class CarLifeHuClient(
                 // 旧实现按裸 u32 直读，把 protobuf tag 0x08 当最高位 → 实车日志读到
                 // 1.4～1.5 亿 ms（≈40 小时）；按 varint 解回来是逐拍 +10 秒的正常进度。
                 // 限流 10 秒只管日志；进度本身每条都要交给上层（每秒补推 0x5001）。
-                val progress = CarLifeProtocol.parseMediaProgress(payload)
-                if (progress == null) {
+                val detail = CarLifeProtocol.parseMediaProgressDetail(payload)
+                if (detail.progressMs == null) {
                     if (progressLog.allow("media-progress")) {
                         val head = payload.take(8).joinToString(" ") { "%02x".format(it) }
                         log("CARLIFE: 媒体进度解析失败 head=$head（同类提示 10 秒最多一行）")
                     }
                 } else {
-                    onMediaProgress(progress)
+                    onMediaProgress(detail.progressMs)
                     if (progressLog.allow("media-progress")) {
-                        log("CARLIFE: 媒体进度 ${progress}ms（同类提示 10 秒最多一行）")
+                        log("CARLIFE: 媒体进度 ${detail.progressMs}ms（同类提示 10 秒最多一行）")
                     }
+                }
+                // 8.9.1 把逐行歌词塞进了这条报文的 field 2；老版本没有这一项。
+                // 只有通道开关拨到 8.9.1 才读这一项——老通道下 0x10036 里即便有
+                // 杂散字节也不解析成歌词，行为与上游原版逐字节一致（歌词仍走 0x10035）。
+                // 日志限频与进度共用：歌词每 1 秒来一行，不设闸会刷屏。
+                if (CarLifeLyricChannelOption.enabled891 && detail.lyric != null) {
+                    if (lyricProgressLog.allow("media-lyric-progress")) {
+                        log("CARLIFE: 收到 0x10036 歌词行「${detail.lyric}」（8.9.1 新通道）")
+                    }
+                    onMediaLyric(detail.lyric)
                 }
             }
 

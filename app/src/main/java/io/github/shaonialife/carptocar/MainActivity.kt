@@ -53,6 +53,7 @@ import io.github.shaonialife.carptocar.bt.DiscoverableOption
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
@@ -104,6 +105,7 @@ class MainActivity : AppCompatActivity() {
         const val KEY_DISCLAIMER_DEADLINE = "disclaimer_deadline"
         const val SAMSUNG_CARLINK_PACKAGE = "com.samsung.android.carlink"
         const val SAMSUNG_CARLINK_SETTINGS = "carlink://com.samsung.carlink/setting"
+        const val KEY_STEERING_PHONE_PERMISSION_REQUESTED = "steering_phone_permission_requested"
 
         /** 本机蓝牙地址未填写：英雄卡副标题与输入框下方提示共用同一句。 */
         const val HINT_MAC_MISSING = "本机蓝牙地址未填写 —— 请先在下方填写并保存"
@@ -245,7 +247,7 @@ class MainActivity : AppCompatActivity() {
         }
 
     /**
-     * 连接车机的运行时权限，**一次性打包申请**。
+     * 连接时的运行时权限，一次性打包申请。电话权限只用于车机接听和挂断。
      *
      * 系统对同一权限组（Android 13+ 的「附近的设备」组）只显示一个授权框，
      * 所以把 `BLUETOOTH_CONNECT` 与 `NEARBY_WIFI_DEVICES` 放进同一次请求里，
@@ -257,7 +259,10 @@ class MainActivity : AppCompatActivity() {
                 "权限申请结果: " +
                     result.entries.joinToString { "${it.key.substringAfterLast('.')}=${it.value}" },
             )
-            val missing = result.filterValues { !it }.keys
+            val missing =
+                result.filter { (permission, granted) ->
+                    !granted && permission != Manifest.permission.ANSWER_PHONE_CALLS
+                }.keys
             when {
                 missing.isNotEmpty() -> {
                     connectionPermissionDenied.set(true)
@@ -576,21 +581,30 @@ class MainActivity : AppCompatActivity() {
         // 只读，不影响下面的引导逻辑。
         ConnectionPreflight.log(this) { line -> log(line) }
         val missing = requiredConnectionPermissions()
-        if (missing.isNotEmpty()) {
-            if (connectionPermissionDenied.get()) {
-                log(
-                    "权限: 仍缺 " +
-                        missing.joinToString { it.substringAfterLast('.') } +
-                        "——本次不再弹系统授权框（重复弹没有用，只能去设置里给）",
-                )
-                promptConnectionPermissionDenied(missing)
-                return
+        if (missing.isNotEmpty() && connectionPermissionDenied.get()) {
+            log(
+                "权限: 仍缺 " +
+                    missing.joinToString { it.substringAfterLast('.') } +
+                    "——本次不再弹系统授权框（重复弹没有用，只能去设置里给）",
+            )
+            promptConnectionPermissionDenied(missing)
+            return
+        }
+        val preferences = getSharedPreferences("settings", Context.MODE_PRIVATE)
+        val requestPhonePermission =
+            !isGranted(Manifest.permission.ANSWER_PHONE_CALLS) &&
+                !preferences.getBoolean(KEY_STEERING_PHONE_PERMISSION_REQUESTED, false)
+        val permissions = if (requestPhonePermission) missing + Manifest.permission.ANSWER_PHONE_CALLS else missing
+        if (permissions.isNotEmpty()) {
+            if (requestPhonePermission) {
+                // 自动申请一次，之后由用户在设置页主动补授权。
+                preferences.edit().putBoolean(KEY_STEERING_PHONE_PERMISSION_REQUESTED, true).apply()
             }
             // 记住这次连接是手动还是自动发起：权限授权后续跑时必须沿用，不能一律当手动，
             // 否则自动拉起可能在用户不在场时请求蓝牙可发现（系统授权框）。
             pendingStartAllowDiscoverable = allowDiscoverable
             pendingStartAfterPermission.set(true)
-            connectionPermissionLauncher.launch(missing.toTypedArray())
+            connectionPermissionLauncher.launch(permissions.toTypedArray())
             return
         }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && !locationServiceEnabled()) {
@@ -2308,6 +2322,27 @@ class MainActivity : AppCompatActivity() {
             log("AUDIO: 队列治理开关切到 ${AudioQueueOption.label}（下次连接起效）")
         }
 
+        // CarLife 歌词通道（默认关 = 8.6.8 老通道；开 = 8.9.1 新通道）。
+        // 两个版本的歌词走不同报文，拨错就是「歌词消失」或「推送风暴打死车机」，
+        // 所以交给用户按手机上的 CarLife 版本明确选择。
+        val lyricChannelRow = findViewById<android.view.View>(R.id.rowCarLifeLyricChannel)
+        val lyricChannelSwitch = findViewById<SwitchCompat>(R.id.switchCarLifeLyricChannel)
+        val lyricChannelNote = findViewById<TextView>(R.id.carLifeLyricChannelNote)
+
+        fun refreshLyricChannel() {
+            lyricChannelSwitch.isChecked = CarLifeLyricChannelOption.enabled891
+            lyricChannelNote.text = CarLifeLyricChannelOption.note
+        }
+
+        refreshLyricChannel()
+        lyricChannelRow.setOnClickListener {
+            val next = !CarLifeLyricChannelOption.enabled891
+            CarLifeLyricChannelOption.save(ctx, next)
+            refreshLyricChannel()
+            snack("CarLife 歌词通道：${CarLifeLyricChannelOption.label}（下次连接起效）")
+            log("CARLIFE: 歌词通道切到 ${CarLifeLyricChannelOption.label}（下次连接起效）")
+        }
+
         // 三项连接实验（都默认关，都"下次连接起效"）：接线方式与上面一致——
         // 开关对象持有进程内当前值，点击立刻落盘并刷新文案。
         val videoReadyRow = findViewById<android.view.View>(R.id.rowVideoReadyGate)
@@ -2396,6 +2431,14 @@ class MainActivity : AppCompatActivity() {
             refreshAudioFirst()
             snack("音频优先（只发一次 RECORD）：${AudioFirstOption.label}（下次连接起效）")
             log("STREAM: 音频优先开关切到 ${AudioFirstOption.label}（下次连接起效）")
+        }
+
+        findViewById<View>(R.id.rowSteeringPhonePermission).setOnClickListener {
+            if (isGranted(Manifest.permission.ANSWER_PHONE_CALLS)) {
+                snack("车机电话按键权限已授权")
+            } else {
+                permissionLauncher.launch(Manifest.permission.ANSWER_PHONE_CALLS)
+            }
         }
 
         // 旋钮走 CarLife 原生硬键（2026-12-02 起默认开启，映射方向键 0x15/0x16）。

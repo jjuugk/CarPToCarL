@@ -17,6 +17,7 @@ import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.CarApproachWake
 import io.github.shaonialife.carptocar.bt.CarCompanionWake
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
+import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.carlife.VoiceKeyGesture
 import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
 import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
@@ -57,6 +58,8 @@ class SenderApp : Application() {
         // 旋钮原生硬键（2026-12-02 起默认开启，左旋 0x15 / 右旋 0x16 / 按下 0x14）：
         // 会话收帧线程每格会读，启动时载入一次。漏了这行会让偏好重启后丢失、开关形同虚设。
         KnobHardKeyOption.load(this)
+        // CarLife 歌词通道（默认关 = 8.6.8 老通道；开 = 8.9.1 新通道）：建会话时读一次
+        CarLifeLyricChannelOption.load(this)
         // 音频兼容实验（默认关，对所有车型生效）：拨档下次连接起效
         AudioCompatExperiment.load(this)
         // 音频队列治理（默认关，音频卡顿时可开启尝试）：建音频流时读一次

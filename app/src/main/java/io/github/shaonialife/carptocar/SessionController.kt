@@ -37,6 +37,7 @@ import io.github.shaonialife.carptocar.bt.Iap2BluetoothServer
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarGpsFix
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.carlife.CarLifeMediaInfo
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol
 import io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide
@@ -67,6 +68,8 @@ import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.input.KnobReports
 import io.github.shaonialife.carptocar.input.KnobRouter
 import io.github.shaonialife.carptocar.input.MediaKeyRoute
+import io.github.shaonialife.carptocar.input.SteeringPhoneButtons
+import io.github.shaonialife.carptocar.input.SteeringTouchPad
 import io.github.shaonialife.carptocar.input.TouchReports
 import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
@@ -1004,13 +1007,29 @@ object SessionController {
      * 去重保护：部分播放器（荣耀音乐等）会把「逐行歌词」写进 MediaSession title，
      * 导致每秒多次内容变化、且同一行会因多触发源（1s 轮询 + 会话回调 + metadata 回调）
      * 重复 publish。这里按 title+artist 去重，只在真正切歌/切歌词行时推一次。
+     *
+     * **歌词顶替 title 时，去重键必须取 [CarPlayNowPlaying.LyricTrack] 里的真实歌名**，
+     * 不能用顶替后的 `np.title`。iAP2 没有歌词字段，歌词只能借 title 出场，于是
+     * `np.title` 每行歌词都在变；拿它当键会让下面「歌名没变、只有歌词推进」的分支
+     * 永远不成立，每行歌词都走三链路全量推送。宝马 G38 2026-12-02 实车日志就是
+     * 这样一秒刷 3 帧全量 0x5001（WiFi + 蓝牙两条），把车机信息打死。符合上游
+     * 《无线 CarPlay 专辑封面全链路设计规范》3.4 节：完整曲目更新只用于切歌、
+     * 暂停/播放切换、首次订阅，逐行歌词属于「歌名未变」的歌词推进。
      */
     private fun pushNowPlayingAll() {
-        // 这里只要去重键（title|artist），不声明封面编号：真正的 0x5001 由各链路
+        // 这里只要去重键，不声明封面编号：真正的 0x5001 由各链路
         // 各自的 provider 构造（隧道带封面、蓝牙不带），这里先编码一遍纯属浪费。
         val np = buildNowPlaying(includeArtwork = false) ?: return
-        val key = "${np.title}|${np.artist}"
         val lyric = np.lyricTrack?.line
+        // 去重键修复只在 8.9.1 新通道启用。老通道（开关关）保持上游原版的
+        // title|artist 键，逐字节不变——8.6.8 的歌词来自 0x10035，其 title 本就
+        // 是真实歌名，不需要这层修复。
+        val key =
+            if (CarLifeLyricChannelOption.enabled891) {
+                nowPlayingDedupeKey(np)
+            } else {
+                "${np.title}|${np.artist}"
+            }
         val previous = lastPushedNowPlaying.getAndSet(key to lyric)
         if (previous != null && key == previous.first) {
             // 歌名没变、只有歌词推进到下一句：只补 WiFi 隧道那条。
@@ -1783,7 +1802,7 @@ object SessionController {
         )
 
     /**
-     * 旋钮动作 → CarLife 原生硬键 0x68008。仅当 [KnobHardKeyOption.enabled] 时调用。
+     * 旋钮与独立返回键 → CarLife 原生硬键 0x68008。
      *
      * 反编译实证的键码：6=顺时针 / 7=逆时针 / 20=按下确认 / 14=返回。
      * 前两项在 CarLife+ 内部有 `MultiScreenManager.isRemoteAlive()` 前置门——
@@ -7579,6 +7598,11 @@ object SessionController {
                                         ?: EndpointHosts.candidates(client.currentEndpoint.ipAddresses).firstOrNull()
                             }
                             val pendingScreenRequestFromCarUi = AtomicBoolean(false)
+                            val steeringPads = setup.hidDescriptors.filterValues { SteeringTouchPad.supports(it) }
+                                .mapValues { SteeringTouchPad() }
+                            val steeringPhones = setup.hidDescriptors.filterValues { SteeringPhoneButtons.supports(it) }
+                                .mapValues { SteeringPhoneButtons() }
+                            val heldBackKeys = mutableSetOf<String>()
                             val eventChannelOk =
                                 client.connectEventChannel(sessionKey, setup) { command ->
                                     if (!ownsAttempt(attempt) || currentClient !== client) return@connectEventChannel
@@ -7609,6 +7633,28 @@ object SessionController {
                                                     "（报告 ${report?.size ?: 0}B）",
                                             )
                                         }
+                                        val steeringPad = steeringPads[uuidKey]
+                                        val steeringPhone = steeringPhones[uuidKey]
+                                        if (report != null && steeringPad != null) {
+                                            steeringPad.onReport(report)?.let { direction ->
+                                                appendLog("EVENT: 方向盘触控板 uuid=$uuidKey → ${direction.name}")
+                                                KnobRouter.onSwipe(direction)
+                                            }
+                                            return@connectEventChannel
+                                        }
+                                        if (report != null && steeringPhone != null) {
+                                            steeringPhone.onReport(report)?.let { action ->
+                                                appendLog("EVENT: 车机电话键 uuid=$uuidKey → ${action.name}")
+                                                appContext?.let { app ->
+                                                    app.mainExecutor.execute {
+                                                        if (ownsAttempt(attempt) && currentClient === client) {
+                                                            SteeringPhoneButtons.dispatch(app, action, ::appendLog)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            return@connectEventChannel
+                                        }
                                         // 车机媒体键（Consumer Control）走 hidSendReport 通路，
                                         // 判定**以设备描述符为准**（不按 uuid、不按车机型号写死）：
                                         // 描述符声明了 Consumer 页(0x0C)的设备才当媒体键，报告字节是
@@ -7624,6 +7670,17 @@ object SessionController {
                                         // Wheel，所以这个判据不会误伤——与 ConsumerKeys 一样按描述符
                                         // 判定，不按型号或 uuid 写死（见 KnobReports 的 KDoc）。
                                         val knobLayout = descriptor?.let(KnobReports::parseLayout)
+                                        val consumerUsages =
+                                            if (keyMap != null && report != null) keyMap.usagesFor(report) else emptyList()
+                                        val backPressed = knobLayout == null && ConsumerKeys.AC_BACK in consumerUsages
+                                        if (backPressed) {
+                                            if (heldBackKeys.add(uuidKey)) {
+                                                appendLog("EVENT: 车机返回键 uuid=$uuidKey → CarLife")
+                                                dispatchKnobHardKey(CarLifeProtocol.HardKey.KNOB_BACK)
+                                            }
+                                        } else {
+                                            heldBackKeys.remove(uuidKey)
+                                        }
                                         val rawValue =
                                             report
                                                 ?.takeIf { it.isNotEmpty() }
@@ -7639,7 +7696,7 @@ object SessionController {
                                                 // `09 b5 09 b6 09 b0 … 81 02` → 按下一首报 0x01、
                                                 // 上一首报 0x02、播放报 0x04。1.2.52 之前这三个值全被
                                                 // 判成「未知(0x01)」丢掉，表现就是方向盘切歌完全没反应。
-                                                descriptor != null -> keyMap?.usagesFor(report ?: ByteArray(0))?.firstOrNull()
+                                                descriptor != null -> consumerUsages.firstOrNull { !backPressed || it != ConsumerKeys.AC_BACK }
                                                 // 描述符缺失（未知车机）：保守回退——仅 1 字节报告，
                                                 // 值当 Usage ID 直读
                                                 report != null && report.size == 1 -> rawValue?.takeIf { it != 0 }
@@ -7744,7 +7801,7 @@ object SessionController {
                                             // usage 不在描述符里（语音键 0xCF 常是这种）。以前全静默，
                                             // 表现是「按了语音键日志一个字都没有」，分不清谁的问题。
                                             val unmapped = rawValue ?: 0
-                                            if (unmapped != 0 && consumerUnknownCount < UNKNOWN_CONSUMER_LOG_LIMIT) {
+                                            if (!backPressed && unmapped != 0 && consumerUnknownCount < UNKNOWN_CONSUMER_LOG_LIMIT) {
                                                 consumerUnknownCount += 1
                                                 appendLog(
                                                     "EVENT: HID 报告 uuid=$uuid 值=0x%02x 映射不到 usage"
@@ -8828,3 +8885,18 @@ internal fun pairingFallback(
     val usePlainSession = !pairingForbidden && (pairingUnsupported || attemptedPairing)
     return PairingFallback(useBtRetireHack = useBtRetireHack, usePlainSession = usePlainSession)
 }
+
+/**
+ * `pushNowPlayingAll` 的内容身份键（纯函数，逐行歌词不换键）。
+ *
+ * iAP2 没有歌词字段，歌词靠顶替 title 出场，所以 [CarPlayNowPlaying.title] 每行都在变。
+ * 但只要这条信息带着**已校验**的 [CarPlayNowPlaying.lyricTrack]，真实曲目身份就在
+ * `lyricTrack.title/artist` 里——拿它当键，逐行歌词就会命中「歌名没变、仅歌词推进」
+ * 的轻量分支；拿 `np.title` 当键则每行都被当成换歌，走 WiFi + 两条蓝牙的全量推送，
+ * 一秒数帧把宝马 G38 车机的媒体信息打死（2026-12-02 实车日志实证）。
+ *
+ * 没有歌词行时保持老键 `title|artist`，老路径逐字节不变。
+ */
+internal fun nowPlayingDedupeKey(np: CarPlayNowPlaying): String =
+    np.lyricTrack?.let { "${it.title}|${it.artist}" }
+        ?: "${np.title}|${np.artist}"

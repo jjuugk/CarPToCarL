@@ -83,15 +83,15 @@ android {
             signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
         }
         debug {
-            // 沿用上游 R8 裁剪，使用独立包名与已安装的 test8 并存。
+            // 沿用上游 R8 裁剪，使用独立包名与已安装的 test9 并存。
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            applicationIdSuffix = ".samsungtest9"
-            versionNameSuffix = "-samsung-test9"
+            applicationIdSuffix = ".samsungtest10"
+            versionNameSuffix = "-samsung-test10"
             resValue("string", "app_name", "CarPToCarL Samsung Dev")
         }
     }
