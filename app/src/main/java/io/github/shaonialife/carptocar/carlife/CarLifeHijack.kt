@@ -637,6 +637,15 @@ object CarLifeHijack {
     var framesDelivered: Long = 0
         private set
 
+    /**
+     * 引擎累计产出的画面帧数（[frameSeq]，每收到一帧 +1）。
+     *
+     * 与 [framesDelivered] 的关键区别：**不需要连上车机就会增长**——prewarm 守候 7240
+     * 后，只要手机上的 CarLife/荣耀车联开始推流，这里就涨。供「等引擎出画面再连接」
+     * 功能在连车机之前判断引擎是否已就绪。
+     */
+    fun receivedFrameCount(): Long = frameSeq
+
     private var firstDeliverLogged = false
     private var deliverWindowStart = 0L
     private var deliverWindowFrames = 0
