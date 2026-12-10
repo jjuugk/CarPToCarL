@@ -61,6 +61,7 @@ import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.input.KnobRouter
 import io.github.shaonialife.carptocar.input.TouchRouter
 import io.github.shaonialife.carptocar.launcher.settings.AutoConnectPrefs
+import io.github.shaonialife.carptocar.launcher.settings.LaunchDelayPrefs
 import io.github.shaonialife.carptocar.launcher.settings.DevModePrefs
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.legal.DisclaimerDialog
@@ -103,6 +104,15 @@ class MainActivity : AppCompatActivity() {
         const val DEFAULT_CONNECTING_HINT = "蓝牙 iAP2 握手 → 加入车机热点 → 建立 CarPlay 会话"
         const val KEY_DISCLAIMER_DEADLINE = "disclaimer_deadline"
         const val KEY_STEERING_PHONE_PERMISSION_REQUESTED = "steering_phone_permission_requested"
+
+        /** 等帧连接：轮询间隔 3 秒。 */
+        const val FRAME_WAIT_INTERVAL_MS = 3_000L
+
+        /** 新增帧超过该阈值才认为引擎已在产画面（20fps 下约半秒的量）。 */
+        const val FRAME_WAIT_THRESHOLD = 10L
+
+        /** 兜底：等 60 秒引擎仍不出帧，就降级为直接连接（不让靠近自动启动失效）。 */
+        const val FRAME_WAIT_FALLBACK_MS = 60_000L
 
         /** 本机蓝牙地址未填写：英雄卡副标题与输入框下方提示共用同一句。 */
         const val HINT_MAC_MISSING = "本机蓝牙地址未填写 —— 请先在下方填写并保存"
@@ -193,6 +203,9 @@ class MainActivity : AppCompatActivity() {
      * 英雄卡空闲）才真正发起。旋转/重建不会置位——[maybeAutoConnect] 全程幂等。
      */
     private var autoConnectRequested = false
+
+    /** 「等引擎出帧再连接」的轮询任务引用，便于去重（多个触发点只保留一个轮询）。 */
+    private var frameWaitRunnable: Runnable? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val heroTick: Runnable =
@@ -439,6 +452,89 @@ class MainActivity : AppCompatActivity() {
             },
             SILENT_EXIT_DELAY_MILLIS,
         )
+    }
+
+    /**
+     * 统一的「等引擎出画面后再发起自动连接」调度入口。
+     *
+     * 所有自动连接触发点（冷启动 / 免责声明接受 / 靠近拉起 / onNewIntent）都走这里。
+     *
+     * 打开「等引擎出画面再连接」开关后，不再按固定秒数盲等，而是：
+     *   每 3 秒读取引擎累计帧数（[CarLifeHijack.receivedFrameCount]），
+     *   与等待开始时的基线比较，新增帧 > 10 才真正连接车机；否则继续等 3 秒。
+     * 帧来自 CarLifeHijack 的 prewarm 守候 7240，连车机前就会增长——
+     * 只有确认引擎在持续产帧才连，从根上避免"连上了却零帧黑屏"。
+     *
+     * 关闭开关时行为与老版本逐字节一致：只按各入口原本的短延时 [baseDelayMs] 发起。
+     *
+     * 兜底 [FRAME_WAIT_FALLBACK_MS]：若引擎一直不出帧（用户没开 CarLife），等够 60 秒后
+     * 不再空等，降级为**直接连接**——保证「靠近车机自动启动」仍能连上，不会因等不到帧而失效。
+     * 这样既优先避免"连上黑屏"，又不会让自动启动卡死；连上后用户再开 CarLife，画面照常出。
+     */
+    private fun scheduleAutoConnect(baseDelayMs: Long) {
+        // 每次调度先撤销上一轮轮询，多个触发点只保留最后一个在跑，避免重复连接
+        frameWaitRunnable?.let { mainHandler.removeCallbacks(it) }
+        frameWaitRunnable = null
+
+        if (!LaunchDelayPrefs.enabled(this)) {
+            mainHandler.postDelayed({ maybeAutoConnect() }, baseDelayMs)
+            return
+        }
+
+        // 确保 7240 守候已启动，否则引擎帧数永远不会增长（重复调用安全）
+        if (!CarLifeHijack.isActive) {
+            CarLifeHijack.prewarm(applicationContext) { line -> runOnUiThread { log(line) } }
+        }
+
+        val baseline = CarLifeHijack.receivedFrameCount()
+        val startedAt = SystemClock.elapsedRealtime()
+        log("AUTOCONNECT: 等帧连接已开启——基线 ${baseline} 帧，每 3 秒查一次，新增 > ${FRAME_WAIT_THRESHOLD} 帧才连车机")
+
+        val task =
+            object : Runnable {
+                override fun run() {
+                    if (isFinishing || isDestroyed || !autoConnectRequested) {
+                        frameWaitRunnable = null
+                        return
+                    }
+                    // 前置条件未齐（如免责声明没接受、会话已起），交给原回调链，这里先让路
+                    if (!DisclaimerPrefs.hasAcceptedCurrent(this@MainActivity) ||
+                        SessionController.isSessionRunning() ||
+                        SessionController.sessionStarting ||
+                        heroState != HeroState.IDLE
+                    ) {
+                        mainHandler.postDelayed(this, FRAME_WAIT_INTERVAL_MS)
+                        return
+                    }
+                    val added = CarLifeHijack.receivedFrameCount() - baseline
+                    val waited = SystemClock.elapsedRealtime() - startedAt
+                    // 两个"可以连"的条件：① 引擎已出够帧（正常路径）；② 等够 60 秒仍不出帧（兜底降级）。
+                    // 兜底是为了不让「靠近车机自动启动」因用户没开 CarLife 而卡死；
+                    // 连上后 prewarm 仍在守候，用户再开 CarLife 出帧时画面照常推送，不会黑屏。
+                    val framesReady = added > FRAME_WAIT_THRESHOLD
+                    val timedOut = waited >= FRAME_WAIT_FALLBACK_MS
+                    if (framesReady || timedOut) {
+                        if (timedOut && !framesReady) {
+                            log("AUTOCONNECT: 等待 ${waited / 1000}s 引擎仍只出 $added 帧——降级为直接连接（保证靠近自动启动能连上）")
+                        } else {
+                            log("AUTOCONNECT: 引擎已出 ${baseline + added} 帧（新增 $added > $FRAME_WAIT_THRESHOLD）——发起连接车机")
+                        }
+                        maybeAutoConnect()
+                        if (!autoConnectRequested) {
+                            // 请求已被受理（maybeAutoConnect 成功发起会清标志），结束轮询
+                            frameWaitRunnable = null
+                        } else {
+                            // 竞态：受理时前置条件又变了，本次没真正发起，继续轮询
+                            mainHandler.postDelayed(this, FRAME_WAIT_INTERVAL_MS)
+                        }
+                        return
+                    }
+                    log("AUTOCONNECT: 引擎新增 $added 帧（≤$FRAME_WAIT_THRESHOLD），${FRAME_WAIT_INTERVAL_MS / 1000}s 后再查")
+                    mainHandler.postDelayed(this, FRAME_WAIT_INTERVAL_MS)
+                }
+            }
+        frameWaitRunnable = task
+        mainHandler.postDelayed(task, baseDelayMs + FRAME_WAIT_INTERVAL_MS)
     }
 
     /**
@@ -1223,7 +1319,7 @@ class MainActivity : AppCompatActivity() {
                 // 消费掉标记：旋转/重建时不再当作一次新的靠近
                 intent?.removeExtra(EXTRA_CAR_APPROACH)
             }
-            mainHandler.postDelayed({ maybeAutoConnect() }, 700L)
+            scheduleAutoConnect(700L)
         }
         // 静默触发：界面建好就走（等同按 Home），连接与状态交给通知栏。
         //
@@ -1260,7 +1356,7 @@ class MainActivity : AppCompatActivity() {
                         finishAndRemoveTask()
                     },
                     // 接受后再续上冷启动自动连接（未接受前不能发起任何连接）
-                    onAccept = { mainHandler.postDelayed({ maybeAutoConnect() }, 400L) },
+                    onAccept = { scheduleAutoConnect(400L) },
                     onDismiss = { activeDisclaimer = null },
                 )
     }
@@ -1310,6 +1406,27 @@ class MainActivity : AppCompatActivity() {
             autoConnectNote.text =
                 if (checked) "打开 App 即自动发起连接（默认开启）" else "关闭后需手动点「启动连接」"
             log("AUTOCONNECT: 启动后自动连接已${if (checked) "开启" else "关闭"}")
+        }
+
+        // ---- 等引擎出画面再连接：每 3 秒查帧，>10 帧才连（解决"连上没画面"）----
+        val launchDelayNote = findViewById<TextView>(R.id.launchDelayNote)
+        val switchLaunchDelay = findViewById<SwitchCompat>(R.id.switchLaunchDelay)
+
+        fun renderLaunchDelay() {
+            launchDelayNote.text =
+                if (switchLaunchDelay.isChecked) {
+                    "打开后先等 CarLife 出画面：每 3 秒查一次，帧数 > 10 才连车机（下次连接生效）"
+                } else {
+                    "关闭则打开 App 立即连接"
+                }
+        }
+
+        switchLaunchDelay.isChecked = LaunchDelayPrefs.enabled(this)
+        renderLaunchDelay()
+        switchLaunchDelay.setOnCheckedChangeListener { _, checked ->
+            LaunchDelayPrefs.setEnabled(this, checked)
+            renderLaunchDelay()
+            log("AUTOCONNECT: 等帧连接已${if (checked) "开启" else "关闭"}")
         }
 
         // ---- 开发者入口：连点顶部标题 10 次，显示/隐藏「测试台接收端」 ----
@@ -3554,7 +3671,7 @@ class MainActivity : AppCompatActivity() {
         autoConnectRequested = true
         // App 已在后台运行过：启动自检那一轮早就跑完，不必再为它让路。
         // 只留一个极短延迟，让 onResume 先把窗口恢复到前台（权限弹窗需要已恢复的 Activity）。
-        mainHandler.postDelayed({ maybeAutoConnect() }, 150L)
+        scheduleAutoConnect(150L)
     }
 
     override fun onResume() {
