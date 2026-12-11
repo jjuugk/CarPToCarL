@@ -15,14 +15,28 @@ AA 视频排障：设置 →「视频兼容与诊断」可开启**硬件转码**
 
 | 项 | 值 |
 | --- | --- |
-| 当前发布版 | **1.3.5**（正式版）。逐版变更见 [CHANGELOG.md](CHANGELOG.md) |
+| 当前发布版 | **1.3.17**（正式版）。逐版变更见 [CHANGELOG.md](CHANGELOG.md) |
 | 包名 | `io.github.shaonialife.carptocar` |
 | 系统要求 | Android 12+（minSdk 31 / targetSdk 34） |
 | 画面来源 | 手机 **CarLife+**（荣耀机型为系统内置「荣耀车联」，逆向基线 8.8.5） |
 | 音频 | CarLife 媒体 `9240` + 导航播报 `9241` → PCM → AirPlay RTP；两路独立通道 |
 | 链路 | 蓝牙 iAP2 取热点凭据 → WiFi + mDNS 找端点 → AirPlay PairVerify / SETUP / RECORD → 视频、音频、HID 数据面 |
-| 参考项目 | [CarDeck](https://github.com/shaonialife/cardeck)（MIT，独立项目，非同一作者）——协议层与工程骨架参考其实现，声明见 [NOTICE](NOTICE) 第 0 节 |
-| 许可 | 源码 [MIT](LICENSE)；MIT 只授予本仓库代码的著作权，**不授予** Apple / 百度的协议、认证与商标权利 |
+| 参考项目 | CarPlay 侧：[CarDeck](https://github.com/shaonialife/cardeck)（MIT）；AA 侧见下方 [AA 协议参考与许可](#aa-协议参考与许可)，完整声明见 [NOTICE](NOTICE) |
+| 许可 | 自研代码 [MIT](LICENSE)；`aap/` 协议核为 AARE（GPL-3.0-or-later），**含该模块的 APK 按 GPL-3.0-or-later 分发**，见 [NOTICE](NOTICE) §7。MIT 只授予本仓库自研代码的著作权，**不授予** Apple / 百度的协议、认证与商标权利 |
+
+### AA 协议参考与许可
+
+AA（Android Auto / AAP）这条链路的实现**参考了下列公开项目**，按「实际进入二进制」与「仅作设计/实测参考」分开声明：
+
+| 项目 | 许可 | 本项目里的位置与边界 |
+| --- | --- | --- |
+| [prototux/AARE](https://github.com/prototux/AARE)（v1.6.0） | GPL-3.0-or-later | **唯一实际编入 APK 的第三方协议实现**：`aap/` module 内的 AAP 协议核（Kotlin 协议栈 + protobuf 生成类）。`FocusRetry` 移植自其 v1.4.0，音频队列常量借鉴其 backlog 策略。完整版权与许可见 [NOTICE](NOTICE) §7。 |
+| [opencardev/aasdk](https://github.com/opencardev/aasdk) / [openauto](https://github.com/opencardev/openauto) | GPL-3.0-or-later | AAP 的 protobuf 定义由 AARE 从 aasdk 引入（`protobuf/`）；单测里的车机模拟器参考 aasdk/openauto 的握手时序。本仓**没有**直接使用其 C++ 代码。 |
+| [Nitsuya/AADisplay](https://github.com/Nitsuya/AADisplay) 与 [Stashboy/AADisplay](https://github.com/Stashboy/AADisplay) | GPL-3.0 | 参考其在真实奥迪 MIB3 上验证的触控坐标域、视频档位 `preferred` 顺序、投影服务/通道编排与 iAP2 时序结论；仅借鉴设计与实测结论，**未复制其代码**。 |
+| [iscle/android-auto-certificates](https://github.com/iscle/android-auto-certificates) | 证书数据集合 | AA 证书**数据来源**：仅由用户在设置里主动点击下载，校验 Google Automotive Link CA 指纹、签名、有效期与私钥匹配后才保存；**不含协议代码，也不随 APK 预置**。 |
+| Google Desktop Head Unit（DHU） | 官方验证工具 | 只用于协议联调和日志取证，不是代码来源。 |
+
+参考不等于授权：以上项目与 Apple、Google、百度及任何车厂均无关联或认证关系，具体分发义务以 [NOTICE](NOTICE) 为准。
 
 **边界**：发送端不需要苹果签名身份（iAP2 认证单向：手机验证车机 MFi 证书，车机信任手机自报结果）。
 **有线 USB 不可行**（无 root 无解，见 [docs/current/WIRED-CARPLAY-FEASIBILITY.md](docs/current/WIRED-CARPLAY-FEASIBILITY.md)），
@@ -34,15 +48,15 @@ AA 视频排障：设置 →「视频兼容与诊断」可开启**硬件转码**
 
 ### 下载与安装
 
-> **[`CarPToCarL-1.3.5.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.3.5/CarPToCarL-1.3.5.apk)**
-> —— 主线固定直链（2.0 MB，已开启 R8 裁剪）。刻意不用 `releases/latest`：那个指针按发布时间算，
+> **[`CarPToCarL-1.3.17.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.3.17/CarPToCarL-1.3.17.apk)**
+> —— 主线固定直链（R8 裁剪）。刻意不用 `releases/latest`：那个指针按发布时间算，
 > `-switchpool` 分支包一发布就会把它抢走，主线的 `latest` 直链随之 404。
 
 | 项 | 值 |
 | --- | --- |
 | 全部版本 | [Releases 页面](https://github.com/jjuugk/CarPToCarL/releases) |
-| 安装 | 系统安装器直接装，或 `adb install -r CarPToCarL-1.3.5.apk`（**同签名覆盖装，保留应用数据**） |
-| 签名 | 作者个人调试证书（仓库不含发布密钥）→ 可直接覆盖 1.0.0 ~ 1.3.5；不要与其它来源的包混装 |
+| 安装 | 系统安装器直接装，或 `adb install -r CarPToCarL-1.3.17.apk`（**同签名覆盖装，保留应用数据**） |
+| 签名 | 作者个人调试证书（仓库不含发布密钥）→ 可直接覆盖 1.0.0 ~ 1.3.17；不要与其它来源的包混装 |
 | 首次启动 | 弹出免责声明，需手动同意 |
 
 ### 前置条件

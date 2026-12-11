@@ -21,17 +21,45 @@ does not apply to them.
   copyright notice and permission notice be retained, and both are reproduced
   above; no other condition applies.
 
-  Older builds carried the reference project's name in user-visible strings (the
-  "Download/CarDeck" log directory, the "CarDeck" process-start line). Current
-  builds use "CarPToCarL" throughout; the old paths may still exist on devices
-  upgraded from those builds. That naming is inherited from the reference
-  project and does not indicate a runtime dependency on the CarDeck application.
+  Historical naming that remains visible at runtime (log directory
+  "Download/CarDeck", the "CarDeck" process-start line) is inherited from the
+  reference project; it does not indicate a runtime dependency on CarDeck.
+
+  Android Auto (AAP) side — reference works, no code taken except as noted in §7:
+
+  AARE — https://github.com/prototux/AARE  (v1.6.0, GPL-3.0-or-later)
+    The AAP protocol core distributed in the 'aap' module; see §7 for the full
+    copyright and license notice. FocusRetry is ported from its v1.4.0.
+
+  aasdk and openauto — https://github.com/opencardev/aasdk ,
+                       https://github.com/opencardev/openauto
+                       (GPL-3.0-or-later)
+    aasdk's protobuf definitions are the upstream of the aap_protobuf classes
+    shipped via AARE (Copyright (C) 2018 f1x.studio (Michal Szwaj) and the
+    OpenCarDev community). The head-unit simulator in tests follows the
+    aasdk/openauto handshake sequence. No C++ source is included here.
+
+  AADisplay — https://github.com/Nitsuya/AADisplay ,
+              https://github.com/Stashboy/AADisplay  (GPL-3.0)
+    Design and real-head-unit findings only (touch coordinate domain, preferred
+    video configurations, projection/channel orchestration, iAP2 timing).
+    No AADisplay source code is copied into this repository.
+
+  iscle/android-auto-certificates —
+      https://github.com/iscle/android-auto-certificates
+    User-initiated certificate data source only. No code is included, and no
+    certificate is bundled into the APK; see docs/current/PROJECT-STATUS.md for
+    the checks applied before a downloaded certificate is accepted.
+
+  Google Desktop Head Unit (DHU) — official validation tool, not a code source.
 
 --------------------------------------------------------------------------------
 1. AndroidX / Jetpack  (Apache License 2.0)
 --------------------------------------------------------------------------------
   androidx.core:core-ktx:1.13.1
   androidx.appcompat:appcompat:1.7.0
+  androidx.viewpager2:viewpager2:1.1.0
+  androidx.recyclerview:recyclerview:1.3.2
   (plus their transitive AndroidX artifacts: activity, fragment, lifecycle,
    annotation, collection, concurrent-futures, core, customview, loader,
    savedstate, tracing, versionedparcelable ...)
@@ -115,4 +143,38 @@ does not apply to them.
   distributes or commercially exploits this software is responsible for
   obtaining whatever separate licenses may be required from those third parties.
 
-  See docs/LEGAL-NOTES.md for the project's own reading of these risks.
+  See docs/current/LEGAL-NOTES.md for the project's own reading of these risks.
+
+--------------------------------------------------------------------------------
+7. AARE — Android Auto protocol core  (GNU GPL v3, or later)
+--------------------------------------------------------------------------------
+  Copyright (c) 2025-2026 prototux and AARE contributors
+
+  Source: https://github.com/prototux/AARE  (tag v1.6.0)
+  License: GNU General Public License, version 3 or (at your option) any later
+           version. Full text: https://www.gnu.org/licenses/gpl-3.0.html
+
+  The 'aap' module of this application contains the AARE protocol core
+  (Kotlin sources under net/prototux/aare/aap and generated protobuf Java
+  classes under aap_protobuf), distributed under GPL-3.0-or-later. This
+  component is included in the APK regardless of whether the Android Auto
+  connection mode is selected at runtime.
+
+  Accordingly, any distribution of this application that includes the 'aap'
+  module must be made under the terms of the GNU GPL version 3 or later.
+  The MIT license in LICENSE covers only the project's own code and does not
+  apply to this component.   The complete corresponding source for the AARE
+  portion is available from the upstream URL above; the integration glue in
+  this repository is provided alongside the source distribution.
+
+  The aap_protobuf classes distributed here derive from opencardev/aasdk
+  (https://github.com/opencardev/aasdk, protobuf/), Copyright (C) 2018
+  f1x.studio (Michal Szwaj) and the OpenCarDev community, GPL-3.0-or-later;
+  they were received through AARE with local compatibility changes. AADisplay
+  and iscle/android-auto-certificates (see §0) are reference/design sources
+  only and impose no additional license obligation on this distribution.
+
+  One adaptation was made to the upstream sources: AapSession.kt replaced
+  four root-package-qualified references (aap_protobuf.xxx) with equivalent
+  import short names, required by this project's Kotlin 2.0.21 compiler.
+  No protocol logic was changed.
