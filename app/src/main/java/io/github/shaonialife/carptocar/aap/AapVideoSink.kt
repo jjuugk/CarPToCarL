@@ -273,10 +273,27 @@ class AapVideoSink(
         sourceGate = AaVideoGate(placement?.width() ?: expectedWidth, placement?.height() ?: expectedHeight)
         outputGate = AaVideoGate(expectedWidth, expectedHeight)
         sourceConfig = null
-        sentConfig = null
         firstIdr = false
         pipeline?.resetSource()
         bridge?.onSourceRestart()
+        // 转码路径的编码器实例没换，MediaCodec 只会在 start() 后发一次 CSD，
+        // 帧里也不会带 SPS/PPS（prepend-sps-pps-to-idr-frames=0）。而 bridge 刚被
+        // onSourceRestart 置成 configSeeded=false、outputGate 也是空门控 —— 不补种就是
+        // 「bridge 等 config、sink 等帧里带 config」的死锁，整场零帧（1.3.13 重连后不出画面的根因）。
+        // 参数集没变，直接用发送过的那组重新补种，再要一帧 IDR 即可恢复。
+        val csd = sentConfig
+        if (placement != null) {
+            pipeline?.requestKeyFrame()
+            if (csd != null) {
+                outputGate.seed(csd.annexB())
+                bridge?.seedCsd(csd.annexB())
+                diagnostic("AA source restart: 复用编码器 CSD ${csd.describe()} 补种，等下一帧 IDR")
+            } else {
+                sentConfig = null
+            }
+        } else {
+            sentConfig = null
+        }
     }
 
     private fun requestSourceIdr(): Boolean {

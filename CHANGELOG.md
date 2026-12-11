@@ -16,6 +16,17 @@
 
 ---
 
+### 1.3.14 —— 2026-12-11（修 CarLife 重连后不再出画面）
+
+- 现场：1.3.13 首次连接正常（transcode、accepted 一直涨），13:34 引擎重连后 `AA source restart` 有、解码器也重建，
+  但此后既无 `AA video flow` 也无 `AA output parameters`，CarLife 侧仍在出帧（45–60fps）——画面停在上一次会话。
+- 根因：转码路径的编码器实例不重启，MediaCodec 只在 `start()` 后发一次 CSD，且 `prepend-sps-pps-to-idr-frames=0`
+  使 IDR 不带 SPS/PPS；而 `onSourceRestart` 把 `sentConfig` 清空、`outputGate` 换成空门控、bridge 置
+  `configSeeded=false`。于是 `deliver()` 每帧判 `waiting-parameters` 直接返回，bridge 永远等不到 config → 死锁零帧。
+- 修复：`onSourceRestart` 在摆位重编码路径下复用已发送过的 CSD，重新 seed `outputGate` 与 bridge，
+  并向编码器要一帧 IDR（`pipeline.requestKeyFrame()`）；直通路径保持原行为（CarLife 的 IDR 自带 SPS 可自愈）。
+- 新增日志：`AA source restart: 复用编码器 CSD … 补种，等下一帧 IDR`。
+
 ### 1.3.13 —— 2026-12-11（恢复「有效区摆位」管线，修 AA 黑屏）
 
 - 现场问题：1.3.12 删掉摆位管线后，车机声明边距（奥迪 1920×1080 减 508×426）时，CarLife 按 1412×654 编码，
