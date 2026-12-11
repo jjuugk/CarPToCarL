@@ -1328,7 +1328,19 @@ object CarLifeHijack {
                     },
                     requestedFps = requestedFps,
                     initialConnectType = connectType,
-                    mediaSampleRate = AudioRatePreference.load(appContext).mediaSampleRateFeatureValue,
+                    // 申请引擎媒体 PCM 采样率——只在引擎 is48k 未写过时生效（尽力申请）。
+                    // AA 专属开关打开时强制 48k（对齐 AA 媒体通道，省掉重采样）；
+                    // 其余情况（CarPlay / AA 未选中）一律走原 AudioRatePreference，逐字节不变。
+                    mediaSampleRate =
+                        if (
+                            io.github.shaonialife.carptocar.protocol.LinkRouter.current ==
+                            io.github.shaonialife.carptocar.protocol.LinkProtocol.AA &&
+                            io.github.shaonialife.carptocar.aap.AaForce48kOption.enabled
+                        ) {
+                            1
+                        } else {
+                            AudioRatePreference.load(appContext).mediaSampleRateFeatureValue
+                        },
                     probeIds = probeIds,
                     connectTypeProbe = connectTypeProbe,
                     orderedInit = orderedInit,

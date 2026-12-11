@@ -10,6 +10,7 @@ import io.github.shaonialife.carptocar.aap.AapHeadUnitTrust
 import io.github.shaonialife.carptocar.aap.AaEffectiveSizeOption
 import io.github.shaonialife.carptocar.aap.AaStartAfterFocusOption
 import io.github.shaonialife.carptocar.aap.AaFocusRecoveryOption
+import io.github.shaonialife.carptocar.aap.AaForce48kOption
 import io.github.shaonialife.carptocar.aap.AaVideoOptions
 import io.github.shaonialife.carptocar.aap.AapLinkManager
 import io.github.shaonialife.carptocar.aap.cert.CertificateDownload
@@ -57,6 +58,11 @@ class AaSettingsUi(
         activity.findViewById<SwitchCompat>(R.id.switchAaFocusRecovery).apply {
             isChecked = AaFocusRecoveryOption.enabled
             setOnCheckedChangeListener { _, checked -> AaFocusRecoveryOption.save(activity, checked) }
+        }
+        // AA 申请 48k 直通（AaForce48kOption）：默认开，下次连接生效，不影响 CarPlay。
+        activity.findViewById<SwitchCompat>(R.id.switchAaForce48k).apply {
+            isChecked = AaForce48kOption.enabled
+            setOnCheckedChangeListener { _, checked -> AaForce48kOption.save(activity, checked) }
         }
         guide.isChecked = DisplayPrefs.aaNavigationGuide(activity)
         guide.setOnCheckedChangeListener { _, checked ->

@@ -94,6 +94,24 @@
             android:text="@string/aa_focus_recovery_note"
             android:textColor="@color/m3_on_var"
             android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAaForce48k"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="@string/aa_force_48k"
+            android:textColor="@color/m3_on_surface"
+            android:thumb="@drawable/sw_thumb"
+            app:track="@drawable/sw_track" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_force_48k_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
     </LinearLayout>
 
     <LinearLayout

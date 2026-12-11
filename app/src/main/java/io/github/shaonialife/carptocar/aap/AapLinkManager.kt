@@ -73,6 +73,16 @@ object AapLinkManager {
     val audioSink = AapAudioSink()
     val navAudioSink = AapAudioSink()
 
+    /**
+     * 车机声明的 AA 媒体通道采样率（Hz），0 = 未知/未连接。
+     *
+     * 首页采样率标签在 AA 会话下读它，显示车机到底给的是 48k 还是 44.1k——
+     * 与 CarPlay 路径的 `SessionController.activeAudioSampleRate` 分开，互不干扰。
+     * onAudioReady 时写入、会话关闭时清零。
+     */
+    @Volatile var aaMediaRateHz: Int = 0
+        private set
+
     /** 车机自绘媒体卡片/仪表的 Now-Playing 推送（CarLife 媒体信息 → AAP playback 通道）。 */
     private val nowPlaying = AapNowPlaying(::diag)
 
@@ -973,6 +983,13 @@ object AapLinkManager {
             // 媒体/播报按流类型精确绑定，不能两个 sink 抢同一条通道。
             audioSink.attachChannels(all) { it == AudioStreamType.AUDIO_STREAM_MEDIA }
             navAudioSink.attachChannels(all) { it == AudioStreamType.AUDIO_STREAM_GUIDANCE }
+            // 车机声明的媒体通道率——首页采样率标签在 AA 会话下读它。
+            aaMediaRateHz =
+                all
+                    .firstOrNull { it.streamType == AudioStreamType.AUDIO_STREAM_MEDIA }
+                    ?.config
+                    ?.samplingRate
+                    ?.takeIf { it > 0 } ?: 0
             // AARE 的 AudioChannel 不自己 START；必须显式触发，否则 CarLife PCM 全被丢弃。
             audioSink.onRecorded()
             navAudioSink.onRecorded()
@@ -1083,6 +1100,7 @@ object AapLinkManager {
             videoSink.detachBridge()
             audioSink.detachChannels()
             navAudioSink.detachChannels()
+            aaMediaRateHz = 0
         }
     }
 

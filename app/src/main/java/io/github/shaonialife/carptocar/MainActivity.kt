@@ -2754,14 +2754,17 @@ class MainActivity : AppCompatActivity() {
             )!!
         DrawableCompat.setTint(icon.mutate(), getColor(if (on) R.color.m3_ok else R.color.m3_outline))
         audioTag.setCompoundDrawablesWithIntrinsicBounds(icon, null, null, null)
-        // 采样率显示：车机协商档（发过去的）+ 引擎源率（CarLife 实际输出）。
+        // 采样率显示：车机声明/协商档 + 引擎源率（CarLife 实际输出）。
         // 两者不等说明正在重采样——实车 44.1k↔48k 重采样会数分钟后累计卡顿，值得一眼看出。
-        val carRate = SessionController.activeAudioSampleRate
+        // AA 与 CarPlay 的车机侧取数不同：AA 读车机声明的媒体通道率，CarPlay 读协商档。
+        val aa = LinkRouter.current == LinkProtocol.AA
+        val carRate = if (aa) AapLinkManager.aaMediaRateHz else SessionController.activeAudioSampleRate
         val engineRate = CarLifeHijack.mediaSourceSampleRate
         val rateText =
             when {
                 carRate <= 0 -> ""
-                engineRate <= 0 || engineRate == carRate -> " · ${carRate / 1000}kHz"
+                engineRate <= 0 || engineRate == carRate ->
+                    if (aa) " · AA通道${fmtRate(carRate)}" else " · ${carRate / 1000}kHz"
                 else -> " · 引擎${fmtRate(engineRate)}→车机${fmtRate(carRate)}（重采样）"
             }
         audioTag.text = (if (on) "车机侧声音 · 开启" else "车机侧声音 · 关闭") + rateText
