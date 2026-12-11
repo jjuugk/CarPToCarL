@@ -16,6 +16,16 @@
 
 ---
 
+### 1.3.17 —— 2026-12-11（修 1.3.16 首句 TTS 被吞：刚连上不导航 = 通道从未 START）
+
+- 现场前提：正常连接后不会立刻导航，因此**开场没有 TTS 是常态**，`startOnRecord=false` 下 GUIDANCE 不会 START——这正是 1.3.16 想要的（无播报时零报文、旋钮留在媒体组）。
+- 漏洞：1.3.16 只在 `idleStopped`（静默 STOP 过）时才 `startPlayback()`。可通道**从未 START** 时 `started == false`，`AudioChannel.sendPcm`（`if (!started) return false`）会把整段 PCM 丢掉 → **第一句播报完全静音**，且看门狗要等 4s 静默才把 `idleStopped` 置真，如果首句很长则整句都丢。
+- 改法：`feedPcm` 改为「通道没开就开」（`!target.channel.started → startPlayback()`，幂等），区分日志「首句播报 → START」/「有新播报 → START」；通道还没 READY 导致丢弃时只报一次 `通道未就绪（车机还没 READY），这段播报先丢`。
+- 追加：整块全 0 的 16bit PCM 视为**数字静音**，只丢不上抛（`reason=silent`）。CarLife 若在播报间隙用零填充保活，GUIDANCE 就不会一直停在 STARTED、旋钮也就不会被钉回导航组。仅 `idleStopMs > 0` 的播报实例生效，媒体实例零影响。
+- 版本 1.3.16 → 1.3.17（10317）。仅本地提交，未推送。
+
+---
+
 ### 1.3.16 —— 2026-12-11（AA 播报流按需 START/STOP：音量旋钮交回媒体；首页声音标签修真）
 
 - 现场（`CarPToCarL-log-20261211-150800.txt`，1.3.15）：首页「车机侧声音」显示关闭，方向盘/旋钮调音量落在**导航音量**组。

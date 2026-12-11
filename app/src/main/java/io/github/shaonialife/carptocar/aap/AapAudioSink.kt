@@ -25,6 +25,13 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 标准 AA 应用的做法是「播报开始 START、静音一小段后 STOP」。所以播报实例走
  * [startOnRecord] = false + [idleStopMs] > 0：没有真人 PCM 就不 START，静默超过阈值就 STOP，
  * 下一次有 PCM 再 START。媒体实例保持历史行为（常开），逐字节不变。
+ *
+ * ## 首句播报（2026-12-11，1.3.17）
+ *
+ * 刚连上时不导航是常态，所以「没有 TTS 就没有 GUIDANCE START」正是要的行为。但通道从未
+ * START 时 `started == false`，`sendPcm` 会把所有块直接丢掉——只靠「静默 STOP 过才 START」
+ * 会让**第一句播报整段静音**。现在改为「通道没开就开」（[AudioChannel.startPlayback] 幂等），
+ * 并把整块全 0 的数字静音视作静默（CarLife 播报间隙的零填充不许把流一直钉在 STARTED）。
  */
 class AapAudioSink(
     /** 连续这么久没有新 PCM 就 STOP 这条流（下次有数据再 START）。0 = 常开（历史行为）。 */
@@ -53,6 +60,8 @@ class AapAudioSink(
     @Volatile private var lastFeedNs = 0L
     /** 已经因为静默 STOP 过这条流（下一次 PCM 要先 START）。 */
     @Volatile private var idleStopped = false
+    /** 「通道没就绪导致播报被丢」只报一次，免得每块都刷日志。 */
+    @Volatile private var notReadyLogged = false
     private var idleThread: Thread? = null
     private val resampler =
         io.github.shaonialife.carptocar.audio
@@ -86,6 +95,7 @@ class AapAudioSink(
         reportAtNs = 0
         lastFeedNs = 0
         idleStopped = false
+        notReadyLogged = false
         resampler.reset()
         if (idleStopMs > 0) startIdleWatchdog()
     }
@@ -97,6 +107,7 @@ class AapAudioSink(
         focusPaused = false
         lastFeedNs = 0
         idleStopped = false
+        notReadyLogged = false
         stopIdleWatchdog()
         resampler.reset()
     }
@@ -142,16 +153,36 @@ class AapAudioSink(
             report(now, if (focusPaused) "focus-paused" else "no-channel")
             return
         }
+        // 数字静音（整块全 0）不算「在场」：CarLife 有时在播报间隙持续喂零 PCM 保活，
+        // 若把这种块当成内容，GUIDANCE 会永远 STARTED，旋钮又被钉回导航组。
+        if (idleStopMs > 0 && isSilent(srcPcm, size)) {
+            droppedBytes += size
+            report(now, "silent")
+            return
+        }
         // 真有 PCM 才算「这条流在用」：静默期不喂数据，计时不前移，看门狗到点就 STOP。
         lastFeedNs = now
-        // 按需 START（播报流）：上一轮静默已 STOP 过，这条数据要先把会话开回来。
-        if (idleStopped) {
-            idleStopped = false
+        // 按需 START：会话就绪时我们**故意不 START**（刚连上通常不导航，没有 TTS 就零报文），
+        // 所以第一句播报到来时通道还是 stopped。只认 idleStopped 是不够的——那样首句播报
+        // 会因 `!started` 被 sendPcm 整段丢掉。这里统一按「通道没开就开」处理（幂等）。
+        if (!target.channel.started) {
+            val wasStoppedByIdle = idleStopped
             target.channel.startPlayback()
-            AapAppLog.i(
-                "AapAudioSink",
-                "AA PCM ${target.channel.streamType} 有新播报 → START（把车机音量旋钮交回导航播报）",
-            )
+            if (target.channel.started) {
+                idleStopped = false
+                AapAppLog.i(
+                    "AapAudioSink",
+                    "AA PCM ${target.channel.streamType} " +
+                        (if (wasStoppedByIdle) "有新播报" else "首句播报") +
+                        " → START（把车机音量旋钮交回导航播报）",
+                )
+            } else if (!notReadyLogged) {
+                notReadyLogged = true
+                AapAppLog.w(
+                    "AapAudioSink",
+                    "AA PCM ${target.channel.streamType} 通道未就绪（车机还没 READY），这段播报先丢",
+                )
+            }
         }
         // 只取前 size 字节：调用方可能复用更大的 buffer，尾部残留不能混进音频。
         val src = if (size == srcPcm.size) srcPcm else srcPcm.copyOf(size)
@@ -192,6 +223,17 @@ class AapAudioSink(
                 "inFlight=${ch?.inFlight}/${ch?.maxUnacked} ackAgeMs=${ch?.ackAgeMs} underflows=${ch?.underflows}",
         )
         maxInputGapMs = 0
+    }
+
+    /** 整块 16bit PCM 全 0 = 数字静音（播报间隙保活用的填充），不算内容。 */
+    private fun isSilent(
+        buf: ByteArray,
+        size: Int,
+    ): Boolean {
+        for (i in 0 until size) {
+            if (buf[i].toInt() != 0) return false
+        }
+        return true
     }
 
     /** 单声道↔立体声互转（16bit 小端交织）；相同声道原样返回。 */
