@@ -16,6 +16,17 @@
 
 ---
 
+### 1.3.16 —— 2026-12-11（AA 播报流按需 START/STOP：音量旋钮交回媒体；首页声音标签修真）
+
+- 现场（`CarPToCarL-log-20261211-150800.txt`，1.3.15）：首页「车机侧声音」显示关闭，方向盘/旋钮调音量落在**导航音量**组。
+- **首页标签**：`MainActivity.updateAudioTag` 原来只读 `SessionController.audioSender?.isRunning`——那是 AirPlay/CarPlay 的发送器，AA 会话里根本不会创建，所以 AA 下永远显示「关闭」+ 音量关闭图标。改为 AA 读 `AapLinkManager.audioAudible`（媒体/播报任一路在推且未被焦点暂停），CarPlay 路径不变。
+- **音量落导航组**：日志里每场会话开头各一条 `tx audio:AUDIO_STREAM_GUIDANCE START`，全程**没有一条 GUIDANCE STOP**；播报 PCM 只在播报时才有（`sent=1 written=0`，之后静默 2 分钟仍 `started=true`），还有一条 132 秒未写出的 DATA（`ackAgeMs=132061`）。车机音量旋钮绑哪一组只看「哪路 AA 流在用」，GUIDANCE 常开就等于把旋钮钉在导航组（与 Google AA 社区「旋钮卡在导航音量不回媒体」同款症状）。
+- 改法：`AapAudioSink` 增加 `idleStopMs` / `startOnRecord`；播报实例「有 PCM 才 START，静默 4s 就 STOP，下次播报再 START」，媒体实例保持常开、零新增报文。新增默认开的 `AaGuidanceIdleStopOption`（`AapAudioSink` 构造时读，下次连接生效），关掉即回到改动前逐字节行为。
+- 新增日志：`AA PCM GUIDANCE 静默超 4000ms → STOP（播报结束；车机音量旋钮应回到媒体组）`、`AA PCM GUIDANCE 有新播报 → START`。
+- 版本 1.3.15 → 1.3.16（10316）。仅本地提交，未推送。
+
+---
+
 ### 1.3.15 —— 2026-12-11（正式版打包：AA 方控语音/音频焦点与 48k 直通）
 
 - 基于 1.3.14 之后的两个本地提交（`5e9990a`、`eac71ef`）打包，版本号升到 `1.3.15`（versionCode 10315）。

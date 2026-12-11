@@ -71,7 +71,21 @@ object AapLinkManager {
 
     val videoSink = AapVideoSink(onDiagnostic = ::diag)
     val audioSink = AapAudioSink()
-    val navAudioSink = AapAudioSink()
+    // 播报流默认「按需 START / 静默 STOP」：常开会让车机把音量旋钮钉在导航组
+    // （见 AaGuidanceIdleStopOption 的注释）。媒体流保持历史行为。
+    val navAudioSink =
+        AapAudioSink(
+            idleStopMs = if (AaGuidanceIdleStopOption.enabled) AaGuidanceIdleStopOption.IDLE_STOP_MS else 0L,
+            startOnRecord = !AaGuidanceIdleStopOption.enabled,
+        )
+
+    /**
+     * 首页「车机侧声音」标签用：AA 会话下媒体或播报任一路真的在推就算开。
+     *
+     * 不能再用 `SessionController.audioSender`——那是 AirPlay/CarPlay 的发送器，AA 会话里
+     * 根本不会被创建，标签因此一直显示「关闭」（2026-12-11 实车观感「车机侧静音」）。
+     */
+    val audioAudible: Boolean get() = audioSink.audible || navAudioSink.audible
 
     /**
      * 车机声明的 AA 媒体通道采样率（Hz），0 = 未知/未连接。

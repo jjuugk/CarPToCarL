@@ -2745,8 +2745,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateAudioTag() {
         if (heroState != HeroState.CONNECTED) return
-        // 2026-10-24 起默认带声音（无开关），只看音频通道是否真的在推流
-        val on = SessionController.audioSender?.isRunning == true
+        // AA 与 CarPlay 的「声音在推」判据不同：
+        // AA 会话里 AudioSender 根本不会被创建（音频走 AapAudioSink），
+        // 只读它会让标签在 AA 下永远是「关闭」——用户看到的「车机侧静音」。
+        val aa = LinkRouter.current == LinkProtocol.AA
+        val on =
+            if (aa) {
+                AapLinkManager.audioAudible
+            } else {
+                SessionController.audioSender?.isRunning == true
+            }
         val icon =
             ContextCompat.getDrawable(
                 this,
@@ -2757,7 +2765,6 @@ class MainActivity : AppCompatActivity() {
         // 采样率显示：车机声明/协商档 + 引擎源率（CarLife 实际输出）。
         // 两者不等说明正在重采样——实车 44.1k↔48k 重采样会数分钟后累计卡顿，值得一眼看出。
         // AA 与 CarPlay 的车机侧取数不同：AA 读车机声明的媒体通道率，CarPlay 读协商档。
-        val aa = LinkRouter.current == LinkProtocol.AA
         val carRate = if (aa) AapLinkManager.aaMediaRateHz else SessionController.activeAudioSampleRate
         val engineRate = CarLifeHijack.mediaSourceSampleRate
         val rateText =

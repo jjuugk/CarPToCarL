@@ -10,6 +10,7 @@ import android.util.Log
 import io.github.shaonialife.carptocar.aap.AapAppLog
 import io.github.shaonialife.carptocar.aap.AaEffectiveSizeOption
 import io.github.shaonialife.carptocar.aap.AaFocusRecoveryOption
+import io.github.shaonialife.carptocar.aap.AaGuidanceIdleStopOption
 import io.github.shaonialife.carptocar.aap.AaForce48kOption
 import io.github.shaonialife.carptocar.aap.AaStartAfterFocusOption
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
@@ -69,6 +70,8 @@ class SenderApp : Application() {
         AaEffectiveSizeOption.load(this)
         // AA 音频焦点兜底（默认开）：焦点回调每次读，启动时载入一次。
         AaFocusRecoveryOption.load(this)
+        // AA 播报流按需 START / 静默 STOP（默认开）：建音频 sink 时读一次，下次连接生效。
+        AaGuidanceIdleStopOption.load(this)
         // AA 申请 48k 直通（默认开）：建 CarLife 引擎会话时读一次，CarPlay 不受影响。
         AaForce48kOption.load(this)
         // 「使用车机 GPS」开关（默认开）——iAP2 收帧线程每秒会读，启动时载入一次即可
