@@ -8,7 +8,6 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.SystemClock
-import android.util.Log
 import io.github.shaonialife.carptocar.aap.AapConsts
 import io.github.shaonialife.carptocar.aap.AapProjectionService
 import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
@@ -16,6 +15,7 @@ import io.github.shaonialife.carptocar.aap.egress.EgressChannel
 import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * Attach an already-present AOA accessory (DHU / factory HU) when the

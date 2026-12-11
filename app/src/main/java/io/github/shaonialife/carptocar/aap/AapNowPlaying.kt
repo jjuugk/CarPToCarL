@@ -2,16 +2,20 @@ package io.github.shaonialife.carptocar.aap
 
 import aap_protobuf.service.mediaplayback.message.MediaPlaybackMetadataOuterClass.MediaPlaybackMetadata
 import aap_protobuf.service.mediaplayback.message.MediaPlaybackStatusOuterClass.MediaPlaybackStatus
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import com.google.protobuf.ByteString
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeMediaInfo
 import io.github.shaonialife.carptocar.carlife.LyricLines
 import io.github.shaonialife.carptocar.media.MediaSessionsState
+import io.github.shaonialife.carptocar.media.NavigationDisplay
 import net.prototux.aare.aap.channels.MediaPlaybackChannel
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * 把 CarLife 的媒体信息推到 AA 的 Now-Playing 通道（车机自绘的媒体卡片 / 仪表）。
@@ -20,6 +24,7 @@ import net.prototux.aare.aap.channels.MediaPlaybackChannel
  *
  * - 曲目信息：CarLife 引擎的 `MD_MEDIA_INFO`（歌名/歌手/专辑/时长/封面）优先；
  *   引擎没参与时回落到本机媒体会话（[MediaSessionsState]）。
+ * - 封面：复用 CarPlay 的系统播放器封面；曲目相符时优先，CarLife 图片字节兜底。
  * - 歌词：两条来源，CarLife 歌词行优先，其次播放器通知里的歌词行
  *   （`media/lyric`，通知使用权那条路）。AA 的 metadata **没有歌词字段**，
  *   所以歌词占 `song`、歌名降级到 `artist`——与 CarPlay 侧 `0x5001` 同一套取舍。
@@ -47,13 +52,42 @@ class AapNowPlaying(
 
     private val handler = Handler(Looper.getMainLooper())
 
+    private val metadataWorker =
+        Executors.newSingleThreadExecutor { task ->
+            Thread(task, "aa-nowplaying").apply { isDaemon = true }
+        }
+
+    private val artworkCache =
+        AapArtworkCache<Bitmap> { bitmap ->
+            runCatching {
+                ByteArrayOutputStream().use { out ->
+                    // 共用媒体层已缩图；只将 Bitmap 转为协议要求的图片字节，不再解码/缩放。
+                    if (bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)) out.toByteArray() else null
+                }
+            }.onFailure { Log.w(TAG, "artwork encode failed", it) }.getOrNull()
+        }
+
+    /** 旧会话的慢编码完成后不能向重连后的车机发旧图。 */
+    @Volatile private var generation = 0L
+
     @Volatile private var channel: MediaPlaybackChannel? = null
 
-    /** 已推送的 metadata 指纹（song|artist|album|duration），去重用。 */
-    @Volatile private var lastKey: String? = null
+    /** 完整报文去重，包含封面字节，允许歌名不变但封面晚到时补发。 */
+    @Volatile private var lastMetadata: MediaPlaybackMetadata? = null
 
     /** 已推送的播放状态；null = 还没推过。 */
     @Volatile private var lastState: MediaPlaybackStatus.State? = null
+
+    /** Navigation overlay follows the same title/artist/artwork slots as CarPlay NowPlaying. */
+    @Volatile private var navigationGuide: NavigationDisplay.Guide? = null
+
+    @Volatile private var lastNavigationOverlay = false
+
+    internal fun setNavigationGuide(guide: NavigationDisplay.Guide?) {
+        if (navigationGuide == guide) return
+        navigationGuide = guide
+        pushFromMediaState()
+    }
 
     /**
      * CarLife 媒体信息到达（真实曲目或歌词行都走这里）。
@@ -75,12 +109,13 @@ class AapNowPlaying(
             }
         }
 
+    @Synchronized
     fun start(playback: MediaPlaybackChannel?) {
         if (playback == null) return
         if (channel === playback) return
         stop()
         channel = playback
-        lastKey = null
+        lastMetadata = null
         lastState = null
         CarLifeHijack.addMediaInfoListener(mediaListener)
         MediaSessionsState.addListener(stateListener)
@@ -92,14 +127,19 @@ class AapNowPlaying(
         diag("AA nowplaying start channel=${playback.id}")
     }
 
+    @Synchronized
     fun stop() {
         if (channel == null) return
         CarLifeHijack.removeMediaInfoListener(mediaListener)
         MediaSessionsState.removeListener(stateListener)
         handler.removeCallbacks(tick)
         channel = null
-        lastKey = null
+        navigationGuide = null
+        lastNavigationOverlay = false
+        generation++
+        lastMetadata = null
         lastState = null
+        metadataWorker.execute { artworkCache.clear() }
     }
 
     /**
@@ -118,6 +158,16 @@ class AapNowPlaying(
      */
     private fun pushFromMediaState() {
         if (channel == null) return
+        val requestedGeneration = generation
+        metadataWorker.execute {
+            if (channel != null && generation == requestedGeneration) {
+                pushSnapshot(requestedGeneration)
+            }
+        }
+    }
+
+    /** 图片编码及报文构造均在后台串行执行，事件排队后读取最新快照。 */
+    private fun pushSnapshot(requestedGeneration: Long) {
         val carlif = CarLifeHijack.latestSongMediaInfo
         val carlifFresh = isFresh(CarLifeHijack.latestMediaInfoAtMillis)
         val np = MediaSessionsState.nowPlaying
@@ -131,36 +181,60 @@ class AapNowPlaying(
             } else {
                 ((np?.durationMs ?: 0L) / 1000L).toInt()
             }
-        // 只有 CarLife 那边有封面字节；MediaSession 的封面是 Bitmap，压成 JPEG 要
-        // 几十毫秒且这层跑在主线程，先不发——车机卡片没封面好过卡一下。
-        val art = if (carlifFresh) carlif?.albumArt else null
+        val sessionArt =
+            np?.art?.takeIf {
+                !carlifFresh ||
+                    AapArtworkCache.sameTrack(np.title, np.artist, carlif?.song, carlif?.artist)
+            }
+        val art = artworkCache.resolve(sessionArt, if (carlifFresh) carlif?.albumArt else null)
 
         val lyric = freshCarLifeLyric() ?: freshNotificationLyric()
-        if (song.isNullOrBlank() && artist.isNullOrBlank() && lyric == null) return
+        val guide = navigationGuide
+        if (guide == null && song.isNullOrBlank() && artist.isNullOrBlank() && lyric.isNullOrBlank()) {
+            if (lastNavigationOverlay) {
+                emit("", "", "", 0, null, requestedGeneration, navigationOverlay = false)
+            }
+            return
+        }
+        val overlayArt =
+            guide?.artwork?.let { bytes ->
+                runCatching {
+                    val bitmap =
+                        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            ?: return@runCatching null
+                    ByteArrayOutputStream()
+                        .use { out ->
+                            if (bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)) out.toByteArray() else null
+                        }.also { bitmap.recycle() }
+                }.getOrNull()
+            }
         emit(
-            song = lyric ?: song.orEmpty(),
+            song = guide?.title ?: lyric ?: song.orEmpty(),
             // 有歌词时把「歌名-歌手」降到副标题，与 CarPlay 侧 `0x5001` 同一套取舍：
             // AA 的 metadata 只有 song/artist 两个文本位，歌词占位就必须让出歌名。
-            artist = if (lyric != null) joined(song.orEmpty(), artist.orEmpty()) else artist.orEmpty(),
-            album = album.orEmpty(),
+            artist =
+                guide?.road?.ifBlank { "   " }
+                    ?: if (lyric != null) joined(song.orEmpty(), artist.orEmpty()) else artist.orEmpty(),
+            album = if (guide != null) song?.takeIf { it.isNotBlank() } ?: "暂无音乐" else album.orEmpty(),
             duration = duration,
-            art = art,
+            art = overlayArt ?: if (guide == null) art else null,
+            requestedGeneration = requestedGeneration,
+            navigationOverlay = guide != null,
         )
     }
 
+    @Synchronized
     private fun emit(
         song: String,
         artist: String,
         album: String,
         duration: Int,
         art: ByteArray?,
+        requestedGeneration: Long,
+        navigationOverlay: Boolean,
     ) {
         val ch = channel ?: return
-        if (song.isBlank() && artist.isBlank()) return
-        // 指纹含 song：歌词每换一行都要重推，只按 songId 去重会把整首歌的歌词挡在门外。
-        val key = "$song|$artist|$album|$duration"
-        if (key == lastKey) return
-        lastKey = key
+        if (requestedGeneration != generation) return
         val b =
             MediaPlaybackMetadata
                 .newBuilder()
@@ -169,10 +243,14 @@ class AapNowPlaying(
                 .setAlbum(album)
         if (duration > 0) b.setDurationSeconds(duration)
         art?.takeIf { it.isNotEmpty() }?.let { b.setAlbumArt(ByteString.copyFrom(it)) }
-        runCatching { ch.metadata(b.build()) }
+        val metadata = b.build()
+        if (metadata == lastMetadata) return
+        runCatching { ch.metadata(metadata) }
             .onSuccess {
+                lastMetadata = metadata
+                lastNavigationOverlay = navigationOverlay
                 Log.i(TAG, "metadata $song - $artist")
-                diag("AA nowplaying metadata $song - $artist")
+                diag("AA nowplaying metadata $song - $artist art=${art?.size ?: 0}B")
             }.onFailure { Log.w(TAG, "metadata failed", it) }
     }
 
@@ -220,7 +298,7 @@ class AapNowPlaying(
         val state =
             if (playing) {
                 MediaPlaybackStatus.State.PLAYING
-            } else if (lastKey != null) {
+            } else if (lastMetadata != null) {
                 MediaPlaybackStatus.State.PAUSED
             } else {
                 MediaPlaybackStatus.State.STOPPED

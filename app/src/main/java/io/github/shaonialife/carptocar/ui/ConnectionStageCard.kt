@@ -67,9 +67,17 @@ class ConnectionStageCard(
                 s.transport,
                 s.identity,
                 s.videoFrames,
+                s.videoDataSent,
+                s.videoDataWritten,
                 s.videoAcks,
+                s.videoDropped,
+                s.videoPending,
+                s.videoAckLatencyMs,
                 s.videoFocused,
+                s.videoFocusHeard,
                 s.audioStreams,
+                s.displayMargins,
+                s.contentSize,
             ).joinToString("|")
         if (signature == lastSignature) return
         lastSignature = signature
@@ -178,31 +186,41 @@ class ConnectionStageCard(
             "   ·   音频 " to neutral,
             if (s.audioChannelReady) yes("已启动") else no("未启动"),
             "   ·   焦点 " to neutral,
-            if (s.videoFocused) yes("投影") else no("未投影"),
+            when {
+                !s.videoFocusHeard -> no("等待车机回报")
+                s.videoFocused -> yes("投影")
+                else -> no("车机未投影")
+            },
         )
         facts(
             display,
-            "车机 " to neutral,
+            "协商帧 " to neutral,
             (s.displaySize ?: "待获取") to neutral,
-            "   ·   " to neutral,
-            (s.videoFormat ?: "码流待确认") to if (s.videoFormat != null) success else neutral,
-            "   ·   AA 帧 " to neutral,
-            s.videoFrames.toString() to if (s.videoFrames > 0) success else neutral,
+            "   ·   边距 " to neutral,
+            (s.displayMargins ?: "待获取") to neutral,
+            "   ·   有效区 " to neutral,
+            (s.contentSize ?: "待获取") to neutral,
+            "   ·   SPS 实际码流 " to neutral,
+            (s.videoFormat ?: "待确认") to if (s.videoFormat != null) success else neutral,
         )
         facts(
             timing,
-            "音频流 " to neutral,
-            (s.audioStreams ?: "—") to if (s.audioChannelReady) success else neutral,
+            "AA 输入帧 " to neutral,
+            s.videoFrames.toString() to neutral,
+            "   ·   DATA 入队/写出 " to neutral,
+            "${s.videoDataSent}/${s.videoDataWritten}" to if (s.videoDataWritten > 0) success else neutral,
             "   ·   ACK " to neutral,
             s.videoAcks.toString() to neutral,
-            "   ·   源帧 " to neutral,
-            s.sourceFrames.toString() to neutral,
+            "   ·   排队/丢弃 " to neutral,
+            "${s.videoPending}/${s.videoDropped}" to neutral,
+            "   ·   ACK 耗时 ${s.videoAckLatencyMs}ms" to neutral,
         )
         facts(
             tcp,
-            "传输 " to neutral,
-            (s.transport ?: "—") to neutral,
-            "（AA 通道）" to neutral,
+            "音频流 " to neutral,
+            (s.audioStreams ?: "—") to if (s.audioChannelReady) success else neutral,
+            "   ·   CarLife 源帧 " to neutral,
+            s.sourceFrames.toString() to neutral,
         )
     }
 

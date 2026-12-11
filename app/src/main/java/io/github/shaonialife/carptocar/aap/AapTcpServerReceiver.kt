@@ -3,10 +3,10 @@ package io.github.shaonialife.carptocar.aap
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import io.github.shaonialife.carptocar.aap.egress.ChannelOrchestrator
 import io.github.shaonialife.carptocar.aap.egress.EgressChannel
 import kotlin.concurrent.thread
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * DHU ADB 隧道调试入口。仅用于本地联调：收到广播后把 LinkRouter 切到 AA，

@@ -2,9 +2,10 @@ package io.github.shaonialife.carptocar.aap.cert
 
 import android.content.Context
 import android.content.pm.PackageManager
-import android.util.Log
+import android.util.AtomicFile
 import net.prototux.aare.aap.PhoneIdentity
 import net.prototux.aare.aap.cert.SelfSignedCertificate
+import org.json.JSONObject
 import java.io.File
 import java.security.KeyFactory
 import java.security.cert.CertificateFactory
@@ -15,18 +16,19 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicBoolean
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * Phone TLS identities for native AAP egress.
  *
- * Prefer the CarService leaf extracted from the **installed** Android Auto
+ * Prefer the longest-lasting confirmed download or CarService leaf extracted from the **installed** Android Auto
  * (`com.google.android.projection.gearhead`) APK — no manual import. Falls back to a
  * generated self-signed certificate for open-source head units that do not check the chain.
  *
  * Refresh policy:
  * - Triggered by status page / AAP arm / boot / [AaCertPackageReceiver] on gearhead install·update
  * - Re-extract when installed gearhead [versionCode] differs from the saved meta
- * - Near-expiry / expired only **warns** (same APK cannot renew the leaf); user must update AA
+ * - Local extraction cannot renew a leaf from the same APK; settings also offer a confirmed online download
  * - Uninstalling AA does **not** delete a previously saved CarService identity
  */
 object PhoneCertStore {
@@ -92,12 +94,16 @@ object PhoneCertStore {
                     hasCarService -> {
                         val days = daysRemaining
                         val dayHint = if (days != null) "，大约还能用 $days 天" else ""
-                        if (gearheadInstalled) {
+                        if (!lastError.isNullOrBlank()) {
+                            "更新提取失败，已保留现有连车信息$dayHint；可重试准备或下载更新"
+                        } else if (gearheadInstalled) {
                             "已准备好，可以连车$dayHint"
                         } else {
                             "已准备好，可以连车$dayHint（即使卸了 Android Auto 也还能用）"
                         }
                     }
+                    gearheadInstalled && !lastError.isNullOrBlank() ->
+                        "连车信息提取失败，当前仅可用自签证书；请重试准备或下载更新"
                     gearheadInstalled -> "已安装 Android Auto，但还没准备好，请点下方按钮"
                     else ->
                         "未装 Android Auto，当前使用自签证书（可连部分车机，较严车机可能拒绝）— " +
@@ -108,7 +114,9 @@ object PhoneCertStore {
     fun status(context: Context): Status {
         val app = context.applicationContext
         val gh = gearheadInfo(app)
-        val imported = loadIdentity(File(certRoot(app), IMPORTED))
+        val downloaded = loadDownloaded(app)
+        val local = loadIdentity(File(certRoot(app), IMPORTED))
+        val imported = listOfNotNull(downloaded, local).maxByOrNull { it.certificate.notAfter }
         val notAfter = imported?.certificate?.notAfter
         val days =
             notAfter?.let {
@@ -121,14 +129,60 @@ object PhoneCertStore {
             subject = imported?.certificate?.subjectX500Principal?.name,
             notAfter = notAfter,
             daysRemaining = days,
-            modulusFingerprint = meta[META_FP] ?: imported?.let { fingerprint(it) },
+            modulusFingerprint = imported?.let { fingerprint(it) },
             gearheadInstalled = gh != null,
             gearheadVersionCode = gh?.versionCode,
             gearheadVersionName = gh?.versionName,
             lastError = meta["last_error"],
-            sourceLabel = meta[META_SOURCE],
+            sourceLabel = if (imported === downloaded && downloaded != null) CertificateDownload.SOURCE else meta[META_SOURCE],
         )
     }
+
+    /** Both PEMs commit as one file; a failed write keeps the previously confirmed identity. */
+    @Synchronized
+    fun replaceDownloaded(
+        context: Context,
+        candidate: CertificateDownload.Candidate,
+    ) {
+        val checked = CertificateDownload.validate(candidate.certificatePem, candidate.privateKeyPem)
+        val current = status(context).notAfter
+        require(current == null || checked.certificate.notAfter.after(current)) { "新证书有效期没有延长，已保留当前证书" }
+        val content =
+            JSONObject()
+                .put("certificate", checked.certificatePem)
+                .put("privateKey", checked.privateKeyPem)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+        val file = downloadedFile(context)
+        val stream = file.startWrite()
+        try {
+            stream.write(content)
+            file.finishWrite(stream)
+        } catch (e: Exception) {
+            file.failWrite(stream)
+            throw e
+        }
+    }
+
+    private fun downloadedFile(context: Context): AtomicFile = AtomicFile(File(certRoot(context), "downloaded.json"))
+
+    @Synchronized
+    private fun loadDownloaded(context: Context): PhoneIdentity? =
+        try {
+            val json = JSONObject(downloadedFile(context).openRead().use { it.readBytes().toString(Charsets.UTF_8) })
+            val certificates =
+                CertificateFactory
+                    .getInstance("X.509")
+                    .generateCertificates(json.getString("certificate").byteInputStream())
+                    .map { it as X509Certificate }
+            val key =
+                KeyFactory
+                    .getInstance("RSA")
+                    .generatePrivate(PKCS8EncodedKeySpec(pemBody(json.getString("privateKey"))))
+            PhoneIdentity(certificates.first(), key, certificates.drop(1))
+        } catch (_: Exception) {
+            null
+        }
 
     /**
      * Ensure CarService material is present and matches the currently installed gearhead
@@ -227,12 +281,14 @@ object PhoneCertStore {
         return status(app)
     }
 
-    /** Identities offered to AAP in order: CarService first, then self-signed. */
+    /** Google identities, longest-lasting first, followed by the generated self-signed identity. */
     fun identities(context: Context): List<PhoneIdentity> {
         val app = context.applicationContext
         ensureSelfSigned(app)
         val out = ArrayList<PhoneIdentity>(2)
+        loadDownloaded(app)?.let { out += it }
         loadIdentity(File(certRoot(app), IMPORTED))?.let { out += it }
+        out.sortByDescending { it.certificate.notAfter }
         loadIdentity(File(certRoot(app), GENERATED))?.let { out += it }
         return out
     }

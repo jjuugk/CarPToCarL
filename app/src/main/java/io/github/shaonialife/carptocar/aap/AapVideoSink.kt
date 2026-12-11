@@ -1,153 +1,308 @@
 package io.github.shaonialife.carptocar.aap
 
-import android.util.Log
+import android.content.Context
+import android.graphics.Rect
+import android.os.SystemClock
+import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.video.VideoSink
 import net.prototux.aare.aap.host.AapFrameBridge
-import java.util.concurrent.atomic.AtomicBoolean
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
- * AA 协议的画面落点（实现主仓 [VideoSink] 契约）。
+ * AA source validation and delivery to the car head unit.
  *
- * 这是"中间切换层"里 AA 那一支的视频实现：CarLife 源的 Annex-B 帧经 LinkRouter
- * 直通到这里，再由 [AapFrameBridge] 装进 AARE 的 VideoChannel。CarPlay 的 VideoSender
- * 与本类互不相干——选中哪个协议，源就往哪个 sink 喂。
- *
- * 会话未建立时 isRunning=false，源会缓存等重连（与 AirPlay 语义一致），不丢参考帧。
+ * 三条路径，按开销从低到高：
+ * - 直通：源帧尺寸 == 车机画布（1920×1080）时原样交给 [AapFrameBridge]（零转码）。
+ * - 摆位重编码：车机声明了边距、且开着「按有效区申请」时，CarLife 按有效区
+ *   （1412×654）编码，这里解码 → GL 画进 1920×1080 画布的中心矩形 → 重编码。
+ *   车机只显示中间那块，所以画面既不变形也不被裁。
+ * - 本地彩条：设置页的测试开关打开时自产一条 Baseline 码流，不接 CarLife 源。
  */
-class AapVideoSink : VideoSink {
-    companion object {
-        private const val TAG = "AapVideoSink"
-    }
-
-    @Volatile private var bridge: AapFrameBridge? = null
-
-    @Volatile private var running = AtomicBoolean(false)
-    private var ptsBaseNanos = System.nanoTime()
-
-    // 是否已给 AARE 种过 codec config；帧内自带 SPS/PPS 时按需补种，避免
-    // 源晚于 attach 才出参数集导致 AapFrameBridge 一直丢帧（DHU 卡 "Waiting for phone"）
-    @Volatile private var csdSeeded = false
-
-    // 节流诊断：每 40 帧打一次，确认源帧是否真的喂进 AA sink（DHU "Waiting for phone" 排障用）
-    private var frameCount = 0
+class AapVideoSink(
+    private val onDiagnostic: ((String) -> Unit)? = null,
+) : VideoSink {
+    private var bridge: AapFrameBridge? = null
+    /** 彩条或摆位重编码时存在；直通时为 null。 */
+    private var pipeline: AaCodecPipeline? = null
+    /** 有效区在整帧画布里的矩形；null = 直通。 */
+    private var placement: Rect? = null
+    private var sourceGate = AaVideoGate(null, null)
+    private var outputGate = AaVideoGate(null, null)
+    private var sourceConfig: AaAnnexB.Config? = null
+    private var sentConfig: AaAnnexB.Config? = null
+    private var testPattern = false
+    private var expectedWidth = 0
+    private var expectedHeight = 0
+    private var frameCount = 0L
+    private var acceptedCount = 0L
     private var lastReportMs = 0L
+    private var lastReason = ""
+    private var firstIdr = false
+    private var lastPts = 0L
+    /** AAP media DATA timestamps are relative to this video stream, not phone uptime. */
+    private var ptsOriginUs: Long? = null
+    private var lastKeyRequestMs = Long.MIN_VALUE
+    private var sizeRecoveryAttempts = 0
 
-    /** 由 AapLinkManager 在视频通道就绪时绑定桥。 */
-    internal fun attachBridge(bridge: AapFrameBridge) {
+    @Synchronized
+    internal fun attachBridge(
+        bridge: AapFrameBridge,
+        context: Context,
+        width: Int,
+        height: Int,
+        fps: Int,
+        placement: Rect? = null,
+    ) {
+        detachBridge()
         this.bridge = bridge
-        ptsBaseNanos = System.nanoTime()
-        csdSeeded = false
-        frameCount = 0
-        lastReportMs = 0L
-        running.set(true)
-    }
-
-    internal fun detachBridge() {
-        running.set(false)
-        bridge = null
-        csdSeeded = false
-    }
-
-    override val isRunning: Boolean get() = running.get() && bridge != null
-
-    /** 连接阶段卡片只读：本会话已喂给 AA 的帧数 / 参数集是否已种。 */
-    internal fun stageStats(): Pair<Long, Boolean> = if (bridge != null) frameCount.toLong() to csdSeeded else 0L to false
-
-    /** 单调微秒时间戳（相对会话起点），避免墙钟跳变影响车机 PTS 判定。 */
-    private fun nextPtsUs(): Long = (System.nanoTime() - ptsBaseNanos) / 1_000L
-
-    override fun seedCsd(annexB: ByteArray) {
-        val b = bridge
-        b?.seedCsd(annexB)
-        csdSeeded = true
-        Log.i(TAG, "seedCsd ${annexB.size}B bridge=${b != null}")
-    }
-
-    /** 从 Annex-B 里挑出 SPS(7)+PPS(8) 连续段；没有则返回 null。 */
-    private fun extractCsd(data: ByteArray): ByteArray? {
-        val starts = mutableListOf<Int>()
-        var i = 0
-        while (i + 3 < data.size) {
-            val sc =
-                when {
-                    data[i] == 0.toByte() && data[i + 1] == 0.toByte() && data[i + 2] == 1.toByte() -> 3
-                    i + 4 < data.size &&
-                        data[i] == 0.toByte() &&
-                        data[i + 1] == 0.toByte() &&
-                        data[i + 2] == 0.toByte() &&
-                        data[i + 3] == 1.toByte() -> 4
-                    else -> 0
-                }
-            if (sc > 0) {
-                starts.add(i)
-                i += sc
+        expectedWidth = width
+        expectedHeight = height
+        testPattern = AaVideoOptions.read(context).testPattern
+        // 只有「有效区确实小于整帧」才需要摆位；尺寸相同的车机保持直通（逐字节不变）。
+        this.placement =
+            if (testPattern) {
+                null
             } else {
-                i++
+                placement?.takeIf { it.width() > 0 && it.height() > 0 && (it.width() != width || it.height() != height) }
             }
-        }
-        if (starts.size < 2) return null
-        var spsAt = -1
-        var ppsEnd = -1
-        for (idx in starts.indices) {
-            val body = starts[idx] + 3
-            if (body >= data.size) continue
-            // NAL header 可能在 3 字节起始码后还有前导零，往后找第一个非 0 字节
-            var h = body
-            while (h < data.size && data[h] == 0.toByte()) h++
-            if (h >= data.size) continue
-            when (data[h].toInt() and 0x1F) {
-                7 -> if (spsAt < 0) spsAt = starts[idx]
-                8 -> ppsEnd = if (idx + 1 < starts.size) starts[idx + 1] else data.size
+        val content = this.placement
+        sourceGate =
+            when {
+                testPattern -> AaVideoGate(null, null)
+                content != null -> AaVideoGate(content.width(), content.height())
+                else -> AaVideoGate(width, height)
             }
+        outputGate = if (testPattern) AaVideoGate(null, null) else AaVideoGate(width, height)
+        frameCount = 0
+        acceptedCount = 0
+        lastReportMs = 0
+        firstIdr = false
+        lastPts = 0
+        ptsOriginUs = null
+        lastKeyRequestMs = Long.MIN_VALUE
+        sizeRecoveryAttempts = 0
+        lastReason = ""
+        val mode =
+            when {
+                testPattern -> "test-pattern"
+                content != null -> "transcode"
+                else -> "passthrough"
+            }
+        diagnostic(
+            "AA video mode=$mode target=${width}x$height@$fps profile=Baseline " +
+                (content?.let { "layout=inset content=${it.left},${it.top}+${it.width()}x${it.height()}" } ?: "layout=full"),
+        )
+        when {
+            testPattern ->
+                pipeline =
+                    AaCodecPipeline(
+                        width,
+                        height,
+                        fps,
+                        testPattern = true,
+                        output = { bytes, pts -> synchronized(this) { if (this.bridge === bridge) deliver(bytes, pts) } },
+                        requestSourceIdr = { CarLifeHijack.requestAaKeyFrame() },
+                        log = ::diagnostic,
+                    )
+            content != null ->
+                pipeline =
+                    AaCodecPipeline(
+                        width,
+                        height,
+                        fps,
+                        testPattern = false,
+                        output = { bytes, pts -> synchronized(this) { if (this.bridge === bridge) deliver(bytes, pts) } },
+                        requestSourceIdr = { CarLifeHijack.requestAaKeyFrame() },
+                        log = ::diagnostic,
+                        content = content,
+                    )
         }
-        return if (spsAt >= 0 && ppsEnd > spsAt) data.copyOfRange(spsAt, ppsEnd) else null
     }
 
+    @Synchronized
+    internal fun detachBridge() {
+        bridge = null
+        pipeline?.close()
+        pipeline = null
+        placement = null
+        sourceConfig = null
+        sentConfig = null
+    }
+
+    override val isRunning: Boolean get() = synchronized(this) { bridge != null }
+
+    @Synchronized
+    internal fun stageStats(): Pair<Long, Boolean> = if (bridge == null) 0L to false else acceptedCount to (sentConfig != null)
+
+    @Synchronized
+    override fun seedCsd(annexB: ByteArray) {
+        if (testPattern || bridge == null) return
+        if (sourceGate.seed(annexB)) {
+            sourceConfig = sourceGate.config
+            diagnostic("AA source parameters ${sourceConfig?.describe()}")
+        }
+    }
+
+    @Synchronized
     override fun submitH264(
         data: ByteArray,
         keyFrame: Boolean,
         sourceTimestampMs: Long?,
     ): Boolean {
-        val b = bridge
-        if (!csdSeeded && b != null) {
-            extractCsd(data)?.let {
-                b.seedCsd(it)
-                csdSeeded = true
+        if (bridge == null || testPattern) return false
+        frameCount++
+        val nals = AaAnnexB.nals(data)
+        val actualIdr = nals.any { it.type == 5 }
+        AaAnnexB.config(data)?.let { next ->
+            if (!next.sameAs(sourceConfig)) {
+                sourceConfig = next
+                diagnostic("AA source parameters ${next.describe()} nals=${nals.map { it.type }}")
             }
         }
-        val ok = b?.feed(data, nextPtsUs(), keyFrame, config = false) ?: false
-        frameCount++
-        val now = System.currentTimeMillis()
-        if (now - lastReportMs >= 2000) {
-            Log.i(
-                TAG,
-                "frames=$frameCount lastOk=$ok bridge=${b != null} " +
-                    "size=${data.size} key=$keyFrame csd=$csdSeeded running=$isRunning",
-            )
-            lastReportMs = now
+        // 摆位重编码：源帧就是有效区（1412×654），尺寸与车机画布不同，这里不再做尺寸门控，
+        // 交给解码器按 SPS 解、GL 画进中心矩形、编码器重编 1920×1080。
+        if (placement != null) {
+            val pipe = pipeline ?: return false
+            if (actualIdr && !firstIdr) {
+                firstIdr = true
+                diagnostic("AA source first IDR nals=${nals.map { it.type }} ${sourceConfig?.describe()} engineKey=$keyFrame")
+            }
+            // 解码器靠码流里的 SPS 定位尺寸；IDR 前补一组当前 SPS/PPS，引擎没随帧带参数时也不会卡死。
+            val bytes =
+                if (actualIdr && sourceConfig != null) {
+                    sourceConfig!!.annexB() + AaAnnexB.normalize(data)
+                } else {
+                    AaAnnexB.normalize(data)
+                }
+            return pipe.submit(bytes, mediaPtsUs())
         }
-        return ok
+        if (!sourceGate.accept(data)) {
+            reportGate(sourceGate.reason)
+            return false
+        }
+        val cfg = sourceGate.config ?: return false
+        if (actualIdr && !firstIdr) {
+            firstIdr = true
+            diagnostic("AA source first IDR nals=${nals.map { it.type }} ${cfg.describe()} engineKey=$keyFrame")
+        }
+        if (AaAnnexB.hasBSlice(nals)) diagnosticThrottled("source-B-slice-present")
+        if (cfg.profile != 66) diagnosticThrottled("source-profile-${cfg.profile}-differs-from-AA-Baseline")
+        val bytes = if (actualIdr) cfg.annexB() + AaAnnexB.normalize(data) else AaAnnexB.normalize(data)
+        val pts = mediaPtsUs()
+        val accepted = deliver(bytes, pts)
+        reportFlow(accepted)
+        return accepted
     }
 
+    private fun deliver(
+        data: ByteArray,
+        pts: Long,
+    ): Boolean {
+        val b = bridge ?: return false
+        val nals = AaAnnexB.nals(data)
+        val idr = nals.any { it.type == 5 }
+        val nextConfig = AaAnnexB.config(data)
+        val hasSlice = nals.any { it.type == 1 || it.type == 5 }
+
+        // MediaCodec reports the encoder's SPS/PPS in a config-only output buffer before
+        // the first IDR.  That buffer is required by AARE/3874, but AaVideoGate quite
+        // correctly calls it "parameters-only" and would otherwise reject it before it
+        // can reach the bridge.  Seed the wire codec config first, then wait for a slice.
+        if (nextConfig != null && !nextConfig.sameAs(sentConfig)) {
+            if (sentConfig != null) b.onSourceRestart()
+            outputGate.seed(nextConfig.annexB())
+            b.seedCsd(nextConfig.annexB())
+            sentConfig = nextConfig
+            diagnostic("AA output parameters ${nextConfig.describe()} nals=${nals.map { it.type }}")
+        }
+        if (!hasSlice) return nextConfig != null
+
+        if (!outputGate.accept(data)) return false
+        val cfg = outputGate.config ?: return false
+        if (!cfg.sameAs(sentConfig)) {
+            b.onSourceRestart()
+            b.seedCsd(cfg.annexB())
+            sentConfig = cfg
+            diagnostic("AA output parameters ${cfg.describe()} nals=${nals.map { it.type }}")
+        }
+        val stamp = maxOf(pts, lastPts + 1)
+        lastPts = stamp
+        val accepted = b.feed(data, stamp, idr, config = false)
+        if (accepted) acceptedCount++
+        if (testPattern || placement != null) reportFlow(accepted)
+        return accepted
+    }
+
+    private fun reportGate(reason: String) {
+        if (reason != lastReason) {
+            diagnostic("AA video gate=$reason target=${expectedWidth}x$expectedHeight source=${sourceGate.config?.describe()}")
+            lastReason = reason
+        }
+        if (reason == "source-size-mismatch" && sizeRecoveryAttempts < 2 && requestSourceIdr()) sizeRecoveryAttempts++
+    }
+
+    private fun diagnosticThrottled(reason: String) {
+        if (reason != lastReason) {
+            lastReason = reason
+            diagnostic("AA video diagnostic: $reason")
+        }
+    }
+
+    private fun reportFlow(accepted: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReportMs < 2_000) return
+        lastReportMs = now
+        diagnostic("AA video flow sourceFrames=$frameCount accepted=$acceptedCount lastEnqueued=$accepted ${bridge?.diagnosticState()}")
+    }
+
+    private fun diagnostic(line: String) {
+        Log.i("AapVideoSink", line)
+        onDiagnostic?.invoke(line)
+    }
+
+    private fun mediaPtsUs(): Long {
+        val now = SystemClock.elapsedRealtimeNanos() / 1_000
+        val origin = ptsOriginUs ?: now.also { ptsOriginUs = it }
+        return (now - origin).coerceAtLeast(lastPts + 1)
+    }
+
+    @Synchronized
     override fun onSourceRestart(reason: String) {
-        // 只清 config 态、等下一个 IDR；不重置帧计数器（nonce 复用会让 AEAD 校验失败）。
+        if (testPattern) return
+        diagnostic("AA source restart: $reason")
+        sourceGate = AaVideoGate(placement?.width() ?: expectedWidth, placement?.height() ?: expectedHeight)
+        outputGate = AaVideoGate(expectedWidth, expectedHeight)
+        sourceConfig = null
+        sentConfig = null
+        firstIdr = false
+        pipeline?.resetSource()
         bridge?.onSourceRestart()
-        csdSeeded = false
-        ptsBaseNanos = System.nanoTime()
     }
 
-    override fun noteWriteStall() {
-        // AA 侧的背压由 AARE VideoChannel 的 ACK 窗口自行管理，这里只做观测占位。
+    private fun requestSourceIdr(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (lastKeyRequestMs != Long.MIN_VALUE && now - lastKeyRequestMs < 3_000) return false
+        lastKeyRequestMs = now
+        return CarLifeHijack.requestAaKeyFrame()
     }
 
+    @Synchronized
     override fun requestKeyFrame(): Boolean {
-        bridge?.requestKeyFrame()
-        return bridge != null
+        val b = bridge ?: return false
+        b.requestKeyFrame()
+        outputGate.requestIdr()
+        return if (pipeline != null) {
+            pipeline?.requestKeyFrame()
+            true
+        } else {
+            sourceGate.requestIdr()
+            requestSourceIdr()
+        }
     }
+
+    override fun noteWriteStall() = Unit
 
     override fun pushNotice(lines: List<String>): Boolean = false
 
-    override fun stop() {
-        detachBridge()
-    }
+    override fun stop() = detachBridge()
 }

@@ -6,10 +6,10 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import net.prototux.aare.aap.AapSession
 import net.prototux.aare.aap.channels.sendBatteryStatus
 import java.util.concurrent.atomic.AtomicBoolean
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * Control-channel battery status (msg 23) for the HU status bar.

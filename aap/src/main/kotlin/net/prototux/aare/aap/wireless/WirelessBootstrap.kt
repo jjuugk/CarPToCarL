@@ -79,6 +79,8 @@ class WirelessBootstrapException(
      * timeout: one that waits for the phone to ask, see [WirelessBootstrap.Options.phoneStartDelayMs].
      */
     val noStartRequest: Boolean = false,
+    /** The head unit restarted its setup before the phone connected to the announced AAP port. */
+    val setupRestarted: Boolean = false,
 ) : Exception(message, cause)
 
 /**
@@ -215,6 +217,10 @@ class WirelessBootstrap(
     /** The link pinger runs (see [Options.pingIntervalMs]). */
     private var linkPinging = false
     private val adapterOrder = options.handshake == WirelessHandshake.ADAPTER
+    /** Guards [sessionUp] and [setupRestarted]: TCP connect races the RFCOMM reader. */
+    private val sessionLock = Any()
+    private var sessionUp = false
+    private var setupRestarted = false
     /** WPP version (major, minor) from the head unit's WifiVersionRequest; null before one (or if unparsable). */
     @Volatile private var headUnitVersion: Pair<Int, Int>? = null
 
@@ -250,7 +256,7 @@ class WirelessBootstrap(
             state = State.READY
             log.i("wireless: on the head unit's network, AAP server at $ip:${endpoint.port}")
             listener.onReady(ip, endpoint.port)
-            if (options.holdLink) hold()
+            if (options.holdLink) hold(endpoint.port)
             state = State.DONE
         } catch (e: Throwable) {
             state = State.FAILED
@@ -258,6 +264,15 @@ class WirelessBootstrap(
             if (e is WirelessBootstrapException) throw e
             throw WirelessBootstrapException("wireless bootstrap failed: ${e.message}", cause = e)
         }
+    }
+
+    /**
+     * Marks the AAP TCP session as connected. A false result means the head unit restarted its
+     * setup first, so the caller must discard the socket to the old endpoint.
+     */
+    fun sessionConnected(): Boolean = synchronized(sessionLock) {
+        if (!setupRestarted) sessionUp = true
+        sessionUp
     }
 
     /** Ends the bootstrap or the held link: closes both streams, which unblocks [run]. Idempotent. */
@@ -558,18 +573,37 @@ class WirelessBootstrap(
 
     // ---- phase 3: keep the link while the session runs ----
 
-    private fun hold() {
+    private fun hold(port: Int) {
         while (true) {
             when (val event = inbox.take()) {
                 is Inbound.End -> {
                     if (!closed.get()) log.i("wireless: head unit closed the Bluetooth link" + (event.error?.let { " ($it)" } ?: ""))
                     return
                 }
-                is Inbound.Message -> when (event.frame.id) {
-                    WppMessageId.INFO_RESPONSE -> log.d("wireless: late ${event.frame}")
+                is Inbound.Message -> when {
+                    event.frame.id == WppMessageId.INFO_RESPONSE -> log.d("wireless: late ${event.frame}")
+                    restartsSetup(event.frame, port) -> {
+                        log.w("wireless: the head unit restarted setup before the AAP TCP connection was up")
+                        throw WirelessBootstrapException(SETUP_RESTARTED, WppStatus.WIFI_NETWORK_UNAVAILABLE, setupRestarted = true)
+                    }
                     else -> onOtherMessage(event.frame)
                 }
             }
+        }
+    }
+
+    /** Detect a new setup while the phone is still connecting to the old AAP endpoint. */
+    private fun restartsSetup(frame: WppFrame, port: Int): Boolean {
+        val newSetup = when (frame.id) {
+            WppMessageId.VERSION_REQUEST -> true
+            WppMessageId.START_REQUEST ->
+                runCatching { WifiStartRequest.parseFrom(frame.payload).port }.getOrNull()?.let { it != port } == true
+            else -> false
+        }
+        if (!newSetup) return false
+        return synchronized(sessionLock) {
+            if (!sessionUp) setupRestarted = true
+            setupRestarted
         }
     }
 
@@ -678,6 +712,9 @@ class WirelessBootstrap(
     }
 
     companion object {
+        /** The reason a wireless attempt should be redialled against a fresh endpoint. */
+        const val SETUP_RESTARTED = "the head unit restarted its wireless setup"
+
         private val MAC = Regex("^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
         private const val FAIL_LINGER_MS = 300L
 

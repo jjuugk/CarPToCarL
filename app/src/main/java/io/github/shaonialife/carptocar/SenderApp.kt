@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
+import io.github.shaonialife.carptocar.aap.AapAppLog
+import io.github.shaonialife.carptocar.aap.AaEffectiveSizeOption
+import io.github.shaonialife.carptocar.aap.AaStartAfterFocusOption
 import io.github.shaonialife.carptocar.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
 import io.github.shaonialife.carptocar.airplay.WallClockTimingOption
@@ -48,6 +51,7 @@ class SenderApp : Application() {
         // 之后的部分。必须在这里写（Application 是进程最早入口），晚于任何业务日志
         // 都会让它被算进「历史」。
         DebugFileLog.markSessionStart(this)
+        AapAppLog.install(this)
         // 自动拉起的两条通道在进程启动时对齐偏好：ACL_CONNECTED 组件随开关启停，
         // 伴生设备的系统观察按「目标车机 + 开关」同步（未关联时是空操作）。
         // ACL_DISCONNECTED 刻意不在此列——30 秒收摊必须常驻。
@@ -57,6 +61,10 @@ class SenderApp : Application() {
         VideoCanvasMode.load(this)
         // 首帧策略（缓存关键帧立即起播 / 等引擎当期 IDR）——attach 时读一次
         FirstFramePolicy.load(this)
+        // AA 视频 START 时机（默认开）：先拿投影焦点再 START。
+        AaStartAfterFocusOption.load(this)
+        // AA 下 CarLife 分辨率申请口径（默认按有效区）——边距为 0 的车机行为不变。
+        AaEffectiveSizeOption.load(this)
         // 「使用车机 GPS」开关（默认开）——iAP2 收帧线程每秒会读，启动时载入一次即可
         CarGpsOption.load(this)
         // 方向盘语音键手势（默认开）：短按三次重启音频。按键线程每按一次都会读
@@ -161,13 +169,18 @@ class SenderApp : Application() {
             val port = flag.readText().trim().toIntOrNull() ?: 5277
             flag.delete()
             // 已经在监听说明上一次已消费，别再开第二个 ServerSocket。
-            if (io.github.shaonialife.carptocar.aap.AapLinkManager.tcpServerPort() != null) return
+            if (io.github.shaonialife.carptocar.aap.AapLinkManager
+                    .tcpServerPort() != null
+            ) {
+                return
+            }
             io.github.shaonialife.carptocar.aap.egress.ChannelOrchestrator.switchTo(
                 this,
                 io.github.shaonialife.carptocar.aap.egress.EgressChannel.CHANNEL_AAP,
             )
             // connectTcpServer 只做 bind + 起 accept 线程，主线程调用不会阻塞。
-            io.github.shaonialife.carptocar.aap.AapLinkManager.connectTcpServer(port)
+            io.github.shaonialife.carptocar.aap.AapLinkManager
+                .connectTcpServer(port)
         }
     }
 

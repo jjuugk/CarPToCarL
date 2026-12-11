@@ -10,6 +10,10 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.aap.AapLinkManager
+import io.github.shaonialife.carptocar.aap.AapProjectionService
+import io.github.shaonialife.carptocar.protocol.LinkProtocol
+import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.service.CarIdleReceiver
 import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.util.DebugFileLog
@@ -88,6 +92,19 @@ object CarIdleGuard {
 
     /** 闹钟到点：[CarIdleReceiver] 转交进来，这里判定要不要真的收摊。 */
     fun onTimeout(context: Context) {
+        // AA 有线：收摊不由蓝牙驱动。USB 还插着就说明会话有意继续（车机怠速久/熄火前
+        // 蓝牙自己会掉，画面照旧在跑），这一轮计时直接作废——也不再排 10 秒复查，
+        // 否则就是一条永远在跑的唤醒闹钟。真正的收摊触发是 USB 拔出（见
+        // `AapUsbDetachReceiver`），那条路径会重新排计时。
+        if (LinkRouter.current == LinkProtocol.AA && AapLinkManager.isActive()) {
+            cancel(context)
+            lastNoticeVerdict = null
+            DebugFileLog.append(
+                context,
+                "IDLE: 当前 AA 有线会话仍在（USB 链路），本次蓝牙计时作废——收摊改由 USB 拔出驱动",
+            )
+            return
+        }
         val verdict =
             CarIdlePolicy.onIdleTimeout(
                 aclConnected = CarApproachPrefs.aclConnected(context),
@@ -175,10 +192,21 @@ object CarIdleGuard {
         if (suppressAutoStart && CarApproachPrefs.aclConnected(context)) {
             CarApproachPrefs.setSuppressed(context, true)
         }
-        runCatching { SessionController.disconnect(context) }
-            .onFailure {
-                DebugFileLog.append(context, "IDLE: 断开过程异常（${it.javaClass.simpleName}），继续收尾")
-            }
+        // 收尾必须按当前协议分流：`SessionController.disconnect()` 是 CarPlay 的收尾
+        // （退役 iAP2/RFCOMM、停 BT 服务），对 AA 会话是空操作——AA 的会话在
+        // `AapLinkManager.host` 里，不 stop 就等于「杀进程前先把链路扔在地上」，
+        // 车机侧会一直等到 USB 超时才判断开。2026-12-11 有线 AA 收摊日志即此形态。
+        if (LinkRouter.current == LinkProtocol.AA) {
+            runCatching { AapProjectionService.stop(context) }
+                .onFailure {
+                    DebugFileLog.append(context, "IDLE: AA 会话停止异常（${it.javaClass.simpleName}），继续收尾")
+                }
+        } else {
+            runCatching { SessionController.disconnect(context) }
+                .onFailure {
+                    DebugFileLog.append(context, "IDLE: 断开过程异常（${it.javaClass.simpleName}），继续收尾")
+                }
+        }
         // 再显式停一次保活服务：disconnect 中途抛异常时可能没走到停止那步，
         // 而服务是 START_STICKY——「还在跑的时候把进程杀掉」会被系统重新拉起，
         // 表现为「退出后通知栏又冒出来一条」，白忙一场。

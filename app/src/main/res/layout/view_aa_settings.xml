@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/aaSettingsCard"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:visibility="gone">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_card"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_video_title"
+            android:textColor="@color/m3_primary"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAaVideoTestPattern"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="@string/aa_video_test"
+            android:textColor="@color/m3_on_surface"
+            android:thumb="@drawable/sw_thumb"
+            app:track="@drawable/sw_track" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_video_test_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAaStartAfterFocus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="@string/aa_start_after_focus"
+            android:textColor="@color/m3_on_surface"
+            android:thumb="@drawable/sw_thumb"
+            app:track="@drawable/sw_track" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_start_after_focus_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAaEffectiveCanvas"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="@string/aa_effective_canvas"
+            android:textColor="@color/m3_on_surface"
+            android:thumb="@drawable/sw_thumb"
+            app:track="@drawable/sw_track" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_effective_canvas_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_card"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_navigation_title"
+            android:textColor="@color/m3_primary"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAaNavigationGuide"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="@string/aa_navigation_enabled"
+            android:textColor="@color/m3_on_surface"
+            android:thumb="@drawable/sw_thumb"
+            app:track="@drawable/sw_track" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_navigation_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAaAmapNaviSource"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="@string/amap_navi_source_label"
+            android:textColor="@color/m3_on_surface"
+            android:thumb="@drawable/sw_thumb"
+            app:track="@drawable/sw_track" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_navigation_source_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnAaAmapDiagnose"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:minHeight="48dp"
+            android:text="@string/amap_navi_source_diagnose"
+            android:textColor="@color/m3_primary" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_card"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_cert_title"
+            android:textColor="@color/m3_primary"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/aaCertificateStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/aa_cert_self_signed"
+            android:textColor="@color/m3_on_surface"
+            android:textSize="14sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchAaTrustHeadUnit"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:minHeight="48dp"
+            android:text="@string/aa_cert_trust_headunit"
+            android:textColor="@color/m3_on_surface"
+            android:thumb="@drawable/sw_thumb"
+            app:track="@drawable/sw_track" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/aa_cert_trust_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/aaTrustStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/aa_cert_trust_status_none"
+            android:textColor="@color/m3_on_surface"
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/btnAaTrustFingerprint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="?attr/selectableItemBackground"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:minHeight="48dp"
+            android:text="@string/aa_cert_trust_button"
+            android:textColor="@color/m3_primary" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/aa_cert_download_note"
+            android:textColor="@color/m3_on_var"
+            android:textSize="12sp" />
+
+        <TextView
+            android:id="@+id/btnAaCertificateUpdate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_cta_fill"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:minHeight="48dp"
+            android:padding="12dp"
+            android:text="@string/aa_cert_update"
+            android:textColor="@color/m3_on_primary"
+            android:textStyle="bold" />
+    </LinearLayout>
+</LinearLayout>

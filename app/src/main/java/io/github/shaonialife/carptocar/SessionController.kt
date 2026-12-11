@@ -3468,10 +3468,23 @@ object SessionController {
      * 与 [isSessionRunning] 的区别很关键：后者在「点过启动连接、蓝牙服务正监听等
      * 车机回连」时也是 true，可能持续几分钟；而这里只认「画面真的在送」。
      * 车机远离后的收摊判定用这个——否则永远判为「会话还在跑」，收摊永不生效。
+     *
+     * AA（有线 AOA）走 [isAaSessionLive] 那条分支：它的画面不经过 `videoSender`，
+     * 也不是 AirPlay 的 `resourceStreams`，漏判的后果是收摊逻辑把正在投屏的会话杀掉。
      */
     fun isStreaming(): Boolean =
         videoSender?.isRunning == true ||
-            (resourceStreams != null && currentClient?.controlSessionAlive == true)
+            (resourceStreams != null && currentClient?.controlSessionAlive == true) ||
+            // AA 有线：画面由 AapLinkManager 经 AAP 视频通道送到车机，既没有 videoSender，
+            // 也没有 AirPlay 的 resourceStreams。漏掉这一条，「车机远离 30 秒收摊」会把正在
+            // 投屏的 AA 会话判成「没在推流」→ 杀进程 → 表现为 App 自己重启（2026-12-11 日志
+            // 08:59:40 IDLE → 08:59:42 进程启动）。只在当前协议是 AA 时生效，
+            // CarPlay 路径的判定结果逐字节不变。
+            (LinkRouter.current == LinkProtocol.AA && isAaSessionLive())
+
+    /** AA 会话是否 RUNNING（由 `AapLinkManager` 维护，只在协议选中 AA 时才有意义）。 */
+    private fun isAaSessionLive(): Boolean =
+        io.github.shaonialife.carptocar.aap.AapLinkManager.isConnected()
 
     /**
      * 是否**真的建起了会话**（iAP2 链路已就绪或画面已在送）——不是「正在重试」。

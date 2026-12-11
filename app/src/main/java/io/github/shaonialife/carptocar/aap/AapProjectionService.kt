@@ -1,9 +1,10 @@
 package io.github.shaonialife.carptocar.aap
 
 import android.content.Context
-import android.util.Log
+import io.github.shaonialife.carptocar.service.CarPlayService
 import net.prototux.aare.aap.Transport
 import java.util.concurrent.atomic.AtomicReference
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * 会话宿主的轻量替身（无 root）。
@@ -30,6 +31,8 @@ object AapProjectionService {
     @Volatile private var usbKillCooldownUntilMs: Long = 0L
 
     fun start(context: Context) {
+        // AA 也需要和 CarPlay 共用前台服务：通知栏状态、断开按钮和后台保活都由它提供。
+        CarPlayService.start(context)
         AapLinkManager.install(context)
         status = "started"
         Log.i(TAG, "start: manager installed")
@@ -38,6 +41,7 @@ object AapProjectionService {
 
     fun stop(context: Context) {
         AapLinkManager.stop()
+        CarPlayService.stop(context)
         boundTransport = null
         pending.set(null)
         status = "stopped"

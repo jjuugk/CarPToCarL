@@ -5,7 +5,6 @@ import android.hardware.usb.UsbManager
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
-import android.util.Log
 import net.prototux.aare.aap.AapException
 import net.prototux.aare.aap.Transport
 import java.io.BufferedOutputStream
@@ -14,6 +13,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * Wired head units switch the phone to USB accessory mode (AOA) with the strings
@@ -203,6 +203,11 @@ class UsbAccessoryTransport(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        Log.i(
+            "AAP_USB",
+            "USB closing rxBytes=$rxBytes ringUsed=${ring.availableBytes()} " +
+                "writeBlockedMs=${inflightWriteMs()} readFault=${readFault?.javaClass?.simpleName}",
+        )
         drainTid = 0
         // Closing the fd unblocks drain's rawIn.read().
         runCatching { fd.close() }

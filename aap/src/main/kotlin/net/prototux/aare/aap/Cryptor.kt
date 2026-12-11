@@ -88,6 +88,16 @@ class Cryptor(
     private var netOut: ByteBuffer = ByteBuffer.allocate(session.packetBufferSize)
     private var appIn: ByteBuffer = ByteBuffer.allocate(session.applicationBufferSize)
     private val empty = ByteBuffer.allocate(0)
+    private var acceptedRecords = 0L
+    private var previousRecordSize = 0
+    private var previousExplicitNonce: Long? = null
+
+    private fun explicitNonce(bytes: ByteArray, start: Int, size: Int): Long? {
+        if (!cipherSuite.contains("GCM") || size < 13) return null
+        var nonce = 0L
+        for (i in start + 5 until start + 13) nonce = (nonce shl 8) or (bytes[i].toLong() and 255)
+        return nonce
+    }
 
     @Volatile var handshakeDone = false
         private set(value) {
@@ -183,12 +193,33 @@ class Cryptor(
         val out = java.io.ByteArrayOutputStream(length)
         while (input.hasRemaining()) {
             appIn.clear()
-            val r = engine.unwrap(input, appIn)
+            val recordStart = input.position()
+            val explicit = explicitNonce(record, recordStart, input.remaining())
+            val r = try {
+                engine.unwrap(input, appIn)
+            } catch (e: javax.net.ssl.SSLException) {
+                // Metadata only. Never log record contents, certificates or key material.
+                val pos = input.position()
+                val declared = if (offset + length - recordStart >= 5) {
+                    ((record[recordStart + 3].toInt() and 255) shl 8) or (record[recordStart + 4].toInt() and 255)
+                } else -1
+                val delta = explicit?.let { current -> previousExplicitNonce?.let { current - it } }
+                throw AapException(
+                    "TLS RX authentication failed: acceptedRecords=$acceptedRecords framePayload=$length " +
+                        "recordBytes=$declared previousRecordBytes=$previousRecordSize consumed=${pos - offset} " +
+                        "explicitNonceDelta=$delta " +
+                        "cipher=$cipherSuite cause=${e.javaClass.simpleName}: ${e.message}", e,
+                )
+            }
             when (r.status) {
                 SSLEngineResult.Status.BUFFER_OVERFLOW -> { appIn = ByteBuffer.allocate(appIn.capacity() * 2); continue }
                 SSLEngineResult.Status.BUFFER_UNDERFLOW -> throw AapException("truncated TLS record in frame")
                 SSLEngineResult.Status.CLOSED -> throw AapException("TLS closed")
-                SSLEngineResult.Status.OK -> Unit
+                SSLEngineResult.Status.OK -> if (r.bytesConsumed() > 0) {
+                    acceptedRecords++
+                    previousRecordSize = r.bytesConsumed()
+                    previousExplicitNonce = explicit
+                }
             }
             appIn.flip()
             out.write(appIn.array(), 0, appIn.limit())

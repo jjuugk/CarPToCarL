@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="aa_video_title">视频兼容与诊断</string>
+    <string name="aa_video_test">显示测试画面</string>
+    <string name="aa_video_test_note">显示动态色条，暂时代替 CarLife 画面。若色条正常显示，可进一步排查 CarLife 视频源。下次连接生效。</string>
+    <string name="aa_start_after_focus">先拿投影焦点再启动视频</string>
+    <string name="aa_start_after_focus_note">先向车机申请投影，收到车机的投影焦点通知后再发视频 START（车机不回就 1 秒后照旧启动）。只改主屏视频时序，音频与触控不受影响。默认开启，下次连接生效。</string>
+    <string name="aa_effective_canvas">按有效区申请 CarLife 分辨率</string>
+    <string name="aa_effective_canvas_note">车机声明边距时，CarLife 按「有效区」申请分辨率（如 1920×1080 减边距 508×426 得 1412×654），再由本机解码 → GL 摆进整帧画布的中心 → 重编码给车机，画面不变形也不裁边。边距为 0 的车机自动走直通。默认开启，下次连接生效。</string>
+    <string name="aa_navigation_title">导航指引</string>
+    <string name="aa_navigation_enabled">在音乐信息中显示导航指引</string>
+    <string name="aa_navigation_note">开启后在音乐信息中显示转向、路名和箭头；关闭后恢复音乐信息。正常仪表导航不受此开关影响，需车机支持。</string>
+    <string name="aa_navigation_source_note">打开后只使用手机高德地图的导航数据；关闭后使用 CarLife。需在所选应用中开始导航。</string>
+    <string name="aa_cert_title">Android Auto 证书</string>
+    <string name="aa_cert_current">当前证书有效至：%1$s</string>
+    <string name="aa_cert_self_signed">当前使用自签证书，部分车机可能拒绝连接。</string>
+    <string name="aa_cert_download_note">从第三方项目 iscle/android-auto-certificates 下载。先校验证书来源、有效期及密钥匹配，再由你确认替换。替换后下次连接使用。</string>
+    <string name="aa_cert_update">下载并检查新证书</string>
+    <string name="aa_cert_downloading">正在下载并校验证书…</string>
+    <string name="aa_cert_verified">证书校验通过，等待确认替换。</string>
+    <string name="aa_cert_saving">正在保存证书…</string>
+    <string name="aa_cert_failed">更新失败，原证书已保留。\n%1$s</string>
+    <string name="aa_cert_no_newer">下载的证书有效期未延长，已保留当前证书。</string>
+    <string name="aa_cert_cancelled">已取消替换，保留当前证书。</string>
+    <string name="aa_cert_confirm_title">新证书校验通过</string>
+    <string name="aa_cert_confirm_message">当前证书有效至：%1$s\n\n新证书有效期：\n%2$s 至 %3$s\n\n来源：iscle/android-auto-certificates\nGoogle CA 签名及密钥匹配校验已通过。\n\nSHA-256：\n%4$s\n\n确认后替换，下次连接使用。</string>
+    <string name="aa_cert_none">尚无 Google 证书（使用自签证书）</string>
+    <string name="aa_cert_cancel">取消</string>
+    <string name="aa_cert_replace">确认替换</string>
+    <string name="aa_cert_saved">证书已替换，有效至 %1$s。下次连接使用。</string>
+    <string name="aa_cert_trust_headunit">严格校验车机证书</string>
+    <string name="aa_cert_trust_note">开启后只接受下方已信任的车机证书。被拒绝的证书会记录指纹，点按钮信任后再重连。仅用于诊断，默认关闭。</string>
+    <string name="aa_cert_trust_status_none">未启用严格校验。</string>
+    <string name="aa_cert_trust_status_empty">已启用；尚未信任任何车机证书，下一次连接会被拒绝。</string>
+    <string name="aa_cert_trust_status">已信任 %1$d 个车机证书。%2$s</string>
+    <string name="aa_cert_trust_last_refused">最近被拒绝：SHA-256 %1$s…</string>
+    <string name="aa_cert_trust_button">信任最近被拒绝的车机证书</string>
+    <string name="aa_cert_trust_saved">已信任车机证书，下次连接生效。</string>
+    <string name="aa_cert_trust_no_refusal">还没有被拒绝的证书记录。</string>
+    <string name="aa_cert_trust_toggle">严格校验设置已更新，下次连接生效。</string>
+</resources>

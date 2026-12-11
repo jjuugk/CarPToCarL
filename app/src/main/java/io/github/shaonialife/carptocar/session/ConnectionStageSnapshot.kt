@@ -41,9 +41,20 @@ data class ConnectionStageSnapshot(
     val transport: String? = null,
     val identity: String? = null,
     val videoFrames: Long = 0L,
+    /** AAP video DATA messages sent to the head unit (not merely received from the source). */
+    val videoDataSent: Long = 0L,
+    /** DATA writes completed by the transport writer. */
+    val videoDataWritten: Long = 0L,
     val videoAcks: Long = 0L,
+    val videoDropped: Long = 0L,
+    val videoPending: Int = 0,
+    val videoAckLatencyMs: Long = 0L,
     val videoFocused: Boolean = false,
+    val videoFocusHeard: Boolean = false,
     val audioStreams: String? = null,
+    /** AA margins reserved by the head unit and the resulting usable content rectangle. */
+    val displayMargins: String? = null,
+    val contentSize: String? = null,
 ) {
     companion object {
         val EMPTY = ConnectionStageSnapshot()

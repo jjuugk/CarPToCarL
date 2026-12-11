@@ -13,7 +13,9 @@ import aap_protobuf.service.control.message.AudioFocusStateTypeOuterClass.AudioF
 import aap_protobuf.service.control.message.AuthResponseOuterClass.AuthResponse
 import aap_protobuf.service.control.message.ByeByeReasonOuterClass.ByeByeReason
 import aap_protobuf.service.control.message.ByeByeRequestOuterClass.ByeByeRequest
+import aap_protobuf.service.control.message.CarConnectedDevicesOuterClass.CarConnectedDevices
 import aap_protobuf.service.control.message.ChannelOpenResponseOuterClass.ChannelOpenResponse
+import aap_protobuf.service.control.message.ConnectedDeviceOuterClass.ConnectedDevice
 import aap_protobuf.service.control.message.ConnectionConfigurationOuterClass.ConnectionConfiguration
 import aap_protobuf.service.control.message.HeadUnitInfoOuterClass.HeadUnitInfo
 import aap_protobuf.service.control.message.PingConfigurationOuterClass.PingConfiguration
@@ -23,6 +25,8 @@ import aap_protobuf.service.control.message.ServiceDiscoveryRequestOuterClass.Se
 import aap_protobuf.service.control.message.ServiceDiscoveryResponseOuterClass.ServiceDiscoveryResponse
 import aap_protobuf.service.control.message.UpdateUiConfigReplyOuterClass.UpdateUiConfigReply
 import aap_protobuf.service.control.message.UpdateUiConfigRequestOuterClass.UpdateUiConfigRequest
+import aap_protobuf.service.control.message.UserSwitchRequestOuterClass.UserSwitchRequest
+import aap_protobuf.service.control.message.UserSwitchResponseOuterClass.UserSwitchResponse
 import aap_protobuf.service.inputsource.InputSourceServiceOuterClass.InputSourceService
 import aap_protobuf.service.inputsource.message.FeedbackEventOuterClass.FeedbackEvent
 import aap_protobuf.service.inputsource.message.InputFeedbackOuterClass.InputFeedback
@@ -179,6 +183,8 @@ class HeadUnitSimulator(
     val pairingRequests = LinkedBlockingQueue<BluetoothPairingRequest>()
     /** Bluetooth authentication results the phone sent, in order. */
     val authResults = LinkedBlockingQueue<BluetoothAuthenticationResult>()
+    val userSwitchResponses = LinkedBlockingQueue<UserSwitchResponse>()
+    val connectedDeviceRequests = LinkedBlockingQueue<Unit>()
     /** False plays a head unit that never answers the phone's bye-bye. */
     @Volatile var answerByeBye = true
     /** False plays a head unit that never answers the phone's pings. */
@@ -294,6 +300,20 @@ class HeadUnitSimulator(
                 }
                 send(0, ControlMsg.AUDIO_FOCUS_NOTIFICATION, AudioFocusNotification.newBuilder().setFocusState(state).setUnsolicited(false).build())
             }
+            ControlMsg.CAR_CONNECTED_DEVICES_REQUEST -> {
+                connectedDeviceRequests.add(Unit)
+                send(
+                    0,
+                    ControlMsg.CAR_CONNECTED_DEVICES_RESPONSE,
+                    CarConnectedDevices.newBuilder()
+                        .addConnectedDevices(ConnectedDevice.newBuilder().setDeviceName("paired-device").setDeviceId(7))
+                        .setUnsolicited(false)
+                        .setFinalList(true)
+                        .build(),
+                )
+            }
+            ControlMsg.USER_SWITCH_RESPONSE ->
+                userSwitchResponses.add(UserSwitchResponse.parseFrom(m.bodyBytes()))
             ControlMsg.BYEBYE_REQUEST -> {
                 byeByeReason = ByeByeRequest.parseFrom(m.bodyBytes()).reason
                 byeBye.countDown()
@@ -407,6 +427,12 @@ class HeadUnitSimulator(
     /** Asks the phone for a video focus mode, as some head units do. */
     fun requestFocus(mode: VideoFocusMode) = send(video, MediaMsg.VIDEO_FOCUS_REQUEST,
         VideoFocusRequestNotification.newBuilder().setMode(mode).build())
+
+    fun requestUserSwitch(deviceName: String, deviceId: Int) = send(
+        0,
+        ControlMsg.USER_SWITCH_REQUEST,
+        UserSwitchRequest.newBuilder().setSelectedDevice(ConnectedDevice.newBuilder().setDeviceName(deviceName).setDeviceId(deviceId)).build(),
+    )
 
     /** The passkey or PIN the car shows while it pairs with the phone. */
     fun sendAuthenticationData(authData: String, method: BluetoothPairingMethod) = send(bluetooth, BluetoothMsg.AUTHENTICATION_DATA,

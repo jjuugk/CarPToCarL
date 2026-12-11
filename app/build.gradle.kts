@@ -21,7 +21,7 @@ plugins {
  * 下面那段 `require` 就是这条规则的执行者：撞号时**构建立刻失败**，而不是等到
  * 发完版才发现号码犯忌。
  */
-val appVersionName = "1.3.5"
+val appVersionName = "1.3.13"
 require(!appVersionName.replace(".", "").contains("44")) {
     // 前面留一段 ASCII 前缀：Gradle 控制台按 GBK 输出时中文会成乱码，前缀至少能被人认出来。
     "[version] $appVersionName contains repeated 4 (44/444/4.4/4.44) —— " +
@@ -57,6 +57,7 @@ android {
         targetSdk = 34
         versionCode = appVersionCode
         versionName = appVersionName
+        testInstrumentationRunner = "io.github.shaonialife.carptocar.aap.AaVideoInstrumentation"
     }
 
     signingConfigs {
@@ -83,6 +84,7 @@ android {
             signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
         }
         debug {
+            proguardFiles("proguard-aa-video-debug.pro")
             // **debug 与正式包共存**（2026-11-26 用户要求，长期有效）：debug 包用独立
             // 包名 `…carptocar.debug`，可与 release / 主分支包同时装在一台手机上对比测试，
             // 互不覆盖、互不影响数据。桌面图标名加「Dev」后缀以便区分。

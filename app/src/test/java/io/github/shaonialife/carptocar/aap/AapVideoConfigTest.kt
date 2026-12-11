@@ -54,8 +54,57 @@ class AapVideoConfigTest {
     }
 
     @Test
-    fun `frame rate enum 2 is 30fps and everything else is 60`() {
-        assertEquals(30, AapVideoConfig.fpsOf(config(VideoCodecResolutionType.VIDEO_1280x720, VideoFrameRateType.VIDEO_FPS_30)))
+    fun `usable content size subtracts head unit margins from negotiated frame`() {
+        val config = config(
+            VideoCodecResolutionType.VIDEO_1920x1080,
+            fps = VideoFrameRateType.VIDEO_FPS_60,
+            widthMargin = 508,
+            heightMargin = 426,
+        )
+        assertEquals(AapVideoConfig.Size(1920, 1080), AapVideoConfig.sizeOf(config))
+        assertEquals(AapVideoConfig.Size(1412, 654), AapVideoConfig.usableContentSize(config))
+    }
+
+    @Test
+    fun `request size follows the effective area when it is enabled`() {
+        val config = config(
+            VideoCodecResolutionType.VIDEO_1920x1080,
+            fps = VideoFrameRateType.VIDEO_FPS_60,
+            widthMargin = 508,
+            heightMargin = 426,
+        )
+        // 按有效区申请：CarLife 的 UI 按 1412×654 排版，AA 侧 1:1 放回内容矩形
+        assertEquals(AapVideoConfig.Size(1412, 654), AapVideoConfig.requestSize(config, effective = true))
+        // 关掉即历史行为：申请整帧，源帧与画布同尺寸、可以直通不重编码
+        assertEquals(AapVideoConfig.Size(1920, 1080), AapVideoConfig.requestSize(config, effective = false))
+    }
+
+    @Test
+    fun `request size is the frame when the head unit declares no margins`() {
+        val config = config(VideoCodecResolutionType.VIDEO_1280x720)
+        // 边距为 0 的车机，两种口径完全等价——新开关对它们逐字节无影响
+        assertEquals(AapVideoConfig.Size(1280, 720), AapVideoConfig.requestSize(config, effective = true))
+        assertEquals(AapVideoConfig.Size(1280, 720), AapVideoConfig.requestSize(config, effective = false))
+    }
+
+    @Test
+    fun `request size falls back to the frame when margins eat the whole area`() {
+        val config = config(
+            VideoCodecResolutionType.VIDEO_800x480,
+            widthMargin = 900,
+            heightMargin = 600,
+        )
+        // 有效区算出来是负数/0：不能拿非法尺寸去申请编码器，回落整帧
+        assertEquals(AapVideoConfig.Size(800, 480), AapVideoConfig.requestSize(config, effective = true))
+    }
+
+    @Test
+    fun `request size ignores an unknown resolution instead of returning zero`() {
+        assertNull(AapVideoConfig.requestSize(VideoConfiguration.newBuilder().build(), effective = true))
+    }
+
+    @Test
+    fun `frame rate enum 2 is 30fps and everything else is 60`() {        assertEquals(30, AapVideoConfig.fpsOf(config(VideoCodecResolutionType.VIDEO_1280x720, VideoFrameRateType.VIDEO_FPS_30)))
         assertEquals(60, AapVideoConfig.fpsOf(config(VideoCodecResolutionType.VIDEO_1280x720, VideoFrameRateType.VIDEO_FPS_60)))
     }
 

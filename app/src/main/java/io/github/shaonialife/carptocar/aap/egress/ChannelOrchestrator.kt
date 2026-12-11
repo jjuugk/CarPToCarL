@@ -1,9 +1,9 @@
 package io.github.shaonialife.carptocar.aap.egress
 
 import android.content.Context
-import android.util.Log
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * 通道切换的轻量替身（无 root）。

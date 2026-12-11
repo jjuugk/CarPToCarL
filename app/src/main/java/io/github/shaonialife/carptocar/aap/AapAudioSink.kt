@@ -28,18 +28,26 @@ class AapAudioSink : AudioSink {
     @Volatile private var targets: List<Target> = emptyList()
     private val running = AtomicBoolean(false)
     private val pool = ArrayDeque<ByteArray>()
-    private var ptsUs = 0L
+    private val clock = AapPcmClock()
+    private var inputBytes = 0L
+    private var sentBytes = 0L
+    private var droppedBytes = 0L
+    private var lastInputNs = 0L
+    private var maxInputGapMs = 0L
+    private var reportAtNs = 0L
+    private var lastPtsUs = 0L
     private val resampler =
         io.github.shaonialife.carptocar.audio
             .PcmResampler()
 
+    @Synchronized
     internal fun attachChannels(
         channels: List<AudioChannel>,
         accept: (AudioStreamType) -> Boolean = { true },
     ) {
-        targets =
+        val next =
             channels
-                .filter { accept(it.streamType) && (it.hasRoom || !it.started) }
+                .filter { accept(it.streamType) }
                 .map { ch ->
                     val cfg = ch.config
                     Target(
@@ -48,11 +56,20 @@ class AapAudioSink : AudioSink {
                         channels = cfg?.numberOfChannels?.takeIf { it > 0 } ?: 2,
                     )
                 }
-        running.set(targets.isNotEmpty())
-        ptsUs = 0L
+        if (next == targets) return
+        targets = next
+        running.set(next.isNotEmpty())
+        clock.reset()
+        inputBytes = 0
+        sentBytes = 0
+        droppedBytes = 0
+        lastInputNs = 0
+        maxInputGapMs = 0
+        reportAtNs = 0
         resampler.reset()
     }
 
+    @Synchronized
     internal fun detachChannels() {
         running.set(false)
         targets = emptyList()
@@ -70,21 +87,16 @@ class AapAudioSink : AudioSink {
      */
     @Volatile private var focusPaused = false
 
-    /** 暂停起点（nanoTime）：恢复时把这段空档补进 PTS，否则时间戳会落后于墙钟被判迟到。 */
-    @Volatile private var pausedAtNs = 0L
-
+    @Synchronized
     internal fun setFocusPaused(paused: Boolean) {
         if (paused == focusPaused) return
         focusPaused = paused
-        if (paused) {
-            pausedAtNs = System.nanoTime()
-        } else {
-            val gapUs = (System.nanoTime() - pausedAtNs) / 1_000L
-            if (gapUs > 0) ptsUs += gapUs
+        if (!paused) {
             resampler.reset()
         }
     }
 
+    @Synchronized
     override fun feedPcm(
         srcPcm: ByteArray,
         size: Int,
@@ -92,8 +104,17 @@ class AapAudioSink : AudioSink {
         srcChannels: Int,
     ) {
         if (size <= 0) return
-        if (focusPaused) return
-        val target = targets.firstOrNull { it.channel.hasRoom } ?: return
+        require(size <= srcPcm.size)
+        val now = System.nanoTime()
+        inputBytes += size
+        if (lastInputNs != 0L) maxInputGapMs = maxOf(maxInputGapMs, (now - lastInputNs) / 1_000_000)
+        lastInputNs = now
+        val target = targets.firstOrNull()
+        if (focusPaused || target == null) {
+            droppedBytes += size
+            report(now, if (focusPaused) "focus-paused" else "no-channel")
+            return
+        }
         // 只取前 size 字节：调用方可能复用更大的 buffer，尾部残留不能混进音频。
         val src = if (size == srcPcm.size) srcPcm else srcPcm.copyOf(size)
         // 先对齐声道（有状态重采样器不处理声道数），再重采样到车机协商档位。
@@ -110,9 +131,29 @@ class AapAudioSink : AudioSink {
         if (payloadSize == 0) return
         val buf = acquire(payloadSize)
         System.arraycopy(pcm, 0, buf, HEADROOM, payloadSize)
-        target.channel.sendPcm(buf, HEADROOM, payloadSize, ptsUs)
-        // 时间戳按实际送入的采样数推进：目标采样率 * 声道数 * 16bit(2B)。
-        ptsUs += payloadSize.toLong() * 1_000_000L / (target.rate.toLong() * target.channels * 2L)
+        lastPtsUs = clock.advance(payloadSize / (target.channels * 2), target.rate, now / 1_000)
+        val accepted = target.channel.sendPcm(buf, HEADROOM, payloadSize, lastPtsUs)
+        if (accepted) sentBytes += payloadSize else droppedBytes += size
+        report(now, if (accepted) "queued" else "window-or-stopped")
+    }
+
+    private fun report(
+        nowNs: Long,
+        reason: String,
+    ) {
+        if (reportAtNs != 0L && nowNs - reportAtNs < 5_000_000_000L) return
+        reportAtNs = nowNs
+        val target = targets.firstOrNull()
+        val ch = target?.channel
+        AapAppLog.i(
+            "AapAudioSink",
+            "AA PCM ${ch?.streamType ?: "unbound"} inputBytes=$inputBytes queuedBytes=$sentBytes " +
+                "droppedSourceBytes=$droppedBytes reason=$reason maxInputGapMs=$maxInputGapMs ptsUs=$lastPtsUs " +
+                "format=${target?.rate}/${target?.channels} started=${ch?.started} focusPaused=$focusPaused " +
+                "sent=${ch?.streamSent} written=${ch?.streamWrites} ack=${ch?.streamAcks} " +
+                "inFlight=${ch?.inFlight}/${ch?.maxUnacked} ackAgeMs=${ch?.ackAgeMs} underflows=${ch?.underflows}",
+        )
+        maxInputGapMs = 0
     }
 
     /** 单声道↔立体声互转（16bit 小端交织）；相同声道原样返回。 */
@@ -158,15 +199,21 @@ class AapAudioSink : AudioSink {
         targets.forEach { it.channel.startPlayback() }
     }
 
-    override fun noteUnderflow(): Boolean = false
+    @Synchronized
+    override fun noteUnderflow(): Boolean {
+        reportAtNs = 0
+        report(System.nanoTime(), "HU-underflow")
+        return false
+    }
 
+    @Synchronized
     override fun clearPcm() {
-        ptsUs = 0L
+        // Keep the running session clock: a pause/STOP must not rewind PTS to zero.
         resampler.reset()
     }
 
+    @Synchronized
     override fun restartPipeline(reason: String): Boolean {
-        ptsUs = 0L
         resampler.reset()
         synchronized(pool) { pool.clear() }
         return true

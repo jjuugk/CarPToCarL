@@ -10,7 +10,6 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Bundle
 import android.os.SystemClock
-import android.util.Log
 import io.github.shaonialife.carptocar.aap.AapConsts
 import io.github.shaonialife.carptocar.aap.AapProjectionService
 import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
@@ -18,6 +17,7 @@ import io.github.shaonialife.carptocar.aap.egress.ChannelOrchestrator
 import io.github.shaonialife.carptocar.aap.egress.EgressChannel
 import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
 import kotlin.concurrent.thread
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * AOA USB entry for wired Android Auto head units

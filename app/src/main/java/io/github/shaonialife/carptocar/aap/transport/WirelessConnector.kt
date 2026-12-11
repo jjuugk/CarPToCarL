@@ -24,6 +24,7 @@ import net.prototux.aare.aap.wireless.AA_WIRELESS_UUID
 import net.prototux.aare.aap.wireless.JoinResult
 import net.prototux.aare.aap.wireless.WifiCredentials
 import net.prototux.aare.aap.wireless.WirelessBootstrap
+import net.prototux.aare.aap.wireless.WirelessBootstrapException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -131,6 +132,9 @@ class WirelessConnector(
     ) {
         private val aborted = AtomicBoolean(false)
 
+        /** The head unit restarted wireless setup while TCP was connecting. */
+        @Volatile private var setupRestart: WirelessBootstrapException? = null
+
         @Volatile private var rfcomm: BluetoothSocket? = null
 
         @Volatile private var bootstrap: WirelessBootstrap? = null
@@ -162,6 +166,10 @@ class WirelessConnector(
                 holdCellularForInternet()
                 startCellularSweep()
                 val tcpSocket = connectTcp(headUnitNetwork, ip, port)
+                if (bootstrap?.sessionConnected() == false) {
+                    runCatching { tcpSocket.close() }
+                    throw setupRestarted()
+                }
                 val name = "wifi \"${net.ssid}\" $ip:$port (${runCatching { device.name }.getOrNull() ?: device.address})"
                 val t = WirelessTransport(SocketTransport(tcpSocket, name), ::abort)
                 transport = t
@@ -198,6 +206,8 @@ class WirelessConnector(
             releaseCellularForInternet()
             network?.release()
         }
+
+        private fun setupRestarted() = WirelessException(WirelessBootstrap.SETUP_RESTARTED, setupRestart)
 
         /**
          * Keep a cellular NetworkAgent held while the phone rides the head unit's no-internet
@@ -321,6 +331,10 @@ class WirelessConnector(
                     log.i("wireless: Bluetooth bootstrap link ended")
                 } catch (e: Throwable) {
                     ready.completeExceptionally(e)
+                    if (e is WirelessBootstrapException && e.setupRestarted) {
+                        setupRestart = e
+                        tcp?.let { runCatching { it.close() } }
+                    }
                 }
                 if (!ready.isDone) ready.completeExceptionally(WirelessException("bootstrap ended without result"))
             }
@@ -348,20 +362,27 @@ class WirelessConnector(
             var last: IOException? = null
             for (attempt in 1..options.tcpAttempts) {
                 checkNotAborted()
+                checkSetupNotRestarted()
                 // Bound to the head unit's network: it is not the default network (no internet).
                 val socket = network.socketFactory.createSocket()
                 tcp = socket
                 try {
+                    checkSetupNotRestarted()
                     socket.connect(InetSocketAddress(address, port), options.tcpConnectTimeoutMs)
                     return socket
                 } catch (e: IOException) {
                     last = e
                     runCatching { socket.close() }
+                    checkSetupNotRestarted()
                     log.w("wireless: TCP attempt $attempt/${options.tcpAttempts} to $ip:$port failed: ${e.message}")
                     if (attempt < options.tcpAttempts) Thread.sleep(1_000)
                 }
             }
             throw WirelessException("cannot connect to the head unit's Android Auto server at $ip:$port", last)
+        }
+
+        private fun checkSetupNotRestarted() {
+            if (setupRestart != null) throw setupRestarted()
         }
 
         private fun checkNotAborted() {

@@ -48,7 +48,8 @@ internal class CarLifeAudioSink(
      * 原生音源双声。默认读资源层当前是否持有主音频；单测可注入。
      */
     private val carAudioAcquired: () -> Boolean = {
-        io.github.shaonialife.carptocar.SessionController.currentClient?.phoneOwnsAudio == true
+        io.github.shaonialife.carptocar.SessionController.currentClient
+            ?.phoneOwnsAudio == true
     },
 ) {
     /** CarLife 引擎宣告的源采样率（CarlifeMusicInit；<=0 表示尚未宣告，按 48k 处理）。 */
@@ -308,6 +309,18 @@ internal class CarLifeAudioSink(
 
     /** 暂停或 STOP 时仅清空本路尚未发出的 PCM（两条流各自独立，互不影响）。 */
     fun clearPendingPcm() {
+        if (io.github.shaonialife.carptocar.protocol.LinkRouter.current ==
+            io.github.shaonialife.carptocar.protocol.LinkProtocol.AA
+        ) {
+            val target =
+                if (isNavigation) {
+                    io.github.shaonialife.carptocar.protocol.LinkRouter.navAudio
+                } else {
+                    io.github.shaonialife.carptocar.protocol.LinkRouter.mediaAudio
+                }
+            target.clearPcm()
+            return
+        }
         val sender =
             if (isNavigation) {
                 io.github.shaonialife.carptocar.SessionController.navAudioSender
@@ -358,7 +371,7 @@ internal class CarLifeAudioSink(
         }
         if (now - lastDropReportAt < DROP_REPORT_INTERVAL_MS) return
         log(
-            "CARLIFE: 丢弃 ${droppedWhenPaused} 包 PCM（原因：$lastDropReason）" +
+            "CARLIFE: 丢弃 $droppedWhenPaused 包 PCM（原因：$lastDropReason）" +
                 "——若此时本应有声音，说明这道门禁误判",
         )
         droppedWhenPaused = 0
@@ -377,8 +390,8 @@ internal class CarLifeAudioSink(
         val peakPercent = peakSinceReport * 100 / 32768
         val nonZeroPercent = if (sampledSinceReport > 0) (nonZeroSinceReport * 100 / sampledSinceReport).toInt() else 0
         log(
-            "CARLIFE: 音频直通 ${packets} 包 / ${bytes / 1024}KB / ${kbps}kbps" +
-                " · 电平 ${peakPercent}%（非零 ${nonZeroPercent}%）",
+            "CARLIFE: 音频直通 $packets 包 / ${bytes / 1024}KB / ${kbps}kbps" +
+                " · 电平 $peakPercent%（非零 $nonZeroPercent%）",
         )
         lastReportAt = now
         packets = 0

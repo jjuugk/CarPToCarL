@@ -192,6 +192,20 @@
                 android:resource="@xml/aap_usb_accessory_filter" />
         </activity>
 
+        <!-- AA 有线链路拔出的收摊触发（2026-12-11）：AA 会话存活时蓝牙断开不再排收摊计时，
+             改由这条真实的 USB 拔出信号驱动。accessory filter 与上面的 ATTACHED 入口同源，
+             非 AA accessory（键盘/串口板）拔出不会触发。 -->
+        <receiver
+            android:name=".aap.usb.AapUsbDetachReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_ACCESSORY_DETACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
+                android:resource="@xml/aap_usb_accessory_filter" />
+        </receiver>
+
         <!-- Google Android Auto 安装/更新时刷新 CarService 叶证书；未装则保持自签。 -->
         <receiver
             android:name=".aap.AaCertPackageReceiver"

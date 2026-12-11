@@ -61,7 +61,11 @@ class FrameReader(input: InputStream, private val log: AapLog? = null, private v
                     if (!last) skipping.add(channel)
                     continue
                 }
-                plain = c.decrypt(payload, 0, size)
+                plain = try {
+                    c.decrypt(payload, 0, size)
+                } catch (e: Exception) {
+                    throw AapException("AAP RX ch=$channel flags=0x${flags.toString(16)} payload=$size total=$declaredTotal: ${e.message}", e)
+                }
                 plainLen = plain.size
             } else {
                 plain = payload

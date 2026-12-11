@@ -11,8 +11,10 @@ import aap_protobuf.service.media.shared.message.AudioConfigurationOuterClass.Au
 import aap_protobuf.service.sensorsource.message.SensorBatchOuterClass.SensorBatch
 import net.prototux.aare.aap.AapLog
 import net.prototux.aare.aap.AapSession
+import net.prototux.aare.aap.PinStore
 import net.prototux.aare.aap.PhoneDescription
 import net.prototux.aare.aap.PhoneIdentity
+import net.prototux.aare.aap.SessionOptions
 import net.prototux.aare.aap.ServiceChannel
 import net.prototux.aare.aap.Transport
 import net.prototux.aare.aap.cert.SelfSignedCertificate
@@ -52,7 +54,22 @@ class AapSessionHost(
     private val phoneBluetoothAddress: String? = null,
     private val log: AapLog = AapLog.Stdout,
     private val listener: Listener,
+    /** Head-unit certificate pinning; null keeps the historical accept-all behavior. */
+    private val pins: PinStore? = null,
+    /** Identity of this head unit in [pins]; required when [pins] is set. */
+    private val peerKey: String? = null,
+    /**
+     * 视频 START 的时机（默认开=先申请投影，收到车机 PROJECTED 通知或 1 秒兜底后再 START）。
+     *
+     * 打开后改为「先申请投影、收到车机 PROJECTED 通知（或 1 秒兜底）再 START」，
+     * 用来验证奥迪 3874 是否在 START 那一刻（HMI 还在 NATIVE）跳过了解码器分配。
+     * 只影响主屏视频通道，仪表通道与音频/输入全不受影响。
+     */
+    private val startAfterFocus: Boolean = false,
 ) {
+    init {
+        require(pins == null || peerKey != null) { "peerKey is required with pins" }
+    }
     interface Listener {
         /** 视频通道就绪（服务发现后）。宿主可在此刻 seedCsd / 开始推帧。 */
         fun onVideoReady(channel: VideoChannel, config: VideoConfiguration)
@@ -67,8 +84,11 @@ class AapSessionHost(
         fun onKeyFrameNeeded() {}
         /** 媒体音频通道就绪；可能有多个流（media / navigation / phone）。 */
         fun onAudioReady(channel: AudioChannel, config: AudioConfiguration) {}
+        fun onAudioUnderflow(channel: AudioChannel) {}
         /** 车机回复音频焦点（GAIN / LOSS / DUCK）。宿主据此放行或暂停 PCM。 */
         fun onAudioFocus(state: AudioFocusStateType) {}
+        /** Vehicle-reported driving restrictions, speed, gear, and related sensor snapshots. */
+        fun onSensors(batch: SensorBatch) {}
         /** 触控事件（车机 → 手机）。宿主负责转成 CarLife touch 回注。 */
         fun onInput(report: InputReport) {}
         /** 会话已 RUNNING。 */
@@ -134,6 +154,9 @@ class AapSessionHost(
             log.w("requestAudioFocus failed", it)
             false
         }
+
+    /** Requests the car's known-device list; useful for diagnosing its phone-switch handshake. */
+    fun requestCarConnectedDevices(): Boolean = session?.requestCarConnectedDevices() == true
     private val audio = CopyOnWriteArrayList<AudioChannel>()
     private val started = AtomicBoolean(false)
 
@@ -160,6 +183,7 @@ class AapSessionHost(
             PhoneDescription(deviceName = deviceName, label = label, instanceId = instanceId),
             callbacks = Callbacks(),
             log = log,
+            options = SessionOptions(pins = pins, peerKey = peerKey),
         )
         session = s
         try {
@@ -214,7 +238,7 @@ class AapSessionHost(
                             0 ->
                                 if (video == null) {
                                     val l = VideoListener(cluster = false)
-                                    VideoChannel(s, l).also {
+                                    VideoChannel(s, l, startAfterFocus = startAfterFocus).also {
                                         l.channel = it
                                         video = it
                                     }
@@ -232,8 +256,8 @@ class AapSessionHost(
                             override fun onInput(report: InputReport) = listener.onInput(report)
                         }).also { input = it }
                     s.hasSensorSourceService() -> SensorChannel(s, object : SensorChannel.Listener {
-                        override fun onSensors(batch: SensorBatch) = Unit
-                    })
+                        override fun onSensors(batch: SensorBatch) = listener.onSensors(batch)
+                    }).also { log.i("sensor source #${s.id}: ${it.available.joinToString()}") }
                     s.hasNavigationStatusService() -> NavigationStatusChannel(s).also { navStatus = it }
                     s.hasMediaPlaybackService() -> MediaPlaybackChannel(s).also { playback = it }
                     // 蓝牙/Wi-Fi 通道本身不产生数据：车机列了就要开，否则真车会认为
@@ -315,6 +339,7 @@ class AapSessionHost(
         ) = listener.onAudioReady(channel, config)
         override fun onUnderflow(channel: AudioChannel) {
             log.w("audio underflow on ${channel.name}")
+            listener.onAudioUnderflow(channel)
         }
     }
 }

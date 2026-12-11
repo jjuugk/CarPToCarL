@@ -3,8 +3,8 @@ package io.github.shaonialife.carptocar.aap
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * When Android Auto is installed or updated, refresh the on-disk CarService identity.

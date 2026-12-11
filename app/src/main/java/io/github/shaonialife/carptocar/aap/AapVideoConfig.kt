@@ -42,6 +42,41 @@ internal object AapVideoConfig {
         }
     }
 
+    /**
+     * The head unit's width/height margins are reserved from the selected AA frame.
+     * This is the remaining content rectangle, not a replacement for the negotiated frame size.
+     */
+    fun usableContentSize(config: VideoConfiguration): Size? {
+        val frame = sizeOf(config) ?: return null
+        return Size(
+            (frame.width - config.widthMargin.coerceAtLeast(0)).coerceAtLeast(0),
+            (frame.height - config.heightMargin.coerceAtLeast(0)).coerceAtLeast(0),
+        )
+    }
+
+    /**
+     * 向 CarLife 引擎（98311）申请的编码尺寸。
+     *
+     * [effective] = true 时申请**有效区**（frame − 车机 margin）：车机只把这块当投影画面，
+     * margin 那部分是它自己的边框/HUD 区。申请整帧会让 CarLife 的 UI 按更大的、比例也
+     * 不同的画布排版，再被压进有效区，结果是文字被压扁、边缘内容被裁掉。
+     *
+     * [effective] = false 是历史行为：申请后与 AA 帧同尺寸（1920×1080），像素域一一对应，
+     * CarLife 的帧可以原样直通给车机（不重编码）。
+     *
+     * margin 为 0 时两者相同——所以这个开关对没声明边距的车机没有影响。
+     * margin 大到把有效区吃成 0 时回落整帧，不拿非法尺寸去申请编码器。
+     */
+    fun requestSize(
+        config: VideoConfiguration,
+        effective: Boolean,
+    ): Size? {
+        val frame = sizeOf(config) ?: return null
+        if (!effective) return frame
+        val content = usableContentSize(config) ?: return frame
+        return if (content.width >= 16 && content.height >= 16) content else frame
+    }
+
     /** 档位帧率；未声明按 60（AA 的默认枚举就是 60）。 */
     fun fpsOf(config: VideoConfiguration): Int = if (config.hasFrameRate() && config.frameRate.number == 2) 30 else 60
 

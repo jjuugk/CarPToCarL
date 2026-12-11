@@ -46,6 +46,8 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
+            <include layout="@layout/view_aa_settings" />
+
             <!-- 设置页内容（2026-11-25 从首页移入）：显示 / 连接实验。
                  本地 CarLife 劫持开关 + 音频重启手势 + 触摸域自适应
                  （目标帧率、流分辨率缩放均已移除：帧率跟随 /info，分辨率由引擎与车机画布决定） -->
@@ -111,6 +113,51 @@
                     android:layout_marginTop="12dp"
                     android:layout_marginStart="52dp"
                     android:background="#5A394444" />
+
+                <!-- 车机只认苹果设备时的兼容探针（默认开）：额外注册两条 CarPlay 占位
+                     SDP 记录，并让 iAP2 监听常开（App 一启动就发布服务）。
+                     不动已跑通的车型——奥迪 MIB3 这类固件根本不看 EIR/SDP 里的 Apple UUID -->
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:minHeight="56dp"
+                    android:orientation="horizontal"
+                    android:paddingTop="4dp"
+                    android:paddingBottom="4dp">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="兼容「只认苹果设备」的车机"
+                            android:textColor="@color/m3_on_surface"
+                            android:textSize="13.5sp" />
+
+                        <TextView
+                            android:id="@+id/btCompatNote"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="默认开启：多声明两条 CarPlay 服务并保持蓝牙监听，帮助车机识别 Apple CarPlay。"
+                            android:textColor="@color/m3_on_var"
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        xmlns:app="http://schemas.android.com/apk/res-auto"
+                        android:id="@+id/switchBtCompat"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track" />
+                </LinearLayout>
 
                 <!-- 本地 CarLife 劫持开关 -->
                 <LinearLayout

@@ -47,6 +47,7 @@ object DisplayPrefs {
     private const val KEY_KEEP_SCREEN_STREAM = "keep_screen_stream_on_take"
     private const val KEY_PROACTIVE_AUDIO = "proactive_audio_on_link"
     private const val KEY_NAVIGATION_NOW_PLAYING = "navigation_now_playing"
+    private const val KEY_AA_NAVIGATION_GUIDE = "aa_navigation_guide"
     private const val KEY_AMAP_NAVI_SOURCE = "amap_navi_source"
     private const val KEY_ARROW_DARK_TILE = "arrow_dark_tile"
     private const val KEY_LAST_CAR_WIDTH = "last_car_width"
@@ -56,11 +57,32 @@ object DisplayPrefs {
     private const val KEY_LAST_STREAM_HEIGHT = "last_stream_height"
 
     fun navigationNowPlaying(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_NAVIGATION_NOW_PLAYING, false)
 
-    fun setNavigationNowPlaying(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+    /** AA instrument guidance and its matching navigation overlay on the media-information channel. */
+    fun aaNavigationGuide(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(KEY_AA_NAVIGATION_GUIDE, true)
+
+    fun setAaNavigationGuide(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AA_NAVIGATION_GUIDE, enabled)
+            .apply()
+    }
+
+    fun setNavigationNowPlaying(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
             .putBoolean(KEY_NAVIGATION_NOW_PLAYING, enabled)
             .apply()
     }
@@ -76,11 +98,17 @@ object DisplayPrefs {
      * 深色卡片的车上原样发就很好看，不该为了浅色场景默认改变它的观感。
      */
     fun arrowDarkTile(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_ARROW_DARK_TILE, false)
 
-    fun setArrowDarkTile(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+    fun setArrowDarkTile(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
             .putBoolean(KEY_ARROW_DARK_TILE, enabled)
             .apply()
     }
@@ -96,11 +124,17 @@ object DisplayPrefs {
      * 箭头来回跳；且"这次为什么是 A"无法排查。实现见 `amap/AmapNaviSource.kt`。
      */
     fun amapNaviSource(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_AMAP_NAVI_SOURCE, false)
 
-    fun setAmapNaviSource(context: Context, enabled: Boolean) {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+    fun setAmapNaviSource(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
             .putBoolean(KEY_AMAP_NAVI_SOURCE, enabled)
             .apply()
     }
