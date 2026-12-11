@@ -16,6 +16,15 @@
 
 ---
 
+### 1.3.15 —— 2026-12-11（正式版打包：AA 方控语音/音频焦点与 48k 直通）
+
+- 基于 1.3.14 之后的两个本地提交（`5e9990a`、`eac71ef`）打包，版本号升到 `1.3.15`（versionCode 10315）。
+- **方控语音与音频恢复**：`AapKeyMapper` 将车机上报的 `KEYCODE_SEARCH(84)` 兜底映射为语音键，修复奥迪 MIB3H 上方控语音/暂停键无响应；AA 侧引入独立 `VoiceKeyRouter`（800ms `0x10066` 兜底 + 60s VR_STOP 租约 + 松手后重建音频），不改动 CarPlay 的语音状态机。
+- **音频焦点自救**：车机把焦点置为 `GAIN_TRANSIENT_GUIDANCE_ONLY(7)` 时主动重新申请 `AUDIO_FOCUS_GAIN`，新增默认开的「音频焦点锁死自救」开关（AA 设置页，即时生效）；`restartAudioNow` 分流到 AA 会话，修复「没有在线 CarPlay 会话」导致手动重启音频被拒。
+- **AA 48k 直通**：新增 AA 专属、默认开的 48k 申请开关（`aa_force_48k`），共用下发点仅在 `LinkRouter.current==AA && 开关` 时置 `mediaSampleRate=1`；CarPlay 报文逐字节不变。首页在 AA 下显示实际声明的 `AA通道48k/44.1k`。
+- 验证：JDK 17 下 `:app:assembleRelease`、合规守卫、APK 版本/签名核验通过；本包未配置正式 keystore，沿用与历史 release 包一致的 debug 签名（与历史 release 包同一证书，可覆盖安装）。
+- 待实车：方控 `84/231` 短按与长按的 VR_START / `0x10066` / 焦点恢复日志；48k 日志 `MEDIA_SAMPLE_RATE=1` 与首页通道率；上述行为以车机实测为准，不以日志 ACK 代替验收。
+
 ### 1.3.14 —— 2026-12-11（修 CarLife 重连后不再出画面）
 
 - 现场：1.3.13 首次连接正常（transcode、accepted 一直涨），13:34 引擎重连后 `AA source restart` 有、解码器也重建，
