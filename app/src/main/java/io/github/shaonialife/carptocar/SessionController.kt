@@ -2539,7 +2539,7 @@ object SessionController {
                 // 已建立的会话由车机侧关闭（如车机界面点击断开 CarPlay）：不发起主动重连风暴，
                 // 同时记录对端断链避让窗口，交由车机主动回连或下发新的连接邀请。
                 BtSessionGate.noteRemoteSessionEnded()
-                pendingInviteAtMs = 0L
+                synchronized(connectionIntentLock) { pendingInviteAtMs = 0L }
                 reconnectGate.reset("已建立会话由对端结束")
                 phaseHint = "车机已断开本次会话，等待车机重连邀请…"
                 appendLog("SESSION: 已建立会话由对端结束（$reason）——转入被动等待车机邀请或蓝牙回连")
@@ -2624,6 +2624,9 @@ object SessionController {
     @Volatile
     private var lastSessionTarget: NetworkSessionTarget? = null
 
+    // ctrl 回调必须尽快返回 HTTP 应答，不与会话的网络或媒体资源收尾共锁。
+    private val connectionIntentLock = Any()
+
     /**
      * 「邀请先到、端点未就绪」的待决时间戳（uptimeMillis，0 = 无待决）。
      *
@@ -2636,10 +2639,9 @@ object SessionController {
      * 端点就绪（[onCarPlayEndpoint]）与等邀请窗口（[awaitCtrlInvite]）里消费，
      * 超过 [PENDING_INVITE_TTL_MS] 自动作废。
      */
-    @Volatile
     private var pendingInviteAtMs: Long = 0L
 
-    /** 用户当前是否希望保持连接（「启动连接」置 true、「断开」置 false）——解冻恢复的前置条件。 */
+    /** 手动发起或接受车机回连后保持连接，直到用户断开或离车收尾。 */
     @Volatile
     private var sessionWanted: Boolean = false
 
@@ -3103,6 +3105,23 @@ object SessionController {
         }
     }
 
+    private fun onBluetoothPeerConnected(context: Context) {
+        val promoted =
+            synchronized(connectionIntentLock) {
+                if (compatSuppressed) return
+                val wasIdle = idleListening
+                if (wasIdle) {
+                    // 已接受的车机回连与手动启动一样可以接收 ctrl 邀请。
+                    sessionWanted = true
+                    idleListening = false
+                }
+                wasIdle
+            }
+        if (promoted) appendLog("BT: 兼容模式的挂机监听已转为正式会话")
+        // 车机主动连入不经过 startConnection，仍需要前台服务来获得录音权限。
+        ensureForegroundService(context, "车机主动连入")
+    }
+
     /**
      * 车机 ctrl 邀请到达（车机已发现手机、AirPlay 窗口已开）。
      *
@@ -3112,13 +3131,17 @@ object SessionController {
      * 推流中的邀请只记录、不重建（见 [onCtrlInviteWhileStreaming]）。
      */
     private fun onCtrlInvite(receiverId: String?) {
-        if (!sessionWanted || connectCancelled) return
-        if (isStreaming()) {
+        val streaming =
+            synchronized(connectionIntentLock) {
+                if (!sessionWanted || connectCancelled) return
+                isStreaming().also {
+                    if (!it) pendingInviteAtMs = android.os.SystemClock.uptimeMillis()
+                }
+            }
+        if (streaming) {
             onCtrlInviteWhileStreaming(receiverId)
             return
         }
-        // 一条邀请只授权一轮连接（awaitCtrlInvite 消费），过期作废
-        pendingInviteAtMs = android.os.SystemClock.uptimeMillis()
         val target = lastSessionTarget
         if (target == null) {
             appendLog(
@@ -3312,18 +3335,7 @@ object SessionController {
                     targetProvider = targetProvider,
                     nowPlayingProvider = nowPlayingProvider,
                     onLinkClosed = ::onSenderLinkClosed,
-                    onPeerConnected = {
-                        // 挂着等 ≠ 有会话：真有车机连进来，立刻恢复成「会话进行中」
-                        if (idleListening) {
-                            idleListening = false
-                            appendLog("BT: 兼容模式的挂机监听已转为正式会话")
-                        }
-                        // 车机主动连入的会话不走 connect()，历史上也就没有前台服务——
-                        // 而 AppOps 对 RECORD_AUDIO 的模式是 foreground，进程一退后台录音
-                        // 直接被换成全 0（语音键「有时听得见、有时全 0」就是这个差别）。
-                        // 会话一起来就补前台服务，别等用户手动点「启动连接」。
-                        ensureForegroundService(context, "车机主动连入")
-                    },
+                    onPeerConnected = { onBluetoothPeerConnected(context) },
                 )
             bluetoothClient =
                 Iap2BluetoothClient(
@@ -3519,12 +3531,11 @@ object SessionController {
         auditSummarizedCount = -1
         // RTSP 全量报文落盘（files/rtsp-YYYYMMDD.log）
         io.github.shaonialife.carptocar.util.RtspDump.init(context.filesDir)
-        // 用户明确要连：解冻恢复的前提之一（断开后再解冻不该自己爬起来）
-        sessionWanted = true
-        // 用户主动开链 = 解除「别再挂机」的抑制；这一轮由连接流程自己拉监听，
-        // 不算挂机态（否则 isSessionRunning 会漏判）
-        compatSuppressed = false
-        idleListening = false
+        synchronized(connectionIntentLock) {
+            sessionWanted = true
+            compatSuppressed = false
+            idleListening = false
+        }
         // 新一次点击 = 新的重试预算（上一轮用完的三次不该算到这一轮头上）；
         // 令牌 +1 让还在退避睡眠里的旧线程作废，避免与手动这一轮并行交接
         reconnectGate.reset("新一轮手动启动连接")
@@ -3602,9 +3613,11 @@ object SessionController {
         }
         ensure(context)
         connectCancelled = false
-        sessionWanted = true
-        compatSuppressed = false
-        idleListening = false
+        synchronized(connectionIntentLock) {
+            sessionWanted = true
+            compatSuppressed = false
+            idleListening = false
+        }
         pendingWaitBudgetStartedAt = 0L
         pendingWaitGaveUp = false
         phaseHint = "测试台：直连 $targetHost:$port…"
@@ -3660,12 +3673,13 @@ object SessionController {
 
     private fun disconnectNow(context: Context) {
         val hadProjection = CarPlayService.mediaProjection != null
-        // 用户终态：解冻恢复不得再自动把会话拉起来
-        sessionWanted = false
-        // 兼容模式的常开监听也一并停在这里；记下「用户叫停过」，
-        // 否则看门狗 30 秒后又把监听挂回来（用户会以为断开没生效）
-        compatSuppressed = true
-        idleListening = false
+        synchronized(connectionIntentLock) {
+            // 不让已取消的会话被迟到的车机回连或上一轮邀请重新拉起。
+            sessionWanted = false
+            compatSuppressed = true
+            idleListening = false
+            pendingInviteAtMs = 0L
+        }
         // 记下这一刀的时刻：车机固件 `mediaDisconnectTimeout=15000ms`，设备没被判
         // 「已移除」之前它只重开旧会话、不启动 AirPlay。出站循环据此强制冷却
         // （见 BtSessionGate.REACTIVATE_COOLDOWN_MILLIS）——否则用户断开后立刻
@@ -4897,9 +4911,8 @@ object SessionController {
      * 现在这轮连接不必再空等一次邀请窗口，直接放行。过期或没有待决都返回 false。
      */
     private fun consumePendingInvite(source: String): Boolean {
-        val at = pendingInviteAtMs
+        val at = synchronized(connectionIntentLock) { pendingInviteAtMs.also { pendingInviteAtMs = 0L } }
         if (at == 0L) return false
-        pendingInviteAtMs = 0L
         val age = android.os.SystemClock.uptimeMillis() - at
         if (age > PENDING_INVITE_TTL_MS) {
             appendLog("CTRL: [$source] 待决邀请已过期（${age}ms）——不接续，按正常流程走")
