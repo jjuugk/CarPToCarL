@@ -7,6 +7,8 @@
     <string name="aa_start_after_focus_note">先向车机申请投影，收到车机的投影焦点通知后再发视频 START（车机不回就 1 秒后照旧启动）。只改主屏视频时序，音频与触控不受影响。默认开启，下次连接生效。</string>
     <string name="aa_effective_canvas">按有效区申请 CarLife 分辨率</string>
     <string name="aa_effective_canvas_note">车机声明边距时，CarLife 按「有效区」申请分辨率（如 1920×1080 减边距 508×426 得 1412×654），再由本机解码 → GL 摆进整帧画布的中心 → 重编码给车机，画面不变形也不裁边。边距为 0 的车机自动走直通。默认开启，下次连接生效。</string>
+    <string name="aa_focus_recovery">音频焦点锁死自救</string>
+    <string name="aa_focus_recovery_note">开启后，若车机把音频焦点锁到「仅导航播报」导致音乐无声，App 会主动申请回媒体通道（带节流防抖）。默认开启，即时生效。关闭则焦点处理恢复改动前的原行为。</string>
     <string name="aa_navigation_title">导航指引</string>
     <string name="aa_navigation_enabled">在音乐信息中显示导航指引</string>
     <string name="aa_navigation_note">开启后在音乐信息中显示转向、路名和箭头；关闭后恢复音乐信息。正常仪表导航不受此开关影响，需车机支持。</string>

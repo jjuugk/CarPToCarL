@@ -32,6 +32,9 @@ object AapKeyMapper {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             -> Mapped(Kind.MEDIA)
             KeyEvent.KEYCODE_VOICE_ASSIST -> Mapped(Kind.VOICE)
+            // 奥迪 MIB3 等车机把方控语音键上报成 SEARCH(84) 而非标准的 VOICE_ASSIST(231)。
+            // 兜底映射为语音键：标准 231 路径不变，84 只是补一条，已跑通车型不报 84 故不受影响。
+            KeyEvent.KEYCODE_SEARCH -> Mapped(Kind.VOICE)
             KeyEvent.KEYCODE_HOME -> Mapped(Kind.HARD, HardKey.HOME)
             KeyEvent.KEYCODE_BACK -> Mapped(Kind.HARD, HardKey.KNOB_BACK)
             KeyEvent.KEYCODE_CALL -> Mapped(Kind.HARD, HardKey.PHONE_CALL)

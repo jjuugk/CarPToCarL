@@ -9,6 +9,7 @@ import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.aap.AapHeadUnitTrust
 import io.github.shaonialife.carptocar.aap.AaEffectiveSizeOption
 import io.github.shaonialife.carptocar.aap.AaStartAfterFocusOption
+import io.github.shaonialife.carptocar.aap.AaFocusRecoveryOption
 import io.github.shaonialife.carptocar.aap.AaVideoOptions
 import io.github.shaonialife.carptocar.aap.AapLinkManager
 import io.github.shaonialife.carptocar.aap.cert.CertificateDownload
@@ -51,6 +52,11 @@ class AaSettingsUi(
         activity.findViewById<SwitchCompat>(R.id.switchAaEffectiveCanvas).apply {
             isChecked = AaEffectiveSizeOption.enabled
             setOnCheckedChangeListener { _, checked -> AaEffectiveSizeOption.save(activity, checked) }
+        }
+        // 音频焦点锁死自救（AaFocusRecoveryOption）：默认开，即时生效。
+        activity.findViewById<SwitchCompat>(R.id.switchAaFocusRecovery).apply {
+            isChecked = AaFocusRecoveryOption.enabled
+            setOnCheckedChangeListener { _, checked -> AaFocusRecoveryOption.save(activity, checked) }
         }
         guide.isChecked = DisplayPrefs.aaNavigationGuide(activity)
         guide.setOnCheckedChangeListener { _, checked ->

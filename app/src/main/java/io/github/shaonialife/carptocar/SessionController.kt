@@ -5570,6 +5570,17 @@ object SessionController {
         reason: String,
         resumePlayback: Boolean = true,
     ): Boolean {
+        // 2026-12-11：AA 会话不走 iAP2、没有 currentClient，过去这里会直接拒绝
+        // （日志「重启音频被忽略——当前没有在线的 CarPlay 会话」）。AA 的音视频都由
+        // AapLinkManager 经 AAP 通道送出，音频恢复走 AA 自己的入口。先分流再判 CarPlay client。
+        if (LinkRouter.current == LinkProtocol.AA &&
+            io.github.shaonialife.carptocar.aap.AapLinkManager.isConnected()
+        ) {
+            val ok = io.github.shaonialife.carptocar.aap.AapLinkManager.restartAaAudio(reason)
+            appendLog("AUDIO: AA 会话重启音频（$reason）→ ${if (ok) "已执行" else "会话不在线"}")
+            uiHintSink?.invoke(if (ok) "音频已重启（AA）" else "AA 会话不在线，无法重启音频")
+            return ok
+        }
         val client = currentClient
         if (client == null || client.cancelled || !client.controlSessionAlive) {
             appendLog("AUDIO: 重启音频（$reason）被忽略——当前没有在线的 CarPlay 会话")

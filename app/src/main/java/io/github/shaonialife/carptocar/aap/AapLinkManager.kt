@@ -24,7 +24,8 @@ import io.github.shaonialife.carptocar.amap.AmapNaviSource
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeNaviGuide
 import io.github.shaonialife.carptocar.carlife.CarLifeNaviNextTurn
-import io.github.shaonialife.carptocar.carlife.CarLifeProtocol.HardKey
+import io.github.shaonialife.carptocar.carlife.CarLifeProtocol
+import io.github.shaonialife.carptocar.carlife.VoiceKeyRouter
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.media.ManeuverArrow
 import io.github.shaonialife.carptocar.media.NavigationDisplay
@@ -163,6 +164,62 @@ object AapLinkManager {
     private var videoFocusRetryCount = 0
 
     @Volatile private var videoFocusRetryTask: Runnable? = null
+
+    /**
+     * AA 侧的方控语音键状态机（独立于 SessionController 的 CarPlay voiceKey）。
+     *
+     * AA 会话不走 SessionController，引擎 `MD_MODULE_STATUS` 的 `语音=1/0` 也回传到这里
+     * 的音频 sink 而非 SessionController 的。所以 AA 自己持有一个 [VoiceKeyRouter]：
+     *  - `send` 直接走 touch 通道的 `0x68008 VR_START/VR_STOP`；
+     *  - `sendVoiceControl` 走 command 通道的 `0x10066`，做 800ms 兜底（正是唤起助手的关键）；
+     *  - `onVoiceEnd` 在 PTT 松手后调 [restartAaAudio]，把被语音助手抢走的音频恢复回来。
+     */
+    private val voiceKey by lazy {
+        VoiceKeyRouter(
+            send = { keycode -> CarLifeHijack.sendVoiceKeyOnTouch(keycode) },
+            sendVoiceControl = {
+                CarLifeHijack.sendVoiceControl(
+                    CarLifeProtocol.VoiceControl.START_COMMAND,
+                    CarLifeProtocol.VoiceControl.START_OPT,
+                )
+            },
+            log = { line -> diag("AA-VOICE: $line") },
+            onVoiceEnd = { restartAaAudio("方控语音键松手——助手回答结束") },
+        )
+    }
+
+    /** GUIDANCE_ONLY 焦点兜底的最小间隔，避免车机反复下发时申请风暴。 */
+    private const val FOCUS_RECOVERY_THROTTLE_MS = 1_000L
+    private var lastFocusRecoveryMs = 0L
+
+    /**
+     * AA 会话的音频恢复统一入口（方案 2 松手 / 方案 4 手动重启共用）。
+     *
+     * 语音助手或车机原生音源抢走焦点后，媒体流虽在推但车机不放声。这里做四件事：
+     *  1. 解除两路焦点暂停（[AapAudioSink.setFocusPaused] 在解除时会 reset 重采样器）；
+     *  2. 重置 PCM 管线（清陈旧缓冲 / 重排定拍）；
+     *  3. 主动重申请媒体焦点，把车机从「仅导航播报」状态拉回；
+     *  4. 补一次 `onRecorded()`（幂等 START），确保通道处于 STARTED。
+     *
+     * 全程都是本地内存操作 + 一次 socket 写，不阻塞；调用方线程执行。
+     */
+    fun restartAaAudio(reason: String): Boolean {
+        if (!isConnected()) {
+            diag("AA 音频恢复被忽略（$reason）——会话不在线")
+            return false
+        }
+        audioSink.setFocusPaused(false)
+        navAudioSink.setFocusPaused(false)
+        audioSink.restartPipeline(reason)
+        navAudioSink.restartPipeline(reason)
+        audioSink.onRecorded()
+        navAudioSink.onRecorded()
+        val sent = host?.requestAudioFocus(AudioFocusRequestType.AUDIO_FOCUS_GAIN) == true
+        val line = "AA 音频恢复（$reason）→ 管线已重置、焦点重申请 sent=$sent"
+        diag(line)
+        Log.i(TAG, line)
+        return true
+    }
 
     /** 当前 TCP server 监听端口，未监听为 null（供调试入口/日志查询）。 */
     fun tcpServerPort(): Int? = tcpServer?.localPort
@@ -953,6 +1010,25 @@ object AapLinkManager {
             navAudioSink.setFocusPaused(lost)
             diag("AA audio focus $state → paused=$lost")
             Log.i(TAG, "AA audio focus $state paused=$lost")
+
+            // 2026-12-11 奥迪 MIB3：长按语音键后车机进原生助手，下发
+            // GAIN_TRANSIENT_GUIDANCE_ONLY 把媒体焦点锁到「只放导航播报」，媒体 PCM 照推
+            // 却听不到声音。原逻辑把这条当「不暂停」就放着不管，于是永久锁死。
+            // 兜底：主动重申请 AUDIO_FOCUS_GAIN 把焦点抢回媒体通道；1 秒节流防申请风暴。
+            // 受 AaFocusRecoveryOption 门控——关掉即回到改动前的逐字节行为。
+            if (
+                AaFocusRecoveryOption.enabled &&
+                state == AudioFocusStateType.AUDIO_FOCUS_STATE_GAIN_TRANSIENT_GUIDANCE_ONLY
+            ) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastFocusRecoveryMs >= FOCUS_RECOVERY_THROTTLE_MS) {
+                    lastFocusRecoveryMs = now
+                    val sent = host?.requestAudioFocus(AudioFocusRequestType.AUDIO_FOCUS_GAIN) == true
+                    val line = "AA focus recovery GUIDANCE_ONLY → 重申请媒体焦点 sent=$sent"
+                    diag(line)
+                    Log.i(TAG, line)
+                }
+            }
         }
 
         override fun onRunning() {
@@ -1001,6 +1077,7 @@ object AapLinkManager {
             stopNaviGuide()
             onHostClosed()
             touchMapper.reset()
+            voiceKey.reset()
             loggedTouchDomain = false
             CarLifeHijack.detach()
             videoSink.detachBridge()
@@ -1073,12 +1150,12 @@ object AapLinkManager {
             when (mapped.kind) {
                 AapKeyMapper.Kind.MEDIA ->
                     if (down) CarLifeHijack.sendMediaKey(keycode) else true
-                AapKeyMapper.Kind.VOICE ->
-                    if (down) {
-                        CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_START)
-                    } else {
-                        CarLifeHijack.sendVoiceKeyOnTouch(HardKey.VR_STOP)
-                    }
+                AapKeyMapper.Kind.VOICE -> {
+                    // 2026-12-11：走 AA 自己的语音状态机，复用 800ms 兜底（补 0x10066 唤起助手）
+                    // 与 PTT 松手后的音频重建；不再按下/松开各发一条裸 VR_START/VR_STOP。
+                    if (down) voiceKey.onHidDown("AA key") else voiceKey.onHidUp("AA key")
+                    true
+                }
                 AapKeyMapper.Kind.HARD ->
                     if (down) CarLifeHijack.sendKnobHardKey(mapped.hardKey) else true
             }
