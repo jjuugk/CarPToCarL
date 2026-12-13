@@ -15,6 +15,16 @@
          声明层面必须 FINE+COARSE 成对（lint CoarseFineLocation 强制要求）。 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- 旧版权限名（2026-12-09，Redmi K30 Pro / MIUI V14.0.5.0 / Android 12 实测）：
+         MIUI 14 的蓝牙服务在 API 31 上仍校验旧版权限名 `android.permission.BLUETOOTH`，
+         缺了它 listenUsingRfcommWithServiceRecord / createRfcommSocketToServiceRecord
+         会抛 SecurityException: lacks permission android.permission.BLUETOOTH，
+         且抛在主线程路径上直接崩掉进程（表现为「点启动连接后反复无响应」）。
+         两条都是 normal 权限、安装即授予、不弹授权框，对 Android 13+ 无副作用。
+         ⚠️ 不可加 android:maxSdkVersion="30"——加了之后在 API 31+ 上被忽略，等于没声明。
+         详见 issue #73。 -->
+    <uses-permission android:name="android.permission.BLUETOOTH" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- 目标车机选择里的「扫描未配对设备」：Android 12+ 需单独授权；
          neverForLocation 表示扫描结果不用于定位（免去定位权限） -->
