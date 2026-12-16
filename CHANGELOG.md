@@ -16,6 +16,17 @@
 
 ---
 
+### 1.3.18 —— 2026-12-16（CarPlay 协议目录拆分与共享路由整理）
+
+- **CarPlay 实现独立归入 `carplay/`**：会话总管、iAP2、AirPlay、蓝牙建链、Wi-Fi 发现与媒体发送按协议归组；`carlife/` 保留 CarLife+ 投影源，Android Auto 适配器留在 `aap/`，AAP 协议核继续使用独立 `:aap` 模块。
+- **统一连接和数据面接线**：首页连接 / 取消 / 断开经 `ConnectionRouter`；CarLife+ 源经 `SourceRouter`、`LinkRouter` 和 `VideoSink` / `AudioSink` 接入当前投影协议。两路协议共用源与路由，不共享会话实现。
+- **兼容性修复**：补充 Android 12 上 MIUI 14 蓝牙服务仍检查的 `BLUETOOTH` / `BLUETOOTH_ADMIN` normal 权限，避免 SDP 调用因缺权限崩溃（吸收 [PR #74](https://github.com/jjuugk/CarPToCarL/pull/74) 的修复；该 PR 在发版前关闭，改动已包含于本地发布线）。
+- **音频与设置修正**：恢复 CarLife 跟随采样率时的正确选档；隐藏设置项默认关闭，避免未主动启用的实验选项影响新用户。
+- **相关 PR**：[PR #67](https://github.com/jjuugk/CarPToCarL/pull/67) 的资源状态机清理借用栈修复及回归测试随目录迁移保留；[PR #74](https://github.com/jjuugk/CarPToCarL/pull/74) 的 Android 12 权限修复合入本地发布线。结构重组本身由本地提交完成。
+- **验证边界**：结构重组时已在 JDK 17 下通过 1295 个 app 单测、24 个 AAP 测试及 Debug 编译；音频增量补充了定向单测。连接、音频和重连仍需实车回归，不代表新增车型验证。
+
+---
+
 ### 1.3.17 —— 2026-12-11（修 1.3.16 首句 TTS 被吞：刚连上不导航 = 通道从未 START）
 
 - 现场前提：正常连接后不会立刻导航，因此**开场没有 TTS 是常态**，`startOnRecord=false` 下 GUIDANCE 不会 START——这正是 1.3.16 想要的（无播报时零报文、旋钮留在媒体组）。
