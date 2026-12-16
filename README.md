@@ -1,7 +1,7 @@
-# CarPToCarL — 让 Android 手机充当 CarPlay 发送端，把原生 CarLife 投到车机
+# CarPToCarL — 让 Android 手机连接 CarPlay / Android Auto 车机
 
-一台未 root 的 Android 手机扮演 **CarPlay 发送端（iPhone 角色）**，连接支持无线 CarPlay 的车机；
-画面与声音取自手机原生 **CarLife+ 引擎**，本 App 劫持后**直通转发**（H.264 / PCM 不重编码）。
+一台未 root 的 Android 手机可连接支持无线 CarPlay 或 Android Auto 的车机。CarPlay 路径扮演
+**发送端（iPhone 角色）**，画面与声音取自手机原生 **CarLife+ 引擎**并直通转发；Android Auto 路径使用独立 AAP 协议模块。
 
 AA 视频排障：设置 →「视频兼容与诊断」可开启**硬件转码**或**动态色条测试画面**（均默认关闭，下次连接生效）；测试画面优先。需要分析原始视频时开启「保存视频诊断样本」，在下载/CarPToCarL 获取 source/output 文件。操作及验证边界见 [AA 视频排障](docs/archive/aa-check-device-video-20261210.md)。
 
@@ -23,6 +23,55 @@ AA 视频排障：设置 →「视频兼容与诊断」可开启**硬件转码**
 | 链路 | 蓝牙 iAP2 取热点凭据 → WiFi + mDNS 找端点 → AirPlay PairVerify / SETUP / RECORD → 视频、音频、HID 数据面 |
 | 参考项目 | CarPlay 侧：[CarDeck](https://github.com/shaonialife/cardeck)（MIT）；AA 侧见下方 [AA 协议参考与许可](#aa-协议参考与许可)，完整声明见 [NOTICE](NOTICE) |
 | 许可 | 自研代码 [MIT](LICENSE)；`aap/` 协议核为 AARE（GPL-3.0-or-later），**含该模块的 APK 按 GPL-3.0-or-later 分发**，见 [NOTICE](NOTICE) §7。MIT 只授予本仓库自研代码的著作权，**不授予** Apple / 百度的协议、认证与商标权利 |
+
+### 项目架构
+
+协议实现按目录隔离：CarPlay 的会话、iAP2、AirPlay、蓝牙与网络实现集中在 `app/.../carplay/`；Android Auto 适配器在 `app/.../aap/`，AAP 协议核在独立 `:aap` Gradle 模块。两条链路共用 `protocol/` 路由和 `carlife/` 投影源。
+
+```mermaid
+flowchart TB
+    UI["MainActivity"] -->|连接 / 取消 / 断开| CR["protocol/ConnectionRouter"]
+    CR -->|注册适配器| CPENTRY
+    CR -->|注册适配器| AAENTRY
+
+    subgraph COMMON["共享数据面与路由 · app/.../protocol/"]
+        direction LR
+        SRC["carlife/\nCarLifeSource + CarLifeHijack\n本机 CarLife+ 画面 / 音频源"]
+        SR["SourceRouter\n源挂载 · 车机反向控制"]
+        LR["LinkRouter\n按当前协议选择输出"]
+        VS["VideoSink"]
+        AS["AudioSink\n媒体音频 / 导航音频"]
+        SRC -->|视频挂载与反向输入| SR
+        SRC -->|视频、媒体音频、导航音频| LR
+        SR -->|统一视频 facade| LR
+        LR --> VS
+        LR --> AS
+    end
+
+    subgraph CP["CarPlay · app/.../carplay/ 独立目录"]
+        direction LR
+        CPENTRY["CarPlayConnection"] --> CSC["SessionController\nCarPlay 会话编排"]
+        CSC --> BT["bt/ · iap2/\n蓝牙建链与控制面"]
+        CSC --> NET["net/ · transport/\nWi-Fi 发现与链路"]
+        CSC --> AIR["airplay/ · media/\nAirPlay 与媒体发送"]
+    end
+
+    subgraph AA["Android Auto · app/.../aap/ 适配器 + 独立 :aap 模块"]
+        direction LR
+        AAENTRY["AapConnection"] --> AALM["AapLinkManager"]
+        AALM --> AAPCORE["AAP 协议核\n:aap"]
+        AALM --> AATR["USB / 无线传输"]
+    end
+
+    VS -. "CarPlay 输出" .-> AIR
+    AS -. "CarPlay 输出" .-> AIR
+    VS -. "AA 输出" .-> AALM
+    AS -. "AA 输出" .-> AALM
+    CSC -. "触控 / 媒体键 / 语音键" .-> SR
+    AALM -. "触控 / 媒体键 / 语音键" .-> SR
+```
+
+CarPlay 和 Android Auto 在各自协议目录 / 模块内实现，通过共享路由接入 CarLife+ 源；协议之间不直接共用会话实现。此图按当前代码目录与注册关系新绘。协议能力事件和详细接线见 [协议模块与路由架构](docs/current/PROTOCOL-MODULES.md) §0；本地结构重构已落地，实车回归仍待完成。
 
 ### AA 协议参考与许可
 
