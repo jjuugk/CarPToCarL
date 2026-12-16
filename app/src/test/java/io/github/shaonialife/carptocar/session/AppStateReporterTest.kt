@@ -1,6 +1,6 @@
 package io.github.shaonialife.carptocar.session
 
-import io.github.shaonialife.carptocar.airplay.AirPlaySpeechMode
+import io.github.shaonialife.carptocar.carplay.airplay.AirPlaySpeechMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

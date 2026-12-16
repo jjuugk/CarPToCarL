@@ -1,6 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
-import io.github.shaonialife.carptocar.audio.AudioSink
+import io.github.shaonialife.carptocar.protocol.media.AudioSink
 
 /**
  * CarLife 音频桥接（手机 → 车机方向的**直通落地点**）。
@@ -48,7 +48,7 @@ internal class CarLifeAudioSink(
      * 原生音源双声。默认读资源层当前是否持有主音频；单测可注入。
      */
     private val carAudioAcquired: () -> Boolean = {
-        io.github.shaonialife.carptocar.SessionController.currentClient
+        io.github.shaonialife.carptocar.carplay.SessionController.currentClient
             ?.phoneOwnsAudio == true
     },
 ) {
@@ -323,9 +323,9 @@ internal class CarLifeAudioSink(
         }
         val sender =
             if (isNavigation) {
-                io.github.shaonialife.carptocar.SessionController.navAudioSender
+                io.github.shaonialife.carptocar.carplay.SessionController.navAudioSender
             } else {
-                io.github.shaonialife.carptocar.SessionController.audioSender
+                io.github.shaonialife.carptocar.carplay.SessionController.audioSender
             }
         sender?.clearPcm()
     }

@@ -6,8 +6,8 @@ import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.service.notification.NotificationListenerService
-import io.github.shaonialife.carptocar.SessionController
-import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
+import io.github.shaonialife.carptocar.carplay.SessionController
+import io.github.shaonialife.carptocar.carplay.iap2.ArtworkProtocolOption
 import io.github.shaonialife.carptocar.media.lyric.PlayerLyricIdentity
 import io.github.shaonialife.carptocar.media.lyric.PlayerLyricNotification
 import io.github.shaonialife.carptocar.media.lyric.PlayerLyricState

@@ -7,33 +7,33 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.util.Log
-import io.github.shaonialife.carptocar.aap.AapAppLog
 import io.github.shaonialife.carptocar.aap.AaEffectiveSizeOption
 import io.github.shaonialife.carptocar.aap.AaFocusRecoveryOption
-import io.github.shaonialife.carptocar.aap.AaGuidanceIdleStopOption
 import io.github.shaonialife.carptocar.aap.AaForce48kOption
+import io.github.shaonialife.carptocar.aap.AaGuidanceIdleStopOption
 import io.github.shaonialife.carptocar.aap.AaStartAfterFocusOption
-import io.github.shaonialife.carptocar.airplay.AudioFirstOption
-import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
-import io.github.shaonialife.carptocar.airplay.WallClockTimingOption
-import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
-import io.github.shaonialife.carptocar.audio.AudioQueueOption
+import io.github.shaonialife.carptocar.aap.AapAppLog
 import io.github.shaonialife.carptocar.bt.BluetoothStateReceiver
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.CarApproachWake
 import io.github.shaonialife.carptocar.bt.CarCompanionWake
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
+import io.github.shaonialife.carptocar.carlife.CarLifeSource
 import io.github.shaonialife.carptocar.carlife.VoiceKeyGesture
-import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
-import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.carplay.CarPlayConnection
+import io.github.shaonialife.carptocar.carplay.SessionController
+import io.github.shaonialife.carptocar.carplay.airplay.AudioFirstOption
+import io.github.shaonialife.carptocar.carplay.airplay.FeatureTrimOption
+import io.github.shaonialife.carptocar.carplay.airplay.WallClockTimingOption
+import io.github.shaonialife.carptocar.carplay.iap2.MfiCertBytesOption
+import io.github.shaonialife.carptocar.carplay.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.carplay.media.audio.AudioCompatExperiment
+import io.github.shaonialife.carptocar.carplay.media.audio.AudioQueueOption
 import io.github.shaonialife.carptocar.input.KnobHardKeyOption
-import io.github.shaonialife.carptocar.protocol.DelegatingAudioSink
-import io.github.shaonialife.carptocar.protocol.DelegatingVideoSink
-import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.protocol.ProtocolPrefs
-import io.github.shaonialife.carptocar.protocol.ProtocolSinks
+import io.github.shaonialife.carptocar.protocol.SourceRouter
 import io.github.shaonialife.carptocar.session.VideoReadyGateOption
 import io.github.shaonialife.carptocar.util.DebugFileLog
 import io.github.shaonialife.carptocar.util.ScreenStateDiag
@@ -109,14 +109,8 @@ class SenderApp : Application() {
         // CARPLAY 槽位的动态委托——它每次转发都读 SessionController 的当前 sender，
         // 与改动前「源直接持有 sender」逐字节一致。AA 协议实现在会话建立时另行注册。
         LinkRouter.installStore(ProtocolPrefs(this))
-        LinkRouter.register(
-            LinkProtocol.CARPLAY,
-            ProtocolSinks(
-                video = DelegatingVideoSink { SessionController.videoSender },
-                mediaAudio = DelegatingAudioSink { SessionController.audioSender },
-                navAudio = DelegatingAudioSink { SessionController.navAudioSender },
-            ),
-        )
+        CarPlayConnection.install()
+        SourceRouter.install(CarLifeSource)
         // AA 协议槽位（GPL-3.0 实验项）：只注册 sink，不建会话；用户选中 AA 后由
         // AapLinkManager.connect() 注入 Transport 才真正启动会话。默认 CarPlay 下零影响。
         io.github.shaonialife.carptocar.aap.AapLinkManager

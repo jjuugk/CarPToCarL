@@ -1,12 +1,13 @@
 package io.github.shaonialife.carptocar.input
 
 import android.view.KeyEvent
+import io.github.shaonialife.carptocar.protocol.SourceRouter
 
 /**
  * 媒体键的路由判定：**哪些键允许交给 CarLife `0x68008` 硬键**。
  *
  * 存在的理由是一次真实退化（1.2.42 → 1.2.57 撤回）：那版把 `KEYCODE_MEDIA_NEXT` /
- * `KEYCODE_MEDIA_PREVIOUS` 也一并塞进硬键，而 [io.github.shaonialife.carptocar.carlife.CarLifeHijack.sendMediaKey]
+ * `KEYCODE_MEDIA_PREVIOUS` 也一并塞进硬键，而 [io.github.shaonialife.carptocar.carlife.SourceRouter.sendMediaKey]
  * 的返回值只是「socket 写成功」，`SessionController.dispatchMediaKey` 拿它当「已接管」
  * 直接 `return`，于是 `AudioManager` 系统焦点路由永远轮不到——**方向盘方控整体失灵**。
  *

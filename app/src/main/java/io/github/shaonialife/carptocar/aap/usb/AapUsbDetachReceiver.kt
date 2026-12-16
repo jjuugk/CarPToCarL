@@ -31,7 +31,7 @@ import io.github.shaonialife.carptocar.util.DebugFileLog
  *
  * USB 一拔，AAP 会话已经死了（AOA fd 失效），留着只会让通知栏继续显示「已连接」。
  * 先停会话并撤掉前台服务，再交给 30 秒计时决定要不要退出进程；会话停掉后
- * [io.github.shaonialife.carptocar.SessionController.isStreaming] 立即为 false，
+ * [io.github.shaonialife.carptocar.carplay.SessionController.isStreaming] 立即为 false，
  * 计时到点就能按「确实没在推流」正常收摊。
  *
  * 拔出广播是系统保护广播，靠清单静态注册接收——进程已经被杀时也能被投递、重新拉起，

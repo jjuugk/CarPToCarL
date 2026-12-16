@@ -137,7 +137,7 @@ class CarLifeHuClient(
      *
      * `1` → 引擎输出 48k，其它值 → 44.1k；null = 不下发这一项（保持旧行为）。
      * 该字段只是引擎的**默认值**，引擎持久化偏好 `is48k` 一旦写过就会覆盖它。
-     * 由 [io.github.shaonialife.carptocar.audio.AudioRatePreference] 设置映射而来。
+     * 由 [io.github.shaonialife.carptocar.carplay.media.audio.AudioRatePreference] 设置映射而来。
      */
     private val mediaSampleRate: Int? = null,
     /**

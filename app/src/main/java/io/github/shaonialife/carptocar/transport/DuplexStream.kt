@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.transport
 
+import io.github.shaonialife.carptocar.carplay.transport.Iap2LinkChannel
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream

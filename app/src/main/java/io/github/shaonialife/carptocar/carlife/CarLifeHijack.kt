@@ -1,13 +1,13 @@
 package io.github.shaonialife.carptocar.carlife
 
 import android.content.Context
-import io.github.shaonialife.carptocar.audio.AudioRatePreference
+import io.github.shaonialife.carptocar.carplay.media.audio.AudioRatePreference
 import io.github.shaonialife.carptocar.input.TouchDomainMapping
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.media.MediaSessionsState
+import io.github.shaonialife.carptocar.protocol.media.VideoSink
 import io.github.shaonialife.carptocar.session.CarNightMode
 import io.github.shaonialife.carptocar.video.FirstFramePolicy
-import io.github.shaonialife.carptocar.video.VideoSink
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
@@ -206,7 +206,7 @@ object CarLifeHijack {
      *
      * 为什么不复用 [audioSink]：TTS 是**独立音频流**（9241 端口），采样率常是 16k 单声道，
      * 而且不能套用「音乐暂停 → 丢残留 PCM」的联动——导航恰恰多在音乐暂停时播报。
-     * 两者各自 configure，共用同一个 [io.github.shaonialife.carptocar.audio.AudioSender]
+     * 两者各自 configure，共用同一个 [io.github.shaonialife.carptocar.carplay.media.audio.AudioSender]
      * （feedPcm 逐包带采样率，由发送端重采样到 48k 立体声）。
      */
     @Volatile
@@ -280,7 +280,7 @@ object CarLifeHijack {
      * 最近一条媒体信息的到达时刻（0 = 本轮还没收到过）。
      *
      * 歌词行只在「CarLife 还在推」时才有资格顶掉 MediaSession 的歌名，
-     * 窗口长度见 [io.github.shaonialife.carptocar.iap2.NowPlayingSourcePolicy.LYRIC_WINDOW_MILLIS]。
+     * 窗口长度见 [io.github.shaonialife.carptocar.carplay.iap2.NowPlayingSourcePolicy.LYRIC_WINDOW_MILLIS]。
      */
     val latestMediaInfoAtMillis: Long
         get() = mediaInfoSnapshot?.receivedAtMs ?: 0L
@@ -577,7 +577,7 @@ object CarLifeHijack {
      *
      * 2026-11-21 现场：`Message too long` 之后音频流被 stop，此后 10 分钟里引擎每 10 秒
      * 推一次 PCM、每 10 秒丢一次，日志喊了 60 遍「音频流已停」却没有任何人接手，
-     * 用户只能手动重启。这个计数器就是给 [io.github.shaonialife.carptocar.SessionController]
+     * 用户只能手动重启。这个计数器就是给 [io.github.shaonialife.carptocar.carplay.SessionController]
      * 的音频自愈看门狗用的信号源。
      */
     @Volatile
@@ -1841,9 +1841,9 @@ object CarLifeHijack {
             }
             val sender =
                 if (navigation) {
-                    io.github.shaonialife.carptocar.SessionController.navAudioSender
+                    io.github.shaonialife.carptocar.carplay.SessionController.navAudioSender
                 } else {
-                    io.github.shaonialife.carptocar.SessionController.audioSender
+                    io.github.shaonialife.carptocar.carplay.SessionController.audioSender
                 }
             if (sender?.isRunning == true) return
             val now = android.os.SystemClock.uptimeMillis()

@@ -1,7 +1,8 @@
 package io.github.shaonialife.carptocar.bt
 
+import io.github.shaonialife.carptocar.carplay.bt.BtSessionGate
+import io.github.shaonialife.carptocar.carplay.transport.Iap2LinkChannel
 import io.github.shaonialife.carptocar.transport.DuplexStream
-import io.github.shaonialife.carptocar.transport.Iap2LinkChannel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

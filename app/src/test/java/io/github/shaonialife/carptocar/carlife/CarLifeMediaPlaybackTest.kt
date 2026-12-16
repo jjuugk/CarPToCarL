@@ -1,9 +1,5 @@
 package io.github.shaonialife.carptocar.carlife
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
 import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -14,6 +10,10 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
 class CarLifeMediaPlaybackTest {
     @Test
@@ -424,7 +424,7 @@ class CarLifeMediaPlaybackTest {
     @Test
     fun `car borrow pause suppresses stale sessionPlaying and preserves unmute resume command`() {
         val playback = CarLifeMediaPlayback()
-        val intent = io.github.shaonialife.carptocar.airplay.CarPlayAudioIntent()
+        val intent = io.github.shaonialife.carptocar.carplay.airplay.CarPlayAudioIntent()
 
         playback.onSessionPlayback(true)
         playback.onActivity(CarLifeMediaActivity.FOCUS_GAINED)
@@ -436,10 +436,10 @@ class CarLifeMediaPlaybackTest {
         // 1. 车机静音借用主音频（BORROWED_CONSTRAINED）：发出暂停并记住车机借用。
         val pauseCmd =
             intent.onCarAudioTransfer(
-                io.github.shaonialife.carptocar.airplay.AirPlayResourceState.CarAudioTransfer.BORROWED_CONSTRAINED,
+                io.github.shaonialife.carptocar.carplay.airplay.AirPlayResourceState.CarAudioTransfer.BORROWED_CONSTRAINED,
                 currentlyPlaying = playback.playing,
             )
-        assertEquals(io.github.shaonialife.carptocar.airplay.CarPlayAudioIntent.MediaCommand.PAUSE, pauseCmd)
+        assertEquals(io.github.shaonialife.carptocar.carplay.airplay.CarPlayAudioIntent.MediaCommand.PAUSE, pauseCmd)
         playback.onCarPause(autoRelease = true)
         assertFalse(playback.playing)
         assertTrue(playback.pauseHeldByCar)
@@ -465,10 +465,10 @@ class CarLifeMediaPlaybackTest {
         // 4. 用户按音量键解除静音（UNBORROWED_TO_PHONE）：必须触发 RESUME，且 onCarResume 立即把 playing 翻回 true。
         val resumeCmd =
             intent.onCarAudioTransfer(
-                io.github.shaonialife.carptocar.airplay.AirPlayResourceState.CarAudioTransfer.UNBORROWED_TO_PHONE,
+                io.github.shaonialife.carptocar.carplay.airplay.AirPlayResourceState.CarAudioTransfer.UNBORROWED_TO_PHONE,
                 currentlyPlaying = playback.playing,
             )
-        assertEquals(io.github.shaonialife.carptocar.airplay.CarPlayAudioIntent.MediaCommand.RESUME, resumeCmd)
+        assertEquals(io.github.shaonialife.carptocar.carplay.airplay.CarPlayAudioIntent.MediaCommand.RESUME, resumeCmd)
         playback.onCarResume()
         assertTrue("解除静音后即使媒体会话尚未刷新，playing 也必须立刻恢复为 true", playback.playing)
         assertTrue(playback.canForwardPcm)

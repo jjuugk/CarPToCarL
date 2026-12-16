@@ -1,7 +1,10 @@
 package io.github.shaonialife.carptocar.net
 
-import io.github.shaonialife.carptocar.net.CarNetworkReadiness.State
-import io.github.shaonialife.carptocar.net.NetworkReusePolicy.Decision
+import io.github.shaonialife.carptocar.carplay.net.CarNetworkReadiness
+import io.github.shaonialife.carptocar.carplay.net.CarNetworkReadiness.State
+import io.github.shaonialife.carptocar.carplay.net.CarNetworkSnapshot
+import io.github.shaonialife.carptocar.carplay.net.NetworkReusePolicy
+import io.github.shaonialife.carptocar.carplay.net.NetworkReusePolicy.Decision
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

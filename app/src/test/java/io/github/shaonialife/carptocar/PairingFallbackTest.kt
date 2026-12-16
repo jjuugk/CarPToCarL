@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar
 
-import io.github.shaonialife.carptocar.airplay.pairingRetryBackoffMs
+import io.github.shaonialife.carptocar.carplay.airplay.pairingRetryBackoffMs
+import io.github.shaonialife.carptocar.carplay.pairingFallback
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

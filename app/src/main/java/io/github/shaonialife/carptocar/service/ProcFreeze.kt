@@ -17,7 +17,7 @@ import android.os.SystemClock
  * ```
  *
  * 拆链的**唯一原因**是冻结期间没回 keepAlive（车机按超时撤会话），跟音频档位毫无关系。
- * 但 [io.github.shaonialife.carptocar.SessionController.attributeAudioTeardown] 只看
+ * 但 [io.github.shaonialife.carptocar.carplay.SessionController.attributeAudioTeardown] 只看
  * 「存活 11s < 20s 的探针窗口」就判该档位不兼容并写进本车机名单 —— 一次冻结就能把
  * 刚被提为首选的 48K AAC 永久排到队尾，而且界面还会弹「该音频档位导致断开」，
  * 把以后所有排查都往音频上引。

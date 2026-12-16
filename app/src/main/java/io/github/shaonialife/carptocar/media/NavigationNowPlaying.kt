@@ -1,7 +1,7 @@
 package io.github.shaonialife.carptocar.media
 
-import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
-import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
+import io.github.shaonialife.carptocar.carplay.iap2.CarPlayNowPlaying
+import io.github.shaonialife.carptocar.carplay.iap2.Iap2NowPlaying
 
 /** Wi-Fi iAP2 会话的显示覆盖层。原媒体源仍正常接收播放、歌词和封面变化。 */
 internal class NavigationNowPlaying(

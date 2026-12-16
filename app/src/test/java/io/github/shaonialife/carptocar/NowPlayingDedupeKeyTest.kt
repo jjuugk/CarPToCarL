@@ -1,7 +1,8 @@
 package io.github.shaonialife.carptocar
 
-import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
-import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
+import io.github.shaonialife.carptocar.carplay.iap2.CarPlayNowPlaying
+import io.github.shaonialife.carptocar.carplay.iap2.Iap2NowPlaying
+import io.github.shaonialife.carptocar.carplay.nowPlayingDedupeKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Test

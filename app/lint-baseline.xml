@@ -7,7 +7,7 @@
         errorLine1="                AudioRecord"
         errorLine2="                ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/audio/AudioSender.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/media/audio/AudioSender.kt"
             line="182"
             column="17"/>
     </issue>
@@ -29,7 +29,7 @@
         errorLine1="                adapter.listenUsingRfcommWithServiceRecord(SDP_NAME, IPHONE_IAP2_UUID),"
         errorLine2="                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/bt/Iap2BluetoothServer.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/bt/Iap2BluetoothServer.kt"
             line="75"
             column="17"/>
     </issue>
@@ -179,7 +179,7 @@
         errorLine1="    private var wifiConnector: com.lizhihua.carplaysender.net.WifiCarPlayConnector? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/SessionController.kt"
             line="75"
             column="5"/>
     </issue>
@@ -190,7 +190,7 @@
         errorLine1="    private var bluetoothServer: com.lizhihua.carplaysender.bt.Iap2BluetoothServer? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/SessionController.kt"
             line="76"
             column="5"/>
     </issue>
@@ -201,7 +201,7 @@
         errorLine1="    private var bluetoothClient: com.lizhihua.carplaysender.bt.Iap2BluetoothClient? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/SessionController.kt"
             line="77"
             column="5"/>
     </issue>
@@ -212,7 +212,7 @@
         errorLine1="    private var ctrlAdvertiser: com.lizhihua.carplaysender.net.CarPlayCtrlAdvertiser? = null"
         errorLine2="    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/SessionController.kt"
             line="78"
             column="5"/>
     </issue>
@@ -223,7 +223,7 @@
         errorLine1="    @Volatile"
         errorLine2="    ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/SessionController.kt"
             line="83"
             column="5"/>
     </issue>
@@ -234,7 +234,7 @@
         errorLine1="    @Volatile"
         errorLine2="    ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/SessionController.kt"
             line="86"
             column="5"/>
     </issue>
@@ -245,7 +245,7 @@
         errorLine1="    @Volatile"
         errorLine2="    ^">
         <location
-            file="src/main/java/io/github/shaonialife/carptocar/SessionController.kt"
+            file="src/main/java/io/github/shaonialife/carptocar/carplay/SessionController.kt"
             line="89"
             column="5"/>
     </issue>

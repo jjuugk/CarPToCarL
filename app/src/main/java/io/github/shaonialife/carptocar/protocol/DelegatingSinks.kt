@@ -1,7 +1,7 @@
 package io.github.shaonialife.carptocar.protocol
 
-import io.github.shaonialife.carptocar.audio.AudioSink
-import io.github.shaonialife.carptocar.video.VideoSink
+import io.github.shaonialife.carptocar.protocol.media.AudioSink
+import io.github.shaonialife.carptocar.protocol.media.VideoSink
 
 /**
  * 动态委托 sink：每次调用都从 [provider] 取当前的真实 sink。

@@ -1,9 +1,11 @@
 package io.github.shaonialife.carptocar.video
+
+import io.github.shaonialife.carptocar.carplay.media.video.VideoSender
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * VideoConfig 尺寸选择：显式 CAR 覆盖优先，否则必须与本份 avcC 的裁剪后尺寸一致。

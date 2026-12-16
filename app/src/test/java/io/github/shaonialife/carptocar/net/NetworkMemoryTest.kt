@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.net
 
-import io.github.shaonialife.carptocar.iap2.Iap2SenderSession
+import io.github.shaonialife.carptocar.carplay.iap2.Iap2SenderSession
+import io.github.shaonialife.carptocar.carplay.net.NetworkMemory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

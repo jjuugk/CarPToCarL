@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import io.github.shaonialife.carptocar.BuildConfig
+import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 import io.github.shaonialife.carptocar.aap.cert.PhoneCertStore
 import io.github.shaonialife.carptocar.aap.transport.UsbAccessoryTransport
 import io.github.shaonialife.carptocar.aap.usb.AapUsbPermission
@@ -34,9 +35,11 @@ import io.github.shaonialife.carptocar.media.NavigationText
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.protocol.ProtocolSinks
+import io.github.shaonialife.carptocar.protocol.SourceRouter
 import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.session.ConnectionStageSnapshot
 import io.github.shaonialife.carptocar.util.DeviceIdentity
+import java.net.ServerSocket
 import net.prototux.aare.aap.AapLog
 import net.prototux.aare.aap.AapSession
 import net.prototux.aare.aap.PhoneIdentity
@@ -46,8 +49,6 @@ import net.prototux.aare.aap.channels.VideoChannel
 import net.prototux.aare.aap.host.AapFrameBridge
 import net.prototux.aare.aap.host.AapSessionHost
 import net.prototux.aare.aap.host.TouchMapper
-import java.net.ServerSocket
-import io.github.shaonialife.carptocar.aap.AapAppLog as Log
 
 /**
  * Android Auto 连接管理器（协议栈在 app 侧的装配点）。
@@ -200,12 +201,9 @@ object AapLinkManager {
      */
     private val voiceKey by lazy {
         VoiceKeyRouter(
-            send = { keycode -> CarLifeHijack.sendVoiceKeyOnTouch(keycode) },
+            send = { keycode -> SourceRouter.sendVoiceKeyOnTouch(keycode) },
             sendVoiceControl = {
-                CarLifeHijack.sendVoiceControl(
-                    CarLifeProtocol.VoiceControl.START_COMMAND,
-                    CarLifeProtocol.VoiceControl.START_OPT,
-                )
+                SourceRouter.startVoiceControl()
             },
             log = { line -> diag("AA-VOICE: $line") },
             onVoiceEnd = { restartAaAudio("方控语音键松手——助手回答结束") },
@@ -364,6 +362,7 @@ object AapLinkManager {
             appContext = context.applicationContext
             Log.install(context)
         }
+        AapConnection.install()
         // 首次启动主动准备证书：装了 Google AA 就提取 CarService 叶证书，否则落自签。
         appContext?.let { runCatching { PhoneCertStore.ensureExtracted(it) } }
         // 按键注入通道与会话解耦：只要 app 活着就能用 adb 试键，不必先连上车机。
@@ -614,7 +613,7 @@ object AapLinkManager {
         runningSession = false
         identitySubject = null
         carVideo = null
-        CarLifeHijack.detach()
+        SourceRouter.detachVideo()
         videoSink.stop()
         audioSink.stop()
         navAudioSink.stop()
@@ -794,13 +793,13 @@ object AapLinkManager {
      */
     private fun attachSourceIfNeeded() {
         runCatching {
-            if (CarLifeHijack.isAttached) CarLifeHijack.detach()
+            if (SourceRouter.isAttached) SourceRouter.detachVideo()
             if (appContext?.let { AaVideoOptions.read(it).testPattern } == true) {
                 diag("AA 测试画面已启用，不接入 CarLife 视频源")
                 return
             }
-            CarLifeHijack.attach(videoSink, log = { line -> Log.i(TAG, line) })
-            Log.i(TAG, "CarLife 源已接入 AapVideoSink (isAttached=${CarLifeHijack.isAttached})")
+            SourceRouter.attachVideo(log = { line -> Log.i(TAG, line) })
+            Log.i(TAG, "CarLife 源已接入 AapVideoSink (isAttached=${SourceRouter.isAttached})")
         }.onFailure { Log.w(TAG, "attach CarLife 源失败", it) }
     }
 
@@ -903,7 +902,7 @@ object AapLinkManager {
                         null
                     }
                 // 触摸报文坐标系跟着 CarLife 画布走：画布是有效区，坐标就归一化到有效区。
-                // 不设这个值，CarLifeHijack.handleTouch 会因 viewW/viewH=0 直接吞掉触摸
+                // 不设这个值，SourceRouter.handleTouch 会因 viewW/viewH=0 直接吞掉触摸
                 // ——纯 AA 会话不走 SessionController，历史上没人调过 setViewSize。
                 CarLifeHijack.setViewSize(wanted.width, wanted.height)
                 // 引擎已按别的尺寸在编码时只有 force 能真正重建；没在编码（client 还没
@@ -1110,7 +1109,7 @@ object AapLinkManager {
             touchMapper.reset()
             voiceKey.reset()
             loggedTouchDomain = false
-            CarLifeHijack.detach()
+            SourceRouter.detachVideo()
             videoSink.detachBridge()
             audioSink.detachChannels()
             navAudioSink.detachChannels()
@@ -1181,7 +1180,7 @@ object AapLinkManager {
         val ok =
             when (mapped.kind) {
                 AapKeyMapper.Kind.MEDIA ->
-                    if (down) CarLifeHijack.sendMediaKey(keycode) else true
+                    if (down) SourceRouter.sendMediaKey(keycode) else true
                 AapKeyMapper.Kind.VOICE -> {
                     // 2026-12-11：走 AA 自己的语音状态机，复用 800ms 兜底（补 0x10066 唤起助手）
                     // 与 PTT 松手后的音频重建；不再按下/松开各发一条裸 VR_START/VR_STOP。
@@ -1189,7 +1188,7 @@ object AapLinkManager {
                     true
                 }
                 AapKeyMapper.Kind.HARD ->
-                    if (down) CarLifeHijack.sendKnobHardKey(mapped.hardKey) else true
+                    if (down) SourceRouter.sendKnobHardKey(mapped.hardKey) else true
             }
         Log.i(TAG, "AA key keycode=$keycode down=$down kind=${mapped.kind} sent=$ok")
     }
@@ -1198,7 +1197,7 @@ object AapLinkManager {
     private fun dispatchKnob(delta: Int) {
         val step = AapKeyMapper.knobSteps(delta) ?: return
         var sent = false
-        repeat(step.second) { sent = CarLifeHijack.sendKnobHardKey(step.first) || sent }
+        repeat(step.second) { sent = SourceRouter.sendKnobHardKey(step.first) || sent }
         Log.i(TAG, "AA knob delta=$delta hardKey=0x%02X sent=$sent".format(step.first))
     }
 
@@ -1289,7 +1288,7 @@ object AapLinkManager {
                 val x = parts.getOrNull(1)?.toIntOrNull() ?: return diag("INJECT 非法 touch 行：$line")
                 val y = parts.getOrNull(2)?.toIntOrNull() ?: return diag("INJECT 非法 touch 行：$line")
                 val down = parts.getOrNull(3)?.lowercase() != "up"
-                CarLifeHijack.handleTouch(0, x, y, down)
+                SourceRouter.handleTouch(0, x, y, down)
                 diag("INJECT touch $x,$y down=$down")
             }
             // navi <icon> <remainMeters> [road...]：走 CarLifeHijack 的真实扇出路径，
@@ -1323,8 +1322,8 @@ object AapLinkManager {
 
     private fun injectTouch(report: InputReport) {
         if (!report.hasTouchEvent()) return
-        val cw = CarLifeHijack.canvasWidthPx
-        val ch = CarLifeHijack.canvasHeightPx
+        val cw = SourceRouter.canvasWidthPx
+        val ch = SourceRouter.canvasHeightPx
         if (cw <= 0 || ch <= 0) return
         // 报文坐标系 = 车机声明的触摸面板像素域（InputSourceService.touchscreen），
         // 但**声明域 ≠ 实际上报域**，见 [touchDomain]。画布（cw×ch）已经是有效区尺寸，
@@ -1337,7 +1336,7 @@ object AapLinkManager {
         val points = ev.pointerDataList.map { TouchMapper.Point(it.pointerId, it.x, it.y) }
         val edges = touchMapper.onEvent(ev.action.number, points)
         for (e in edges) {
-            CarLifeHijack.handleTouch(e.slot, scaleTo(e.x, domainW, cw), scaleTo(e.y, domainH, ch), e.down)
+            SourceRouter.handleTouch(e.slot, scaleTo(e.x, domainW, cw), scaleTo(e.y, domainH, ch), e.down)
         }
     }
 

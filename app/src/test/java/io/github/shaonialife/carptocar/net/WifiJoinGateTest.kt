@@ -1,10 +1,11 @@
 package io.github.shaonialife.carptocar.net
 
+import io.github.shaonialife.carptocar.carplay.net.WifiJoinGate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 
 /**
  * 入网互斥/去重的边界全部钉死。

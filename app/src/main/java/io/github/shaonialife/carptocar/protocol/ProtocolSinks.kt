@@ -1,7 +1,7 @@
 package io.github.shaonialife.carptocar.protocol
 
-import io.github.shaonialife.carptocar.audio.AudioSink
-import io.github.shaonialife.carptocar.video.VideoSink
+import io.github.shaonialife.carptocar.protocol.media.AudioSink
+import io.github.shaonialife.carptocar.protocol.media.VideoSink
 
 /**
  * 一个协议实现注册进 [LinkRouter] 的 sink 三元组。

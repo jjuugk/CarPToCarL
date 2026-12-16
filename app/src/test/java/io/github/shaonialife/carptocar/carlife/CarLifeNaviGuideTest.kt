@@ -1,8 +1,8 @@
 package io.github.shaonialife.carptocar.carlife
 
-import io.github.shaonialife.carptocar.iap2.Iap2Csm
-import io.github.shaonialife.carptocar.iap2.Iap2RouteGuidance
-import io.github.shaonialife.carptocar.iap2.Iap2SubscriptionReplies
+import io.github.shaonialife.carptocar.carplay.iap2.Iap2Csm
+import io.github.shaonialife.carptocar.carplay.iap2.Iap2RouteGuidance
+import io.github.shaonialife.carptocar.carplay.iap2.Iap2SubscriptionReplies
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull

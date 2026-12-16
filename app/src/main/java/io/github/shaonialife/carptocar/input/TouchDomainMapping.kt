@@ -1,10 +1,12 @@
 package io.github.shaonialife.carptocar.input
 
+import io.github.shaonialife.carptocar.protocol.SourceRouter
+
 /**
  * 触摸「上报域 → 视图域」自适应映射（纯计算，可单测）。
  *
  * 背景：绝大多数车机 HID 触摸上报的坐标域等于 AirPlay SETUP 通告的显示域
- * （`displayWidth/Height`），所以 `CarLifeHijack.handleTouch` 一直是**原样透传 + 钳制**——
+ * （`displayWidth/Height`），所以 `SourceRouter.handleTouch` 一直是**原样透传 + 钳制**——
  * 引擎自己会按容器尺寸换算，我们再缩一次就是二次缩放（v0.2.15 引入、v0.2.17 撤销）。
  *
  * 但有些车机不是这样：2026-11-21 的 BUICK_6369（通用 Cinemo，车机画布 1972×520）

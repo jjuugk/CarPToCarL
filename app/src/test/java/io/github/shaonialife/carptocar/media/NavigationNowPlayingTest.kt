@@ -1,7 +1,7 @@
 package io.github.shaonialife.carptocar.media
 
-import io.github.shaonialife.carptocar.iap2.CarPlayNowPlaying
-import io.github.shaonialife.carptocar.iap2.Iap2NowPlaying
+import io.github.shaonialife.carptocar.carplay.iap2.CarPlayNowPlaying
+import io.github.shaonialife.carptocar.carplay.iap2.Iap2NowPlaying
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull

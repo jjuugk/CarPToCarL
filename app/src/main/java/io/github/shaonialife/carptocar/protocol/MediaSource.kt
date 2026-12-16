@@ -1,14 +1,8 @@
 package io.github.shaonialife.carptocar.protocol
 
 /**
- * 数据面契约：让「谁产出画面/音频」和「谁把它送上车机」解耦。
- *
- * 现在的直接依赖是 `CarLifeHijack → VideoSender/AudioSender`（carlife 包 import video/audio），
- * 以及 `AirPlayClient → VideoSender/AudioSender`（airplay 包 import video/audio）——
- * 两个协议模块都抓着同一批发送端实例，这是环的主要来源。
- *
- * 抽象后：发送端实现 [SinkSession]，源模块只持有接口。同一个 sink 可以被任一协议挂载，
- * 新增协议不再需要改 video/audio 的代码。
+ * 通用样本投递契约。实际投屏链路使用 [ProjectionSource]、[SourceRouter] 与 [LinkRouter]，
+ * 视频/音频落点由 protocol.media 下的 VideoSink / AudioSink 定义。
  */
 interface SinkSession<in T> {
     /** 投递一帧/一块样本。返回 true = 已接收；false = 当前不可接收（如发送端未启动）。 */

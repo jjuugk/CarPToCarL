@@ -1,9 +1,9 @@
 package io.github.shaonialife.carptocar.aap
 
 import aap_protobuf.service.media.sink.message.AudioStreamTypeOuterClass.AudioStreamType
-import io.github.shaonialife.carptocar.audio.AudioSink
-import net.prototux.aare.aap.channels.AudioChannel
+import io.github.shaonialife.carptocar.protocol.media.AudioSink
 import java.util.concurrent.atomic.AtomicBoolean
+import net.prototux.aare.aap.channels.AudioChannel
 
 /**
  * AA 协议的音频落点（实现主仓 [AudioSink] 契约）。

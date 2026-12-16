@@ -1,17 +1,17 @@
 package io.github.shaonialife.carptocar.input
 
-import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.input.TouchReports.Contact
 import io.github.shaonialife.carptocar.protocol.Capability
 import io.github.shaonialife.carptocar.protocol.Delivery
 import io.github.shaonialife.carptocar.protocol.ProtocolEvent
 import io.github.shaonialife.carptocar.protocol.ProtocolId
 import io.github.shaonialife.carptocar.protocol.ProtocolRegistry
+import io.github.shaonialife.carptocar.protocol.SourceRouter
 
 /**
  * 触摸路由：车机 `hidSendReport` 触点 → 画面来源的触控通道。
  *
- * **2026-11-23 起只剩一条去向**：本地劫持原生 CarLife（`CarLifeHijack.handleTouch`，
+ * **2026-11-23 起只剩一条去向**：本地劫持原生 CarLife（`SourceRouter.handleTouch`，
  * 9340 socket 回传）。原先「按 dock/app/地图屏分流 + Shizuku 注入虚拟屏」的整条链路
  * 已随隐形屏一并删除，本类不再需要坐标缩放、move 节流与跨屏状态机。
  */
@@ -42,7 +42,7 @@ object TouchRouter {
      * 触摸的第一道分派：CarLife 本地劫持生效时走它的触控通道回传。
      *
      * 装配了协议门面就走 Registry 的 FIRST_MATCH（`CarLifeModule.onTouch` 委托回
-     * `CarLifeHijack.handleTouch`），未装配直接调同一个函数——两种运行态互斥，行为一致。
+     * `SourceRouter.handleTouch`），未装配直接调同一个函数——两种运行态互斥，行为一致。
      */
     private fun dispatchTouch(contact: Contact): Boolean =
         if (ProtocolRegistry.hasConsumer(Capability.TOUCH)) {
@@ -58,6 +58,6 @@ object TouchRouter {
                     Delivery.FIRST_MATCH,
                 ).handled
         } else {
-            CarLifeHijack.handleTouch(contact.slot, contact.xPixels, contact.yPixels, contact.down)
+            SourceRouter.handleTouch(contact.slot, contact.xPixels, contact.yPixels, contact.down)
         }
 }

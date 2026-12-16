@@ -2,6 +2,7 @@ package io.github.shaonialife.carptocar.aap
 
 import android.view.KeyEvent
 import io.github.shaonialife.carptocar.carlife.CarLifeProtocol.HardKey
+import io.github.shaonialife.carptocar.protocol.SourceRouter
 
 /**
  * Android Auto 车机按键 → CarLife 源事件的映射表（纯映射，不碰会话状态）。
@@ -13,7 +14,7 @@ import io.github.shaonialife.carptocar.carlife.CarLifeProtocol.HardKey
  *  - [Kind.HARD]：其余界面/旋钮键走 touch 通道的 0x68008（command 通道写出成功但引擎不处理）。
  *
  * 切歌（SEEK_ADD / SEEK_SUB）按车机真实按键映射，但已知 CarLife+ 引擎对该键
- * 「写出成功、无回执」（见 CarLifeHijack.sendMediaKey 注释）；保留映射供真车验证，
+ * 「写出成功、无回执」（见 SourceRouter.sendMediaKey 注释）；保留映射供真车验证，
  * 不拿它当播放意图的门禁。
  */
 object AapKeyMapper {

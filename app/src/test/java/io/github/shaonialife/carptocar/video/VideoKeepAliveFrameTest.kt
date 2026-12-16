@@ -1,11 +1,12 @@
 package io.github.shaonialife.carptocar.video
 
-import io.github.shaonialife.carptocar.airplay.BinaryPlist
+import io.github.shaonialife.carptocar.carplay.airplay.BinaryPlist
+import io.github.shaonialife.carptocar.carplay.media.video.VideoSender
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * 屏幕流 keepAlive 帧格式回归。

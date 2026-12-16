@@ -9,9 +9,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
-import io.github.shaonialife.carptocar.SessionController
 import io.github.shaonialife.carptocar.aap.AapLinkManager
 import io.github.shaonialife.carptocar.aap.AapProjectionService
+import io.github.shaonialife.carptocar.carplay.SessionController
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
 import io.github.shaonialife.carptocar.service.CarIdleReceiver

@@ -7,7 +7,7 @@ package io.github.shaonialife.carptocar.carlife
  *
  * 8.6.8/8.8.5 的逐行歌词走 `0x10035`：歌词当 `song`，真实歌名+歌手拼进 `artist`
  * （`artist == "<歌名>-<歌手>"`）。[LyricLines]、[NowPlayingSourcePolicy]、
- * [io.github.shaonialife.carptocar.SessionController.buildNowPlaying] 与 0x5001 的歌词分阶段
+ * [io.github.shaonialife.carptocar.carplay.SessionController.buildNowPlaying] 与 0x5001 的歌词分阶段
  * 全部围绕这一形状工作，并且已经过多轮实车修正。
  *
  * 8.9.1 只是把歌词文本换了个运输工具（`0x10036` 的 protobuf field 2），

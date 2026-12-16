@@ -9,6 +9,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.view.Surface
+import io.github.shaonialife.carptocar.protocol.media.VideoSink
 import java.io.ByteArrayOutputStream
 
 /**
@@ -18,7 +19,7 @@ import java.io.ByteArrayOutputStream
  * 实现：MediaCodec Surface 编码器，画一帧黑底白字，EOS 后取出 codec-config（avcC，
  * 内含 SPS/PPS）与 IDR 帧。MediaCodec 的 H.264 输出是「长度前缀」格式（每个 NAL 前
  * `lenSize` 字节大端长度），这里统一转成 AnnexB 起始码（00 00 00 01）后交给
- * [VideoSender.submitH264]。
+ * [VideoSink.submitH264]。
  *
  * 纯编码、无副作用：失败一律返回 null，让调用方退回「仅日志」兜底。
  */

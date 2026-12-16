@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.protocol
 
+import io.github.shaonialife.carptocar.carlife.CarLifeModule
+import io.github.shaonialife.carptocar.carplay.CarPlayModule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

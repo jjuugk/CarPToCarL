@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.audio
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
+import io.github.shaonialife.carptocar.carplay.media.audio.AudioTuning
 
 /**
  * PCM → AAC-LC 编码器（type=102 MainHighAudio 通路用）。

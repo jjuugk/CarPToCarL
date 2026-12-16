@@ -1,5 +1,7 @@
 package io.github.shaonialife.carptocar.net
 
+import io.github.shaonialife.carptocar.carplay.net.CarNetworkReadiness
+import io.github.shaonialife.carptocar.carplay.net.CarNetworkSnapshot
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue

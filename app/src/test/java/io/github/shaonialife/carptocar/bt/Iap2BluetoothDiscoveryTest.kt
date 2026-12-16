@@ -1,7 +1,8 @@
 package io.github.shaonialife.carptocar.bt
 
-import io.github.shaonialife.carptocar.bt.Iap2BluetoothDiscovery.Attempt
-import io.github.shaonialife.carptocar.bt.Iap2BluetoothDiscovery.Service
+import io.github.shaonialife.carptocar.carplay.bt.Iap2BluetoothDiscovery
+import io.github.shaonialife.carptocar.carplay.bt.Iap2BluetoothDiscovery.Attempt
+import io.github.shaonialife.carptocar.carplay.bt.Iap2BluetoothDiscovery.Service
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull

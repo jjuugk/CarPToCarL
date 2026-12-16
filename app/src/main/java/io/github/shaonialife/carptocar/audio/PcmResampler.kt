@@ -22,7 +22,7 @@ package io.github.shaonialife.carptocar.audio
  * 44.1k，比值 2.76）时 8k 以上的镜像只压到 −10dB 左右，听感是播报「发毛、发沙」；
  * 三次核在同样位置多压 ~15dB，且样本点上的值与原信号严格一致（不会改变音量/相位）。
  *
- * 线程模型：**非线程安全**，由调用方（[AudioSender.feedPcm]，本身 @Synchronized）串行使用。
+ * 线程模型：**非线程安全**，由调用方（`feedPcm`，本身 @Synchronized）串行使用。
  */
 internal class PcmResampler {
     /** 下一个输出帧在「本工作块」里的位置（工作块 = [上一块末帧] + 本块）。 */

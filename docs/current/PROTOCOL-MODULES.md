@@ -1,4 +1,63 @@
-# 协议模块化重构（2026-11-19，已并入 `main`）
+# 协议模块与路由架构
+
+## 0. 当前目录与中间层（2026-12-16）
+
+> **结论**：CarPlay 会话、iAP2、AirPlay、蓝牙建链、Wi-Fi 发现及媒体发送实现集中在 `carplay/`；
+> 首页连接操作、媒体输出和反向控制分别经过 `ConnectionRouter`、`LinkRouter`、`SourceRouter`。
+> **状态**：🧩 本地结构重构；实车连接、触控、语音、音频与重连仍需回归，不代表新增车型验证。
+
+```mermaid
+flowchart TB
+    UI["MainActivity 主界面"] --> CON["protocol/ConnectionRouter<br/>连接、取消、断开"]
+    subgraph SRC["画面源 carlife/"]
+        CL["CarLifeSource → CarLifeHijack<br/>本地 CarLife+ 劫持"]
+    end
+    subgraph MID["中间层 protocol/"]
+        SOURCE["SourceRouter / ProjectionSource<br/>源挂载、媒体键、语音、触控、关键帧"]
+        LINK["LinkRouter / ProtocolSinks<br/>视频、媒体音频、导航音频"]
+        EVENTS["ProtocolRegistry<br/>已有能力事件分发"]
+        SINK["media/VideoSink · AudioSink<br/>通用输出契约"]
+    end
+    subgraph CP["CarPlay 独立目录 carplay/"]
+        CPENTRY["CarPlayConnection → SessionController"]
+        CPLINK["bt/ · iap2/ · net/ · transport/"]
+        AIR["airplay/ · media/audio/ · media/video/"]
+        CPENTRY --> CPLINK --> AIR
+    end
+    subgraph AA["Android Auto 独立目录 aap/"]
+        AAENTRY["AapConnection → AapLinkManager"]
+        AALINK["USB accessory / AAP 通道<br/>协议核位于独立 :aap 模块"]
+        AAENTRY --> AALINK
+    end
+    CON --> CPENTRY
+    CON --> AAENTRY
+    CL <-->|"视频挂载 / 反向输入"| SOURCE
+    CL -->|"视频与双路音频"| LINK
+    SOURCE -->|"固定视频 facade"| LINK
+    LINK --> SINK
+    SINK --> AIR
+    SINK --> AALINK
+    CPENTRY --> EVENTS --> SOURCE
+    AAENTRY --> SOURCE
+```
+
+- `SenderApp` 先安装协议偏好，再注册 `CarPlayConnection`、`CarLifeSource` 和 AA 适配器；注册不发起连接。
+- `MainActivity` 的连接、取消、断开统一经 `ConnectionRouter`；权限弹窗、线程选择及协议切换顺序保留。
+- `SourceRouter.attachVideo()` 统一把源接到 `LinkRouter.video`，两种输出共用固定 facade；音频沿用媒体/导航两路 facade。
+- 媒体键、语音硬键、语音唤起兜底、旋钮硬键、触控与关键帧请求经过源适配器；上游手势状态机、触点抬起顺序和控制字节不变。
+- `CarPlayModule` 位于 `carplay/`，`CarLifeModule` 位于 `carlife/`；CarPlay 专属的 `ProtocolGeneration` 一并迁入 `carplay/`。
+- 通用 `VideoSink` / `AudioSink` 位于 `protocol/media/`；公共编解码、平台蓝牙唤醒、共享前台服务仍留在公共目录。
+- 引擎专属的分辨率配置、GPS 完整载荷、媒体/导航快照及诊断仍使用既有接口；本轮没有把这些私有状态伪装成通用协议契约。
+- CarLife 插件和其他车机协议尚未接入；接口可供后续适配，目录图不把占位当作已实现。
+- 同步云端 PR #67：迁移后的资源状态机与回归测试保留“永久接管清空借用栈”修复；不重新引入旧路径副本。
+- 校验：JDK 17 下 `:app:testDebugUnitTest` 1295 例、`:aap:test` 24 例通过，`:app:assembleDebug` 成功。
+- `lintDebug` 与独立 HEAD 副本对比：两边各 2 个既有权限错误，`new=0`；基线只迁移文件位置，不新增豁免。
+- 一条 CarLife 静音恢复计时用例曾偶发失败，单独与后续全量重跑均通过；本轮未改动其计时逻辑和断言。
+
+以下章节保留 2026-11-19 的重构背景与当时规模；目录和当前接线以本节及源码为准。
+
+---
+
 
 > **一句话结论**：`carlife` / `iap2` / `airplay` 三个协议包不再互相**调用**，跨协议交互一律经
 > `ProtocolRegistry` 按**能力**接线；控制面四条入口（媒体键 / 语音键 / 触摸 / 播放意图）与数据面

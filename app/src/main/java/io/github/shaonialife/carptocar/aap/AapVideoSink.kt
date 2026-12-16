@@ -3,10 +3,11 @@ package io.github.shaonialife.carptocar.aap
 import android.content.Context
 import android.graphics.Rect
 import android.os.SystemClock
-import io.github.shaonialife.carptocar.carlife.CarLifeHijack
-import io.github.shaonialife.carptocar.video.VideoSink
-import net.prototux.aare.aap.host.AapFrameBridge
 import io.github.shaonialife.carptocar.aap.AapAppLog as Log
+import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.protocol.SourceRouter
+import io.github.shaonialife.carptocar.protocol.media.VideoSink
+import net.prototux.aare.aap.host.AapFrameBridge
 
 /**
  * AA source validation and delivery to the car head unit.
@@ -101,7 +102,7 @@ class AapVideoSink(
                         fps,
                         testPattern = true,
                         output = { bytes, pts -> synchronized(this) { if (this.bridge === bridge) deliver(bytes, pts) } },
-                        requestSourceIdr = { CarLifeHijack.requestAaKeyFrame() },
+                        requestSourceIdr = { SourceRouter.requestKeyFrame() },
                         log = ::diagnostic,
                     )
             content != null ->
@@ -112,7 +113,7 @@ class AapVideoSink(
                         fps,
                         testPattern = false,
                         output = { bytes, pts -> synchronized(this) { if (this.bridge === bridge) deliver(bytes, pts) } },
-                        requestSourceIdr = { CarLifeHijack.requestAaKeyFrame() },
+                        requestSourceIdr = { SourceRouter.requestKeyFrame() },
                         log = ::diagnostic,
                         content = content,
                     )
@@ -300,7 +301,7 @@ class AapVideoSink(
         val now = SystemClock.elapsedRealtime()
         if (lastKeyRequestMs != Long.MIN_VALUE && now - lastKeyRequestMs < 3_000) return false
         lastKeyRequestMs = now
-        return CarLifeHijack.requestAaKeyFrame()
+        return SourceRouter.requestKeyFrame()
     }
 
     @Synchronized

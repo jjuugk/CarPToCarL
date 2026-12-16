@@ -1,6 +1,6 @@
 package io.github.shaonialife.carptocar.input
 
-import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.protocol.SourceRouter
 import java.util.concurrent.LinkedBlockingDeque
 
 /**
@@ -14,7 +14,7 @@ import java.util.concurrent.LinkedBlockingDeque
  * 的硬键（`0x68008`）里只有上一曲/下一曲/播放/暂停/语音这 6 个键被 CarLife+ 处理。
  *
  * 所以旋钮**只能**翻译成触摸：转动 → 一段竖向滑动手势（列表滚动/翻页），按下 → 在锚点
- * 点一下。这条通路（`CarLifeHijack.handleTouch`）已经在实车上验证可用。
+ * 点一下。这条通路（`SourceRouter.handleTouch`）已经在实车上验证可用。
  *
  * ## 锚点为什么要记「最后一次触摸点」
  *
@@ -98,7 +98,7 @@ object KnobRouter {
     }
 
     private fun enqueue(command: Command) {
-        if (!CarLifeHijack.isActive) {
+        if (!SourceRouter.isActive) {
             val now = android.os.SystemClock.uptimeMillis()
             if (now - idleLoggedAt > 5_000L) {
                 idleLoggedAt = now
@@ -157,36 +157,36 @@ object KnobRouter {
         val (anchorX, y) = anchor()
         val margin = SWIPE_HALF_PX + 8
         val x = if (direction.dx == 0) anchorX else {
-            anchorX.coerceIn(margin, (CarLifeHijack.canvasWidthPx - margin).coerceAtLeast(margin))
+            anchorX.coerceIn(margin, (SourceRouter.canvasWidthPx - margin).coerceAtLeast(margin))
         }
         val startX = x - direction.dx * SWIPE_HALF_PX
         val startY = y - direction.dy * SWIPE_HALF_PX
         val endX = x + direction.dx * SWIPE_HALF_PX
         val endY = y + direction.dy * SWIPE_HALF_PX
         logSink?.invoke("KNOB: 滑动 ${direction.name} ($startX,$startY)→($endX,$endY)")
-        if (!CarLifeHijack.handleTouch(0, startX, startY, true)) return
+        if (!SourceRouter.handleTouch(0, startX, startY, true)) return
         for (index in 1..SWIPE_MOVES) {
             sleep(SWIPE_STEP_MS)
             val px = startX + (endX - startX) * index / SWIPE_MOVES
             val py = startY + (endY - startY) * index / SWIPE_MOVES
-            CarLifeHijack.handleTouch(0, px, py, true)
+            SourceRouter.handleTouch(0, px, py, true)
         }
         sleep(SWIPE_STEP_MS)
-        CarLifeHijack.handleTouch(0, endX, endY, false)
+        SourceRouter.handleTouch(0, endX, endY, false)
     }
 
     /** 按下 → 点一下锚点。 */
     private fun tap() {
         val (x, y) = anchor()
         logSink?.invoke("KNOB: 按下 → 点击 ($x,$y)")
-        if (!CarLifeHijack.handleTouch(0, x, y, true)) return
+        if (!SourceRouter.handleTouch(0, x, y, true)) return
         sleep(TAP_HOLD_MS)
-        CarLifeHijack.handleTouch(0, x, y, false)
+        SourceRouter.handleTouch(0, x, y, false)
     }
 
     private fun anchor(): Pair<Int, Int> {
-        val width = CarLifeHijack.canvasWidthPx
-        val height = CarLifeHijack.canvasHeightPx
+        val width = SourceRouter.canvasWidthPx
+        val height = SourceRouter.canvasHeightPx
         val cx = if (width > 0) width / 2 else 720
         val cy = if (height > 0) height / 2 else 270
         val x = if (anchorX >= 0) anchorX else cx

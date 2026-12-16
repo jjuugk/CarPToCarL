@@ -12,7 +12,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import io.github.shaonialife.carptocar.R
-import io.github.shaonialife.carptocar.SessionController
+import io.github.shaonialife.carptocar.carplay.SessionController
 import io.github.shaonialife.carptocar.ui.PanelWindow
 
 /**

@@ -34,14 +34,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.DrawableCompat
 import io.github.shaonialife.carptocar.aap.AapLinkManager
 import io.github.shaonialife.carptocar.aap.usb.UsbAccessoryPermissionException
-import io.github.shaonialife.carptocar.airplay.AirPlayTransportOption
-import io.github.shaonialife.carptocar.airplay.AudioFirstOption
-import io.github.shaonialife.carptocar.airplay.FeatureTrimOption
-import io.github.shaonialife.carptocar.airplay.WallClockTimingOption
 import io.github.shaonialife.carptocar.amap.AmapNaviSource
-import io.github.shaonialife.carptocar.audio.AudioCompatExperiment
-import io.github.shaonialife.carptocar.audio.AudioQueueOption
-import io.github.shaonialife.carptocar.audio.AudioRatePreference
 import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
@@ -55,11 +48,19 @@ import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
-import io.github.shaonialife.carptocar.iap2.ArtworkLargeIdOption
-import io.github.shaonialife.carptocar.iap2.ArtworkProtocolOption
-import io.github.shaonialife.carptocar.iap2.MfiCertBytesOption
-import io.github.shaonialife.carptocar.iap2.NavCardRefreshOption
-import io.github.shaonialife.carptocar.iap2.NowPlayingFireAndForgetOption
+import io.github.shaonialife.carptocar.carplay.SessionController
+import io.github.shaonialife.carptocar.carplay.airplay.AirPlayTransportOption
+import io.github.shaonialife.carptocar.carplay.airplay.AudioFirstOption
+import io.github.shaonialife.carptocar.carplay.airplay.FeatureTrimOption
+import io.github.shaonialife.carptocar.carplay.airplay.WallClockTimingOption
+import io.github.shaonialife.carptocar.carplay.iap2.ArtworkLargeIdOption
+import io.github.shaonialife.carptocar.carplay.iap2.ArtworkProtocolOption
+import io.github.shaonialife.carptocar.carplay.iap2.MfiCertBytesOption
+import io.github.shaonialife.carptocar.carplay.iap2.NavCardRefreshOption
+import io.github.shaonialife.carptocar.carplay.iap2.NowPlayingFireAndForgetOption
+import io.github.shaonialife.carptocar.carplay.media.audio.AudioCompatExperiment
+import io.github.shaonialife.carptocar.carplay.media.audio.AudioQueueOption
+import io.github.shaonialife.carptocar.carplay.media.audio.AudioRatePreference
 import io.github.shaonialife.carptocar.input.KnobHardKeyOption
 import io.github.shaonialife.carptocar.input.KnobRouter
 import io.github.shaonialife.carptocar.input.TouchRouter
@@ -69,8 +70,10 @@ import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import io.github.shaonialife.carptocar.legal.DisclaimerDialog
 import io.github.shaonialife.carptocar.legal.DisclaimerPrefs
 import io.github.shaonialife.carptocar.legal.needsDisclaimerAtLaunch
+import io.github.shaonialife.carptocar.protocol.ConnectionRouter
 import io.github.shaonialife.carptocar.protocol.LinkProtocol
 import io.github.shaonialife.carptocar.protocol.LinkRouter
+import io.github.shaonialife.carptocar.protocol.SourceRouter
 import io.github.shaonialife.carptocar.service.KeepAliveMediaOption
 import io.github.shaonialife.carptocar.session.ConnectionPreflight
 import io.github.shaonialife.carptocar.session.PermissionRepair
@@ -424,7 +427,7 @@ class MainActivity : AppCompatActivity() {
                     listOf(
                         DarkMessageDialog.Action("继续连接") {},
                         DarkMessageDialog.Action("取消连接", DarkMessageDialog.Emphasis.DANGER) {
-                            AapLinkManager.stop()
+                            ConnectionRouter.stop(this, LinkProtocol.AA)
                         },
                     ),
             )
@@ -444,7 +447,7 @@ class MainActivity : AppCompatActivity() {
                         wifiJoinDialog = null
                         // 用户主动取消：同样抑制「靠近车机」的自动拉起，避免取消后立刻又被唤起
                         CarApproachPrefs.setSuppressed(this, true)
-                        SessionController.cancelConnecting(this)
+                        ConnectionRouter.cancel(this)
                     },
                 ),
         )
@@ -498,7 +501,7 @@ class MainActivity : AppCompatActivity() {
         Thread {
             val failureHint =
                 try {
-                    if (AapLinkManager.connectDefault(requestUsbPermission = true)) {
+                    if (ConnectionRouter.start(this, requestUsbPermission = true)) {
                         null
                     } else {
                         "已选 Android Auto，但未发现可达车机；请确认车机支持 AA 并已配对/接入 USB；有线连接可尝试拔插 USB"
@@ -531,7 +534,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         val changed = LinkRouter.select(target)
         if (target == LinkProtocol.AA) {
-            SessionController.disconnect(this)
+            ConnectionRouter.stop(this, LinkProtocol.CARPLAY)
             // DHU 验证台已在监听时不要再 connectDefault，避免抢占同一个 TCP server。
             if (AapLinkManager.tcpServerPort() == null &&
                 !AapLinkManager.isConnected() &&
@@ -541,7 +544,7 @@ class MainActivity : AppCompatActivity() {
             }
             snack(if (changed) "已切到 Android Auto 协议——等待车机连入" else "当前已是 Android Auto 协议")
         } else {
-            AapLinkManager.stop()
+            ConnectionRouter.stop(this, LinkProtocol.AA)
             if (BtCompatPrefs.enabled(this)) {
                 SessionController.applyBtCompat(true, fromUser = true)
             }
@@ -789,7 +792,7 @@ class MainActivity : AppCompatActivity() {
                     listOf(
                         DarkMessageDialog.Action("取消") {},
                         DarkMessageDialog.Action("断开", DarkMessageDialog.Emphasis.DANGER) {
-                            AapLinkManager.stop()
+                            ConnectionRouter.stop(this, LinkProtocol.AA)
                         },
                     ),
             )
@@ -809,7 +812,7 @@ class MainActivity : AppCompatActivity() {
                         // （车机发现链路断了会立刻回连，不抑制就会变成「断开 → 自动重连」死循环）。
                         // 车机蓝牙链路真断（人离开/熄火）时由 CarApproachReceiver 自动解除。
                         CarApproachPrefs.setSuppressed(this, true)
-                        SessionController.disconnect(this)
+                        ConnectionRouter.stop(this, LinkProtocol.CARPLAY)
                     },
                 ),
         )
@@ -1063,7 +1066,7 @@ class MainActivity : AppCompatActivity() {
             }
             // 可发现只在手动启动 + 用户显式开启开关时才请求；自动拉起绝不弹系统框。
             ensureDiscoverableForCarPlay(allowDiscoverable)
-            SessionController.startConnection(this)
+            ConnectionRouter.start(this)
         }
     }
 
@@ -1154,7 +1157,7 @@ class MainActivity : AppCompatActivity() {
         carLifeStatus = findViewById(R.id.carLifeStatus)
         // 状态行兼作「重启守候」入口：不拉起任何应用，只是重新开始盯 7240 端口
         carLifeStatus.setOnClickListener {
-            if (!CarLifeHijack.isActive) {
+            if (!SourceRouter.isActive) {
                 log("CARLIFE: 手动重启守候（等待你打开 CarLife+ 的无线连接）")
                 CarLifeHijack.prewarm(applicationContext) { line -> runOnUiThread { log(line) } }
             }
@@ -1360,7 +1363,7 @@ class MainActivity : AppCompatActivity() {
                         // 放弃使用：结束本任务并退出（不用 System.exit，保留正常生命周期收尾）。
                         // 若已有会话在跑，先正常断开，避免留下无人管理的推流与虚拟屏。
                         autoConnectRequested = false
-                        runCatching { SessionController.disconnect(this) }
+                        runCatching { ConnectionRouter.stop(this, LinkProtocol.CARPLAY) }
                         finishAndRemoveTask()
                     },
                     // 接受后再续上冷启动自动连接（未接受前不能发起任何连接）
@@ -1877,9 +1880,9 @@ class MainActivity : AppCompatActivity() {
                 LinkRouter.current == LinkProtocol.AA && LinkRouter.video.isRunning ->
                     "车机画面来自 CarLife+（Android Auto 投屏中）"
                 SessionController.videoSender?.isVideoFlowing == true -> "车机画面来自 CarLife+（视频流正常）"
-                CarLifeHijack.isAttached -> "已接管 CarLife+，但暂无视频流送达车机"
+                SourceRouter.isAttached -> "已接管 CarLife+，但暂无视频流送达车机"
                 CarLifeHijack.sourceActive -> "已劫持 CarLife+ 画面 —— 点「启动连接」推到车机"
-                CarLifeHijack.isActive -> "已连上 CarLife+，等待它开始推流"
+                SourceRouter.isActive -> "已连上 CarLife+，等待它开始推流"
                 else -> "等待你手动打开 CarLife+ 并点「无线连接」—— 点此重启守候"
             }
         if (carLifeStatus.text != text) carLifeStatus.text = text
@@ -1949,7 +1952,7 @@ class MainActivity : AppCompatActivity() {
      * 拿协商值当码流尺寸，界面就会写着「码流同尺寸」而车机上根本不是那个尺寸。
      */
     private fun effectiveStreamSize(): Pair<Int, Int>? {
-        if (CarLifeHijack.isAttached || CarLifeHijack.isActive) {
+        if (SourceRouter.isAttached || SourceRouter.isActive) {
             CarLifeHijack.actualStreamSize?.let { return it }
             val (w, h) = CarLifeHijack.videoSize
             if (w > 0 && h > 0) return w to h
@@ -1965,7 +1968,7 @@ class MainActivity : AppCompatActivity() {
      * 非直通模式（自己出画面）没有「协商 vs 实编」这回事，恒为 true。
      */
     private fun streamSizeConfirmed(): Boolean =
-        if (CarLifeHijack.isAttached || CarLifeHijack.isActive) {
+        if (SourceRouter.isAttached || SourceRouter.isActive) {
             CarLifeHijack.actualStreamSize != null
         } else {
             true
@@ -2240,7 +2243,7 @@ class MainActivity : AppCompatActivity() {
         hijackSwitch.isChecked = CarLifeHijack.isEnabled(ctx)
 
         fun refreshHijackNote() {
-            val running = CarLifeHijack.isActive
+            val running = SourceRouter.isActive
             hijackNote.text =
                 when {
                     !hijackSwitch.isChecked ->
@@ -2704,11 +2707,11 @@ class MainActivity : AppCompatActivity() {
         // 归还后补关键帧 + 重武装 HID 即可恢复。即时生效——直接改静态开关字段，不必重连。
         val keepScreenSwitch = findViewById<SwitchCompat>(R.id.switchKeepScreenStream)
         keepScreenSwitch.isChecked = DisplayPrefs.keepScreenStreamOnTake(ctx)
-        io.github.shaonialife.carptocar.airplay.CarPlayResourceStreams.keepScreenStreamOnTake =
+        io.github.shaonialife.carptocar.carplay.airplay.CarPlayResourceStreams.keepScreenStreamOnTake =
             keepScreenSwitch.isChecked
         keepScreenSwitch.setOnCheckedChangeListener { _, checked ->
             DisplayPrefs.setKeepScreenStreamOnTake(ctx, checked)
-            io.github.shaonialife.carptocar.airplay.CarPlayResourceStreams.keepScreenStreamOnTake = checked
+            io.github.shaonialife.carptocar.carplay.airplay.CarPlayResourceStreams.keepScreenStreamOnTake = checked
             snack(
                 if (checked) {
                     "已开启「车机占屏保留视频流」——不再 TEARDOWN，归还后补关键帧恢复（下一轮起算）"

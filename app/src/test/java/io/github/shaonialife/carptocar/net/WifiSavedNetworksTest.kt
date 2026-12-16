@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.net
 
+import io.github.shaonialife.carptocar.carplay.net.WifiSavedNetworks
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

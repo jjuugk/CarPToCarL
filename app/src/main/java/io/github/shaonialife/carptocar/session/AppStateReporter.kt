@@ -1,6 +1,6 @@
 package io.github.shaonialife.carptocar.session
 
-import io.github.shaonialife.carptocar.airplay.AirPlaySpeechMode
+import io.github.shaonialife.carptocar.carplay.airplay.AirPlaySpeechMode
 
 /**
  * 「本机正在干什么」→ AirPlay `modesChanged.appStates`（AIS 23.3.7.5 / Table 23-56）。
