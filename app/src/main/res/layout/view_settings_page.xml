@@ -1249,13 +1249,14 @@
                 </LinearLayout>
 
                 <View
+                    android:id="@+id/divAudioFirstTop"
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
                     android:layout_marginTop="12dp"
                     android:layout_marginStart="52dp"
                     android:background="#5A394444" />
 
-                <!-- 音频优先·只发一次 RECORD（默认关）：奔驰 MBUX / 一放音频就断的车机尝试打开 -->
+                <!-- 音频优先·只发一次 RECORD（默认开）：开发者隐藏项，可按车机关闭 -->
                 <LinearLayout
                     android:id="@+id/rowAudioFirst"
                     android:layout_width="match_parent"
@@ -1286,7 +1287,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="默认关：按车机记忆/自动学习决定顺序（奥迪 MIB3 走「RECORD 优先 + 补发」）。奔驰 MBUX、或一放音频就断的车机，尝试打开此项。下次连接起效。"
+                            android:text="默认开：先 SETUP 音频，再只发一次 RECORD。若车机要求 RECORD 优先，可在开发者隐藏项中关闭。下次连接起效。"
                             android:textColor="@color/m3_on_var"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -1304,6 +1305,7 @@
                 </LinearLayout>
 
                 <View
+                    android:id="@+id/divAudioFirstBottom"
                     android:layout_width="match_parent"
                     android:layout_height="1dp"
                     android:layout_marginTop="12dp"
@@ -1325,7 +1327,7 @@
                     android:textSize="14sp"
                     android:textStyle="bold" />
 
-                <!-- 旋钮原生硬键（debug 实验，默认关）：验证 CarLife+ isRemoteAlive 门 -->
+                <!-- 旋钮原生硬键（默认开，开发者隐藏项）：CarLife+ isRemoteAlive 门控验证 -->
                 <LinearLayout
                     android:id="@+id/rowKnobHardKey"
                     android:layout_width="match_parent"
@@ -1355,7 +1357,7 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="默认关（旋钮→滑动）。打开后改发 0x68008 的 6/7/20。验证：先让 CarLife+ 播放，日志「引擎焦点: 音乐=1」时转旋钮看焦点移动；连按 20 不动即 isRemoteAlive 门没开。下次连接生效。"
+                            android:text="默认开：旋钮走 CarLife 原生 0x68008 硬键 6/7/20。若不适配，可在开发者隐藏项中关闭，恢复旋钮→滑动。下次连接生效。"
                             android:textColor="@color/m3_on_var"
                             android:textSize="12sp" />
                     </LinearLayout>

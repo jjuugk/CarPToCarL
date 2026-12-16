@@ -3,7 +3,7 @@ package io.github.shaonialife.carptocar.carplay.airplay
 import android.content.Context
 
 /**
- * 「音频优先 · 只发一次 RECORD」开关（默认关 = 按车机记忆/自动学习）。
+ * 「音频优先 · 只发一次 RECORD」开关（默认开）。
  *
  * 打开后本轮会话强制走 [StreamOrderMemory.Order.AUDIO_FIRST]：
  * 屏幕 SETUP → 连数据口 → **音频 SETUP** → **一次 RECORD** 同时激活视频+音频，
@@ -29,11 +29,11 @@ object AudioFirstOption {
 
     /** 进程内当前值。启动时 [load] 一次；界面拨动时 [save] 立即改字段。 */
     @Volatile
-    var enabled: Boolean = false
+    var enabled: Boolean = true
         private set
 
     fun load(context: Context) {
-        enabled = prefs(context).getBoolean(KEY, false)
+        enabled = prefs(context).getBoolean(KEY, true)
     }
 
     fun save(
@@ -56,7 +56,6 @@ object AudioFirstOption {
                 "已开启：先 SETUP 音频，再一次 RECORD 同时激活视频+音频，全程只发一次 RECORD。" +
                     "奔驰 MBUX 等「一放音频就断（补发 RECORD 后立刻 control EOF）」的车机适用。下次连接起效。"
             } else {
-                "默认关：按车机记忆/自动学习决定顺序（奥迪 MIB3 走「RECORD 优先 + 补发」）。" +
-                    "奔驰 MBUX、或一放音频就断的车机，尝试打开此项。下次连接起效。"
+                "已关闭：按车机记忆/自动学习决定顺序（奥迪 MIB3 走「RECORD 优先 + 补发」）。下次连接起效。"
             }
 }

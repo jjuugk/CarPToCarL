@@ -3,7 +3,7 @@ package io.github.shaonialife.carptocar.input
 import android.content.Context
 
 /**
- * 「旋钮走 CarLife 原生硬键」实验开关（偏好 `knob_hardkey_v1`，**默认关**）。
+ * 「旋钮走 CarLife 原生硬键」实验开关（偏好 `knob_hardkey_v1`，**默认开**）。
  *
  * 反编译 CarLife+ 8.8.5（`com.baidu.carlife.honor`）实证的旋钮通路：
  * ```
@@ -43,7 +43,7 @@ import android.content.Context
  * 注意开源那套「音频焦点门」在车机侧，我们的车机是自己投屏、没有那层 Receiver；
  * 真正的疑点始终在手机侧 `isRemoteAlive()`，别把两道门当成同一个。
  *
- * 关闭（默认）时逐字节回到改动前：旋钮仍走 [KnobRouter] 的「转动→滑动 / 按下→点击」
+ * 关闭时逐字节回到改动前：旋钮仍走 [KnobRouter] 的「转动→滑动 / 按下→点击」
  * 触摸翻译。打开后旋钮改发上面的硬键，失败会在日志里留痕，但**不回退触摸**
  * （否则两种动作叠加，无法判断硬键到底生没生效）。
  *
@@ -59,7 +59,7 @@ import android.content.Context
 object KnobHardKeyOption {
     private const val PREFS = "knob_hardkey_v1"
     private const val KEY_ENABLED = "enabled"
-    private const val DEFAULT_ENABLED = false
+    private const val DEFAULT_ENABLED = true
     private const val KEY_INVERT_WHEEL = "invert_wheel"
     private const val DEFAULT_INVERT_WHEEL = false
 

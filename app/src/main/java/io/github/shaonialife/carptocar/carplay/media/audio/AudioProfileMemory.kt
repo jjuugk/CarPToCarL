@@ -161,7 +161,10 @@ object AudioProfileMemory {
     fun prioritizeMedia48k(
         candidates: List<AudioProfile>,
         rejected: Set<String>,
+        preferredRate: Int = 48_000,
     ): List<AudioProfile> {
+        // This compatibility guard must not override an explicit/followed 44.1 kHz preference.
+        if (preferredRate != 48_000) return candidates
         val protectedOnes =
             candidates.filter {
                 it.audioType.equals("media", ignoreCase = true) &&

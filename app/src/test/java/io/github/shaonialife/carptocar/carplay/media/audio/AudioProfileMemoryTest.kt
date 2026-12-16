@@ -135,4 +135,14 @@ class AudioProfileMemoryTest {
         val original = listOf(hondaCandidates[1], hondaCandidates[0])
         assertEquals(original, AudioProfileMemory.prioritizeMedia48k(original, emptySet()))
     }
+
+    @Test
+    fun preferred44100DoesNotGetOverriddenByMedia48kProtection() {
+        val media48 = AudioProfile("media", 1L shl 15, 48_000, 250)
+        val media44 = AudioProfile("media", 1L shl 11, 44_100, 250)
+        val compatibility44 = AudioProfile("compatibility", 1L shl 11, 44_100, 250)
+        val ordered = listOf(media48, compatibility44, media44)
+
+        assertEquals(ordered, AudioProfileMemory.prioritizeMedia48k(ordered, emptySet(), preferredRate = 44_100))
+    }
 }

@@ -5303,7 +5303,7 @@ object SessionController {
             }
             ordered = pcmFirst
             val beforeMediaGuard = ordered
-            ordered = AudioProfileMemory.prioritizeMedia48k(ordered, entry.rejected)
+            ordered = AudioProfileMemory.prioritizeMedia48k(ordered, entry.rejected, preferRate)
             if (ordered.firstOrNull()?.key != beforeMediaGuard.firstOrNull()?.key && ordered.isNotEmpty()) {
                 appendLog(
                     "AUDIO: 选档加固——未被否掉的 t100/media PCM48k 已提到 compatibility 之前" +

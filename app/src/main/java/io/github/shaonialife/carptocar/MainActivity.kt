@@ -2577,7 +2577,7 @@ class MainActivity : AppCompatActivity() {
             log("BT-GUARD: 「建链期不断开音频配置文件」切到 ${BtAudioHoldOption.label}（下次连接起效）")
         }
 
-        // 音频优先 · 只发一次 RECORD（默认关）：MBUX 那类「补发 RECORD 就断」的车机用。
+        // 音频优先 · 只发一次 RECORD（默认开，入口藏在开发者设置里）。
         val audioFirstRow = findViewById<android.view.View>(R.id.rowAudioFirst)
         val audioFirstSwitch = findViewById<SwitchCompat>(R.id.switchAudioFirst)
         val audioFirstNote = findViewById<TextView>(R.id.audioFirstNote)
@@ -2603,7 +2603,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 旋钮走 CarLife 原生硬键（debug 实验，默认关）。
+        // 旋钮走 CarLife 原生硬键（默认开，入口藏在开发者设置里）。
         val knobHardKeyRow = findViewById<android.view.View>(R.id.rowKnobHardKey)
         val knobHardKeySwitch = findViewById<SwitchCompat>(R.id.switchKnobHardKey)
 
@@ -3408,6 +3408,11 @@ class MainActivity : AppCompatActivity() {
                 R.id.divAirplayTransportEnhanced,
                 R.id.rowAirplayTunnelKeepAlive,
                 R.id.divAirplayTunnelKeepAlive,
+                R.id.divAudioFirstTop,
+                R.id.rowAudioFirst,
+                R.id.divAudioFirstBottom,
+                R.id.rowKnobHardKey,
+                R.id.rowKnobDirection,
             ).mapNotNull { findViewById<android.view.View>(it) }
 
         fun setVisible(show: Boolean) {
