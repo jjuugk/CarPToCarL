@@ -23,7 +23,7 @@
 - **兼容性修复**：补充 Android 12 上 MIUI 14 蓝牙服务仍检查的 `BLUETOOTH` / `BLUETOOTH_ADMIN` normal 权限，避免 SDP 调用因缺权限崩溃（吸收 [PR #74](https://github.com/jjuugk/CarPToCarL/pull/74) 的修复；该 PR 在发版前关闭，改动已包含于本地发布线）。
 - **音频与设置修正**：恢复 CarLife 跟随采样率时的正确选档；隐藏设置项默认关闭，避免未主动启用的实验选项影响新用户。
 - **相关 PR**：[PR #67](https://github.com/jjuugk/CarPToCarL/pull/67) 的资源状态机清理借用栈修复及回归测试随目录迁移保留；[PR #74](https://github.com/jjuugk/CarPToCarL/pull/74) 的 Android 12 权限修复合入本地发布线。结构重组本身由本地提交完成。
-- **本次发布验证**：项目 JDK 17 / Gradle 8.10.2 下 `:app:assembleRelease` 与 `:app:testReleaseUnitTest` 通过（1296 项，0 失败），`lintVitalRelease` 与合规守卫通过。APK 为 3,512,839 字节，签名证书与 1.3.17 相同，可覆盖升级。
+- **本次发布验证**：项目 JDK 17 / Gradle 8.10.2 下 `:app:assembleRelease` 与 `:app:testReleaseUnitTest` 通过（1296 项，0 失败），`lintVitalRelease` 与合规守卫通过。APK 版本码 `10318`，大小 3,512,839 字节；签名证书与 1.3.17 相同，可覆盖升级。
 - **验证边界**：结构重组时另已通过 1295 个 app 单测、24 个 AAP 测试及 Debug 编译；连接、音频和重连仍需实车回归，不代表新增车型验证。
 
 ---
