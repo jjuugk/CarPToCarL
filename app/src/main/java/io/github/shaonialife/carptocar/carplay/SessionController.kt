@@ -8397,7 +8397,18 @@ object SessionController {
                                     // 音频 SETUP 要 ~2s，这里先做完再把 RECORD 一次发出去。
                                     // 视频数据端口已在上面 openDataPort() 连上，2s 看门狗
                                     // 不会因为「没连端口」而拆链（这是奥迪那条结论的前提）。
-                                    audioStartedBeforeRecord = startAudioChannelAndLog(client, sessionKey, host, context)
+                                    // 2026-12-18 个人版优化：主音频还在车机手里（phoneOwnsAudio=false）时，
+                                    // startAudioChannel 第一道门禁就会直接 return false、不会发任何音频 SETUP；
+                                    // 此时若先 awaitControlSession(6000) 等于白等 6 秒——宝马 MGU-81 这类车机的
+                                    // iAP2 控制会话要等 RECORD 之后车机回 DETECT 才协商，RECORD 之前永远等不到。
+                                    // 直接走 startAudioChannel 立即返回，首帧整体提前约 6 秒；phoneOwnsAudio=true
+                                    // 的接收端仍走原路径（先等控制会话就绪，再真正建音频）。
+                                    audioStartedBeforeRecord =
+                                        if (client.phoneOwnsAudio) {
+                                            startAudioChannelAndLog(client, sessionKey, host, context)
+                                        } else {
+                                            startAudioChannel(context, client, sessionKey, host)
+                                        }
                                     requireAttempt(attempt)
                                     if (!audioStartedBeforeRecord) {
                                         appendLog("AUDIO: 音频优先档未建立音频流——本轮仅推视频（RECORD 照发）")
