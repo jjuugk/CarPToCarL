@@ -71,6 +71,21 @@ class WifiCarPlayConnector(
 
     private val callback = AtomicReference<ConnectivityManager.NetworkCallback?>(null)
 
+    /**
+     * 提前接管（[joinCarPlayNetwork] 的 tryAdopt）期间保护「绑定 + 记结果」的原子性。
+     * 回调线程（onAvailable）与入网等待线程（tryAdopt）都会动 result/boundNetwork。
+     */
+    private val bindingLock = Any()
+
+    /**
+     * 提前接管后补挂的断线监听（只关心 onLost）。
+     *
+     * 为什么需要单独一个：提前接管的那条网络可能来自系统保存/建议网络，specifier 请求的
+     * onAvailable 也许很晚才到甚至不来——只靠请求回调会漏掉 onLost，之后热点断开时
+     * 自动重绑整条链路都不会触发。等请求回调确认接管同一条网络、或换绑新网络后即摘掉。
+     */
+    private val adoptedWatch = AtomicReference<ConnectivityManager.NetworkCallback?>(null)
+
     val currentNetwork: Network? get() = boundNetwork.get()
     private val boundNetwork = AtomicReference<Network?>(null)
 
@@ -262,14 +277,32 @@ class WifiCarPlayConnector(
         val newCallback =
             object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val bound = connectivityManager.bindProcessToNetwork(network)
-                    boundNetwork.set(network)
-                    result.set(network)
-                    log("WiFi: 已加入应用专属网络 \"$ssid\"（$network bindProcessToNetwork=$bound）——不影响其它应用联网")
-                    // 旧网络的监听到此为止：绑定已经换到新的这条，断线改由本回调负责
+                    val switched: Boolean
+                    synchronized(bindingLock) {
+                        val existing = result.get()
+                        if (existing != null && existing != network) {
+                            // 提前接管了一条可用网络（尝试绑定的是它），迟到回执给的是另一条：
+                            // 不切过去，避免把正在用的连接切到一条还没地址的新网络上。
+                            switched = false
+                        } else {
+                            val bound = connectivityManager.bindProcessToNetwork(network)
+                            boundNetwork.set(network)
+                            result.set(network)
+                            switched = true
+                            log("WiFi: 已加入应用专属网络 \"$ssid\"（$network bindProcessToNetwork=$bound）——不影响其它应用联网")
+                        }
+                    }
+                    if (!switched) {
+                        log("WiFi: 提前接管 \"$ssid\" 后收到另一条网络的迟到回执（$network）——保持已接管网络不切换")
+                        latch.countDown()
+                        return
+                    }
+                    // 旧网络的监听到此为止：绑定已经换到新的这条，断线改由本回调负责；
+                    // 提前接管时补挂的 watcher 也一并摘掉（同/新网络现在由本回调覆盖断线）。
                     if (keptCallback != null && keptCallback !== this) {
                         runCatching { connectivityManager.unregisterNetworkCallback(keptCallback) }
                     }
+                    clearAdoptedWatcher()
                     reportReady(network)
                     latch.countDown()
                 }
@@ -292,6 +325,9 @@ class WifiCarPlayConnector(
                 }
 
                 override fun onUnavailable() {
+                    // 已提前接管成功（例如系统保存/建议网络先到位）：这次 specifier 请求失败
+                    // 不影响已绑定的网络，别再打一条「系统未允许加入」的误导日志。
+                    if (result.get() != null) return
                     unavailable.set(true)
                     log("WiFi: 系统未允许加入 \"$ssid\"（用户拒绝或热点不在范围内）")
                     latch.countDown()
@@ -314,8 +350,44 @@ class WifiCarPlayConnector(
             restoreOrRelease(newCallback, keptNetwork, keptCallback)
             return JoinResult.Unavailable
         }
+        // 个人版早接管（2026-12-17，VIVO-CarPlay）：vivo 上 requestNetwork 的 onAvailable
+        // 回执可能晚到 20 秒，而系统其实 ~1 秒就关联+DHCP 完毕（监控回调早已看到 wlan0/172.x）。
+        // 等待循环里每 200ms 查一次「SSID 精确匹配 + 已有地址」的网络，一旦出现就地绑定并放行；
+        // 不回退、不注销请求（请求回调仍是 onLost 的属主），系统回执晚到也只是重复确认一次。
+        val tryAdoptReady: () -> Boolean = adoptLabel@ {
+            if (result.get() != null) return@adoptLabel true
+            val associated = findAssociatedNetwork(ssid) ?: return@adoptLabel false
+            if (!linkReady(associated)) return@adoptLabel false
+            synchronized(bindingLock) {
+                // 双检：回调线程可能刚好也在这一瞬完成了 onAvailable 绑定
+                if (result.get() != null) return@adoptLabel true
+                val bound =
+                    try {
+                        connectivityManager.bindProcessToNetwork(associated)
+                    } catch (_: Exception) {
+                        false
+                    }
+                if (!bound) return@adoptLabel false
+                boundNetwork.set(associated)
+                result.set(associated)
+            }
+            if (keptCallback != null && keptCallback !== newCallback) {
+                runCatching { connectivityManager.unregisterNetworkCallback(keptCallback) }
+            }
+            // 先挂断线监听再报就绪：提前接管的网络可能不由 specifier 请求回调负责，
+            // 不补这个 watcher 的话热点断开时 onLost 收不到，自动重绑链路会失效。
+            ensureAdoptedWatcher(ssid, associated)
+            log(
+                "WiFi: \"$ssid\" 已拿到地址（系统 onAvailable 回执未到）——提前接管并绑定 " +
+                    "$associated（bindProcessToNetwork=true），不再干等回执",
+            )
+            if (readyReported.compareAndSet(false, true)) {
+                onReady?.invoke(ssid, associated, ipv4Of(associated))
+            }
+            true
+        }
         val deadline = SystemClock.uptimeMillis() + timeoutMillis
-        var state = awaitJoin(latch, deadline, isCancelled)
+        var state = awaitJoin(latch, deadline, isCancelled, tryAdoptReady)
         // 到点先不解绑：系统常常就在我们放弃之后的几秒内把这条网络建好。
         // 只有「还没就绪」且「系统没说不可用」时才宽限——onUnavailable 已经是定论。
         if (state == 0 && result.get() == null && !unavailable.get() && graceMillis > 0) {
@@ -323,7 +395,7 @@ class WifiCarPlayConnector(
                 "WiFi: \"$ssid\" ${timeoutMillis / 1000}s 内未就绪——不立刻解绑，" +
                     "再宽限 ${graceMillis / 1000}s 等系统把关联+DHCP 走完",
             )
-            state = awaitJoin(latch, SystemClock.uptimeMillis() + graceMillis, isCancelled)
+            state = awaitJoin(latch, SystemClock.uptimeMillis() + graceMillis, isCancelled, tryAdoptReady)
         }
         if (state < 0) {
             restoreOrRelease(newCallback, keptNetwork, keptCallback)
@@ -378,9 +450,12 @@ class WifiCarPlayConnector(
         latch: CountDownLatch,
         deadline: Long,
         isCancelled: () -> Boolean,
+        tryAdopt: () -> Boolean = { false },
     ): Int {
         while (SystemClock.uptimeMillis() < deadline) {
             if (isCancelled()) return -1
+            // 提前接管：关联+DHCP 完成就放行，不等系统那声迟到的 onAvailable（个人版）
+            if (tryAdopt()) return 1
             try {
                 if (latch.await(200, TimeUnit.MILLISECONDS)) return 1
             } catch (_: InterruptedException) {
@@ -695,6 +770,8 @@ class WifiCarPlayConnector(
         network: Network,
     ) {
         if (watchedNetwork.get() == network && callback.get() != null) return
+        // 已经改由本次挂的 watcher 负责断线，早先提前接管时补挂的那个可以摘了
+        clearAdoptedWatcher()
         callback.getAndSet(null)?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
         val watcher =
             object : ConnectivityManager.NetworkCallback() {
@@ -718,6 +795,45 @@ class WifiCarPlayConnector(
         if (!ok) return
         callback.set(watcher)
         watchedNetwork.set(network)
+    }
+
+    /**
+     * 给提前接管的网络补一个只看断线的回调（与 [watchLoss] 同型，但**不动**主 [callback]
+     * 引用——specifier 的请求回调还在跑，注销它会把请求连网络一起取消）。
+     */
+    private fun ensureAdoptedWatcher(
+        ssid: String,
+        network: Network,
+    ) {
+        if (adoptedWatch.get() != null) return
+        val watcher =
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onLost(lost: Network) {
+                    handleNetworkLost(this, lost, "提前接管的热点 \"$ssid\"", ssid)
+                }
+            }
+        val request =
+            NetworkRequest
+                .Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+        val ok =
+            try {
+                connectivityManager.registerNetworkCallback(request, watcher)
+                true
+            } catch (error: Exception) {
+                log("WiFi: 提前接管后挂断线监听失败（${error.message}）——热点断开将靠心跳发现")
+                false
+            }
+        if (!ok) return
+        if (!adoptedWatch.compareAndSet(null, watcher)) {
+            runCatching { connectivityManager.unregisterNetworkCallback(watcher) }
+        }
+    }
+
+    /** 摘掉提前接管时补挂的断线监听（幂等）。 */
+    private fun clearAdoptedWatcher() {
+        adoptedWatch.getAndSet(null)?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
     }
 
     /**
@@ -925,10 +1041,17 @@ class WifiCarPlayConnector(
     ) {
         synchronized(this) {
             val stored = boundNetwork.get() ?: return
-            if (callback.get() !== owner || stored != lost) return
+            val adoptedOwner = adoptedWatch.get()
+            if (callback.get() !== owner && adoptedOwner !== owner) return
+            if (stored != lost) return
             if (!boundNetwork.compareAndSet(stored, null)) return
             val watched = watchedNetwork.get()
             if (watched == lost) watchedNetwork.compareAndSet(watched, null)
+            if (adoptedOwner === owner) {
+                // 断线监听本身按「所有 WiFi」匹配，这条网络没了就别再留着它
+                adoptedWatch.compareAndSet(owner, null)
+                runCatching { connectivityManager.unregisterNetworkCallback(owner) }
+            }
             if (connectivityManager.boundNetworkForProcess == stored) {
                 connectivityManager.bindProcessToNetwork(null)
             }
@@ -951,6 +1074,7 @@ class WifiCarPlayConnector(
         callback.getAndSet(null)?.let {
             runCatching { connectivityManager.unregisterNetworkCallback(it) }
         }
+        clearAdoptedWatcher()
         watchedNetwork.set(null)
         if (boundNetwork.getAndSet(null) != null) {
             connectivityManager.bindProcessToNetwork(null)
