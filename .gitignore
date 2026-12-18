@@ -18,6 +18,10 @@ aa-m0/
 .zcode/
 # WorkBuddy 本机会话记忆（含绝对路径与本机环境，不随项目分发）
 .workbuddy/
+# 本机环境说明（含本机绝对路径/用户名，仅本地留存，不随项目分发）
+ANDROID-DEV-ENV.md
+# 本地签名配置（绝不入库）
+honor-plugin-signing.properties
 # 发布签名（绝不入库：私钥泄露即等于任何人可签发你的更新）
 keystore.properties
 *.jks
