@@ -59,7 +59,7 @@ class CarLifeVideoReplayOrderTest {
 
     @Test
     fun `ack timeout escapes the gate so engines that never confirm 98386 still get 98311`() {
-        // 宝马 MGU-81 的引擎从不回 MD_FEATURE_CONFIG_DONE：featureConfigAcked 永远 false。
+        // 历史 MGU-81 实车场景里那台手机 CarLife 引擎从不发该经验信号：featureConfigAcked 永远 false。
         // 1.2.51~1.2.53 因门禁永久拦住 98311 而黑屏。等满窗口后 ackTimedOut 置位必须放行。
         assertTrue(
             CarLifeHuClient.canSendOrderedEncoderInit(

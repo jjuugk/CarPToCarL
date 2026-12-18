@@ -517,7 +517,8 @@ class CarLifeHuClient(
      * 本会话是否已经为 98386 等满 [ORDERED_ACK_WAIT_MS] 仍没收到确认——「超时逃生」。
      *
      * 为什么必须有：1.2.51 的 PR#25 给首轮 98311 加了「featureConfigAcked 才准发」的门禁，
-     * 但有的车机（实测宝马 MGU-81）的 CarLife 引擎**从不发那条经验信号**，
+     * 但有的**手机侧** CarLife 引擎（历史实车场景记录为宝马 MGU-81 那轮连接；
+     * 本地回环劫持接的是同一台手机里的引擎，不是车机里的引擎）**从不发那条经验信号**，
      * featureConfigAcked 永远 false → 98311 被永久拦住 → 引擎永不出首帧 → 车机黑屏判「连不上」。
      * 1.2.50 没有这个门禁所以能出画面。
      *
@@ -2795,7 +2796,7 @@ class CarLifeHuClient(
          * 有序初始化下首轮与重连 98311 统一遵守「版本匹配 + 98386 已确认」门禁。
          *
          * [ackTimedOut] 是超时逃生：为 98386 等满 [ORDERED_ACK_WAIT_MS] 仍无回音时置位，
-         * 放行 98311。否则像宝马 MGU-81 这种从不回 MD_FEATURE_CONFIG_DONE 的引擎会被
+         * 放行 98311。否则像历史 MGU-81 实车场景里那种从不发该经验信号的手机引擎会被
          * 永久拦在门外（1.2.51~1.2.53 黑屏根因）。默认 false，不改变既有调用语义。
          */
         internal fun canSendOrderedEncoderInit(
