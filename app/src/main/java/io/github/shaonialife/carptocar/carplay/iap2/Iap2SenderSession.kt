@@ -278,6 +278,20 @@ class Iap2SenderSession(
 
     internal companion object {
         /**
+         * 个人版（VIVO-CarPlay 0.1）：车机刚通电时 0x1D01 常报「参24 无线 CarPlay 组件=false」，
+         * 等几十秒无线栈起来后再连就正常。vivo+宝马 ID8 实车（2026-12-17 07:52）连续三轮都撞上，
+         * 旧逻辑当场拆链、靠蓝牙 16~60s 退避重连碰运气。现在同一链路里隔几秒重问一次 0x1D01，
+         * 车机更新了组件声明就立刻接着走，不必等下一次重连。
+         */
+        const val WIRELESS_ID_RETRY_ATTEMPTS = 3
+
+        /** 重问识别前的等待（给车机无线栈启动留时间）。 */
+        const val WIRELESS_ID_RETRY_STEP_MS = 4_000L
+
+        /** 重问 0x1D00 后等 0x1D01 应答的窗口。 */
+        const val WIRELESS_ID_RETRY_REPLY_WAIT_MS = 3_000L
+
+        /**
          * 0x1D01 里「传输组件」所在的参数号（0x11/0x12/0x18）。
          *
          * 实测 Cinemo 栈一族（别克 E2LB、凯迪拉克 CT5，两组字节逐字节相同）：
@@ -636,8 +650,48 @@ class Iap2SenderSession(
 
         // ---- 识别 ----
         send(Iap2MessageIds.START_IDENTIFICATION)
-        val identification = expect(Iap2MessageIds.IDENTIFICATION_INFORMATION, deadline)
+        var identification = expect(Iap2MessageIds.IDENTIFICATION_INFORMATION, deadline)
         logIdentification(identification)
+        // 个人版（VIVO-CarPlay 0.1）：车机刚通电时 0x1D01 的「参24 无线 CarPlay 组件」可能
+        // 还是 false（无线栈没起来）；旧逻辑会一路走到后面直接拆链，靠蓝牙 16~60s 退避重连。
+        // 这里在同一链路里原地等几秒重问一次识别（不拆链、不注销会话），拿到完整声明就继续。
+        // 只在真机（有 Context）启用：单测/纯 JVM 的假车机不声明参24，不能在这里反复睡 4s。
+        if (context != null && !AccessoryDeclaration.components().wirelessCarPlayDeclared) {
+            var retry = 0
+            while (retry < WIRELESS_ID_RETRY_ATTEMPTS &&
+                remainingMillis(deadline) > WIRELESS_ID_RETRY_STEP_MS + WIRELESS_ID_RETRY_REPLY_WAIT_MS
+            ) {
+                retry++
+                log(
+                    "iap2 0x1d01 未声明无线 CarPlay 组件（参24=false）——车机无线栈可能还没起来；" +
+                        "${WIRELESS_ID_RETRY_STEP_MS / 1000}s 后重问识别（第 $retry/$WIRELESS_ID_RETRY_ATTEMPTS 次），" +
+                        "不拆链等它补声明",
+                )
+                try {
+                    Thread.sleep(WIRELESS_ID_RETRY_STEP_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("重问 0x1d01 等待被中断")
+                }
+                if (!channel.isAlive) throw IOException("重问 0x1d01 前链路已断开")
+                send(Iap2MessageIds.START_IDENTIFICATION)
+                val refreshed =
+                    expectOrNull(
+                        Iap2MessageIds.IDENTIFICATION_INFORMATION,
+                        System.nanoTime() + WIRELESS_ID_RETRY_REPLY_WAIT_MS * 1_000_000L,
+                    )
+                if (refreshed == null) {
+                    log("iap2 重问识别第 $retry 次：车机未回 0x1d01")
+                    continue
+                }
+                logIdentification(refreshed)
+                identification = refreshed
+                if (AccessoryDeclaration.components().wirelessCarPlayDeclared) {
+                    log("iap2 重问识别第 $retry 次成功：车机已声明无线 CarPlay 组件（参24=true）——继续本轮握手")
+                    break
+                }
+            }
+        }
         send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
         log("iap2 tx=0x1d02 identification-accepted")
 
