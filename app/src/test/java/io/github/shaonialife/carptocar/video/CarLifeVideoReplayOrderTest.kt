@@ -90,6 +90,71 @@ class CarLifeVideoReplayOrderTest {
     }
 
     @Test
+    fun `pending encoder init escapes after ack wait so reconnect cannot deadlock forever`() {
+        // 视频口重连会重新 pushFeatureConfig，把 featureConfigAcked 清回 false；
+        // 若引擎不回 65570，98311 会一直挂在 pending，看门狗每次重发也只是再压一次。
+        // 等满窗口必须放行，否则「握手成功但引擎永不出帧」成了稳态。
+        assertTrue(
+            CarLifeHuClient.shouldEscapePendingEncoderInit(
+                orderedInit = true,
+                featureConfigAcked = false,
+                ackTimedOut = false,
+                pending = true,
+                waitedMs = 2_000L,
+            ),
+        )
+        // 正常车 550~750ms 就回 ACK：窗口内绝不抢跑，防 98311 抢在 98386 前定档的语义不变。
+        assertFalse(
+            CarLifeHuClient.shouldEscapePendingEncoderInit(
+                orderedInit = true,
+                featureConfigAcked = false,
+                ackTimedOut = false,
+                pending = true,
+                waitedMs = 1_950L,
+            ),
+        )
+        // 没有 pending 说明 98311 已经发出或还没被门禁拦，不需要逃生。
+        assertFalse(
+            CarLifeHuClient.shouldEscapePendingEncoderInit(
+                orderedInit = true,
+                featureConfigAcked = false,
+                ackTimedOut = false,
+                pending = false,
+                waitedMs = 10_000L,
+            ),
+        )
+        // 已确认或本会话已超时逃生过：不该重复放行刷日志。
+        assertFalse(
+            CarLifeHuClient.shouldEscapePendingEncoderInit(
+                orderedInit = true,
+                featureConfigAcked = true,
+                ackTimedOut = false,
+                pending = true,
+                waitedMs = 5_000L,
+            ),
+        )
+        assertFalse(
+            CarLifeHuClient.shouldEscapePendingEncoderInit(
+                orderedInit = true,
+                featureConfigAcked = false,
+                ackTimedOut = true,
+                pending = true,
+                waitedMs = 5_000L,
+            ),
+        )
+        // 有序模式关闭时本来就没有门禁，pending 逃生无意义。
+        assertFalse(
+            CarLifeHuClient.shouldEscapePendingEncoderInit(
+                orderedInit = false,
+                featureConfigAcked = false,
+                ackTimedOut = false,
+                pending = true,
+                waitedMs = 5_000L,
+            ),
+        )
+    }
+
+    @Test
     fun `passthrough emits cropped sps VideoConfig before first encrypted IDR and local stop suppresses onEnded`() {
         val endedCalled = AtomicBoolean(false)
         val key = ByteArray(32) { (it + 3).toByte() }

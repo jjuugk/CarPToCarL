@@ -432,6 +432,16 @@ class CarLifeHuClient(
     private var encoderInitPending = false
     private var pendingEncoderForce = false
 
+    /**
+     * 98311 被「等 98386 确认」门禁压下时开始等待的时刻（`monotonicMillis()`）。
+     *
+     * 必须有超时逃生：视频口重连后的 [restartEncoding] 会重新 `pushFeatureConfig()`，
+     * 把 `featureConfigAcked` 清回 false。若这台引擎不回 65570（正是会黑屏的那一类），
+     * 98311 只会一直挂在 pending 上，连无帧看门狗的每次重发都只是再压一次 pending，
+     * 于是「握手成功、socket 也在，但引擎永不出帧」。见 [shouldEscapePendingEncoderInit]。
+     */
+    private var encoderInitPendingSince = 0L
+
     /** 最近一次**真正发出**的 98311 尺寸签名（`宽x高@帧率`），配合 [sendEncoderInit] 去重。 */
     private var lastEncInitSig: String? = null
 
@@ -655,6 +665,11 @@ class CarLifeHuClient(
         // 首轮有序初始化的闸门：每条新会话都要从「98386 还没确认、首条 98311 还没发」开始。
         firstInitSent = false
         settleReinitSent = false
+        // 会话内干净重连也走这里：旧会话压着没发出去的 98311 不能带进新会话，
+        // 否则新握手刚清掉 featureConfigAcked 就被旧 pending 挡住，再演一次永久不出帧。
+        encoderInitPending = false
+        pendingEncoderForce = false
+        encoderInitPendingSince = 0L
         closeGuard.set(false)
         if (!internal) renegotiateTried = false // 会话内重连不复位，防死循环
         featureConfigAcked = false
@@ -2008,16 +2023,34 @@ class CarLifeHuClient(
         }.start()
     }
 
-    /** 重发 98386 特征配置 + 98311 编码初始化，让引擎重建编码器（异步，避免阻塞看门狗）。 */
+    /**
+     * 重发 98386 特征配置 + 98311 编码初始化，让引擎重建编码器（异步，避免阻塞看门狗）。
+     *
+     * 2026-12-18 修复：旧实现发完 98386 只睡 600ms 就发 98311。实测 65570 要 550~750ms，
+     * 所以常常处于「featureConfigAcked 已被 pushFeatureConfig 清成 false、确认又还没到」的
+     * 窗口里，98311 被门禁压下变成 pending。若这台引擎根本不回 65570，pending 永远没人
+     * flush，而无帧看门狗的每次重发也只是再压一次 pending —— 会话握手全过、socket 都在，
+     * 引擎却永久不出帧。这里改成和首轮 MD_INFO / settleReinit 一样的显式等 ACK + 超时逃生。
+     */
     private fun restartEncoding() {
         Thread {
             try {
                 Thread.sleep(300)
                 if (!running.get()) return@Thread
                 pushFeatureConfig()
-                Thread.sleep(600)
+                var waited = 0
+                while (!featureConfigAcked && !encoderInitAckTimedOut && running.get() && waited < ORDERED_ACK_WAIT_MS) {
+                    Thread.sleep(50)
+                    waited += 50
+                }
                 if (!running.get()) return@Thread
-                sendEncoderInit()
+                if (!featureConfigAcked) {
+                    encoderInitAckTimedOut = true
+                    log("CARLIFE: 重建编码器时 98386 在 ${waited}ms 内未确认——超时逃生，照常发 98311")
+                }
+                // 视频口是真的重连/重建过，必须 force 绕过 5s 去重窗；否则冷启动期
+                // 「reset → 重连 → 600ms 内又发」会被自己吞掉，等价于没重建。
+                sendEncoderInit(force = true)
             } catch (_: InterruptedException) {
             }
         }.apply { isDaemon = true }.start()
@@ -2029,6 +2062,7 @@ class CarLifeHuClient(
         val force = pendingEncoderForce
         encoderInitPending = false
         pendingEncoderForce = false
+        encoderInitPendingSince = 0L
         sendEncoderInit(force)
     }
 
@@ -2046,19 +2080,29 @@ class CarLifeHuClient(
      */
     @Synchronized
     private fun sendEncoderInit(force: Boolean = false) {
+        val now = monotonicMillis()
         // 冷启动期视频口可能早于 98386 协商完成触发重连，所有 98311 入口都必须遵守同一前置条件，
         // 避免未确认前抢跑定档并白白消耗 firstInitSent 与去重时间窗。
-        // 逃生口：本会话已为 ACK 等满窗口仍无回音时放行，避免不回 98386 的引擎被永久拦住。
+        // 逃生口一：本会话已为 ACK 等满窗口仍无回音（canSendOrderedEncoderInit 的 ackTimedOut）。
+        // 逃生口二：本次 98311 已经被门禁压下且等满窗口（shouldEscapePendingEncoderInit）——
+        // 防止「重连重建 → pushFeatureConfig 把 featureAcked 清掉 → 引擎不回 65570 →
+        // pending 永远没人 flush → 看门狗每次重发也只是再压一次 pending」的永久黑屏死锁。
         if (!canSendOrderedEncoderInit(orderedInit, versionMatched, featureConfigAcked, encoderInitAckTimedOut)) {
-            if (!encoderInitPending) {
-                log("CARLIFE: 延后下发 98311（versionMatched=$versionMatched featureAcked=$featureConfigAcked timedOut=$encoderInitAckTimedOut）")
+            val waited = if (encoderInitPending) now - encoderInitPendingSince else 0L
+            if (shouldEscapePendingEncoderInit(orderedInit, featureConfigAcked, encoderInitAckTimedOut, encoderInitPending, waited)) {
+                encoderInitAckTimedOut = true
+                log("CARLIFE: 98311 待决已等 ${waited}ms 仍无 98386 确认——超时逃生放行（防止 pending 永久卡死）")
+            } else {
+                if (!encoderInitPending) {
+                    encoderInitPendingSince = now
+                    log("CARLIFE: 延后下发 98311（versionMatched=$versionMatched featureAcked=$featureConfigAcked timedOut=$encoderInitAckTimedOut）——等 ${ORDERED_ACK_WAIT_MS}ms 后自动逃生")
+                }
+                encoderInitPending = true
+                pendingEncoderForce = pendingEncoderForce || force
+                return
             }
-            encoderInitPending = true
-            pendingEncoderForce = pendingEncoderForce || force
-            return
         }
         val sig = "${requestedWidth}x${requestedHeight}@$videoFps"
-        val now = android.os.SystemClock.uptimeMillis()
         if (!force && sig == lastEncInitSig && now - lastEncInitAt < ENCODER_INIT_DEDUPE_MS) {
             log("CARLIFE: 98311 跳过重复下发（$sig 刚发过）——重复会让引擎确认值降到 20fps")
             return
@@ -2067,6 +2111,10 @@ class CarLifeHuClient(
             lastEncInitSig = sig
             lastEncInitAt = now
             firstInitSent = true
+            // 逃生分支放行后也要把待决清掉，否则下一次 pushFeatureConfig 会带着旧 pending 再演一遍。
+            encoderInitPending = false
+            pendingEncoderForce = false
+            encoderInitPendingSince = 0L
         }
     }
 
@@ -2751,6 +2799,28 @@ class CarLifeHuClient(
             featureConfigAcked: Boolean,
             ackTimedOut: Boolean = false,
         ): Boolean = !orderedInit || (versionMatched && (featureConfigAcked || ackTimedOut))
+
+        /**
+         * 被门禁压下的 98311 是否该超时逃生（2026-12-18）。
+         *
+         * [canSendOrderedEncoderInit] 解决的是「首轮压根没发」；这条解决的是「已经压下去了、
+         * 但等的那条 65570 永远不会来」：视频口重连会 `pushFeatureConfig()` 把
+         * `featureConfigAcked` 清回 false，此时 98311 只能挂 pending。若引擎不回 ACK，
+         * pending 只能等 `flushPendingEncoderInit()` 被回调触发——而回调正是那条不会来的 65570。
+         * 无帧看门狗的每次重发也走同一门禁，只会把 pending 再压一次，形成永久黑屏稳态。
+         *
+         * 等满 [ORDERED_ACK_WAIT_MS] 就认定这台引擎不回 ACK，放行一次；语义与
+         * [canSendOrderedEncoderInit] 的 ackTimedOut 一致，但覆盖所有压 pending 的入口
+         * （重连重建、热更新、看门狗重发），不要求每个调用点各写一遍超时循环。
+         */
+        internal fun shouldEscapePendingEncoderInit(
+            orderedInit: Boolean,
+            featureConfigAcked: Boolean,
+            ackTimedOut: Boolean,
+            pending: Boolean,
+            waitedMs: Long,
+            waitMs: Long = ORDERED_ACK_WAIT_MS,
+        ): Boolean = orderedInit && pending && !featureConfigAcked && !ackTimedOut && waitedMs >= waitMs
 
         /**
          * 连续重发时的最大间隔（毫秒）。
