@@ -506,7 +506,10 @@ class CarLifeHuClient(
     /** closeAll 的重入保护：cmdReader finally 与 cleanReconnect 可能同时调 stop。 */
     private val closeGuard = java.util.concurrent.atomic.AtomicBoolean(false)
 
-    /** 引擎是否已确认 98386（MD_FEATURE_CONFIG_DONE）。有序初始化要等它。 */
+    /**
+     * 有序初始化等待的「98386 已被接受」经验信号（65570，见 [CarLifeProtocol.MD_FEATURE_CONFIG_DONE]
+     * 的反编译更正：官方引擎并不回线上 ACK，这里只是同窗口可观测信号 + 统一超时逃生）。
+     */
     @Volatile
     private var featureConfigAcked = false
 
@@ -514,7 +517,7 @@ class CarLifeHuClient(
      * 本会话是否已经为 98386 等满 [ORDERED_ACK_WAIT_MS] 仍没收到确认——「超时逃生」。
      *
      * 为什么必须有：1.2.51 的 PR#25 给首轮 98311 加了「featureConfigAcked 才准发」的门禁，
-     * 但有的车机（实测宝马 MGU-81）的 CarLife 引擎**从不回 MD_FEATURE_CONFIG_DONE**，
+     * 但有的车机（实测宝马 MGU-81）的 CarLife 引擎**从不发那条经验信号**，
      * featureConfigAcked 永远 false → 98311 被永久拦住 → 引擎永不出首帧 → 车机黑屏判「连不上」。
      * 1.2.50 没有这个门禁所以能出画面。
      *
@@ -1224,7 +1227,7 @@ class CarLifeHuClient(
             CarLifeProtocol.MD_FEATURE_CONFIG_DONE -> {
                 featureConfigAcked = true
                 flushPendingEncoderInit()
-                log("CARLIFE: 引擎已接受特征配置（CONNECT_TYPE=$connectType）")
+                log("CARLIFE: 收到 65570（唤醒录音），按经验信号认定 98386 已被读走（CONNECT_TYPE=$connectType）")
             }
 
             CarLifeProtocol.MD_MEDIA_INFO -> {

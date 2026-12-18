@@ -60,12 +60,14 @@
 之前以为动作在负载里（`CarlifeTouchAction{action,x,y}`），实测反编译发现：
 
 - `dispatchTouchEvent` 是 `packed-switch` 到 **0x68001 起的连续消息 ID**
-- **动作由消息 ID 决定**，不是负载字段：
-  - `425985` (0x68001) = **按下** → 解析 `CarlifeTouchSinglePoint{x, y, pointerx, pointery}`
-  - `425986` (0x68002) = **移动**
-  - `425987` (0x68003) = **抬起**
-  - `425988` (0x68004) = 硬按键（负载是 `CarlifeCarHardKeyCode`，未接）
-  - `425997` (0x6800D) = 复合动作（`CarlifeTouchAction`，含 action/pointer，未接）
+- **动作由消息 ID 决定**，不是负载字段。2026-12-18 反编译 CarLife+ 8.8.5 引擎
+  `CommonParams` 与代码常量（`CarLifeProtocol.kt`）对齐后的准确映射：
+  - `425985` (0x68001) = `MSG_TOUCH_ACTION` **复合动作**（`CarlifeTouchAction{action=1, x=2, y=3, pointerx=4, pointery=5}`；双指走这里）
+  - `425986` (0x68002) = **按下**（`CarlifeTouchSinglePoint{x=1, y=2}`）
+  - `425987` (0x68003) = **抬起**（单点）
+  - `425988` (0x68004) = **移动**（单点）
+  - `425992` (0x68008) = 硬按键（负载 `CarlifeCarHardKeyCode`，已接媒体/语音/旋钮）
+  - `425995/425996/425997` = POINTER_DOWN / POINTER_UP / OTHERPOINTER_UP（引擎侧常量；我方双指通过 0x68001 的 action 高字节表达）
 - 帧格式是**控制帧 8B 头**（`[u16 len][u16 0][u32 serviceType]`），不是视频那种
   12B `[len][seq][type]`——9340 在手机端是按 `ConnectSocket` 读的
 
@@ -142,7 +144,7 @@ MOVE 按 24ms 节流（与 `TouchRouter.moveThrottleMs` 同策略），避免事
 
 ## 七、待办
 
-1. **硬按键回传**：`425988`（音量/旋钮）+ `CarlifeCarHardKeyCode`，车机旋钮可复用
+1. **硬按键回传**：`425992`（0x68008，音量/旋钮）+ `CarlifeCarHardKeyCode`，车机旋钮可复用
 2. **多指**：`CarlifeTouchAction`（0x6800D，带 pointerx/pointery）
 3. **兼容性**：协议版本固定 3.0；若遇到只支持 4.0 的机型，需要补 RSA/AES 鉴权
    （`65642/65644/65646`）
