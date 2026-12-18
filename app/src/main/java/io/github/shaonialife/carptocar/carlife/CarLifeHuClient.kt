@@ -2089,9 +2089,11 @@ class CarLifeHuClient(
         // pending 永远没人 flush → 看门狗每次重发也只是再压一次 pending」的永久黑屏死锁。
         if (!canSendOrderedEncoderInit(orderedInit, versionMatched, featureConfigAcked, encoderInitAckTimedOut)) {
             val waited = if (encoderInitPending) now - encoderInitPendingSince else 0L
-            if (shouldEscapePendingEncoderInit(orderedInit, featureConfigAcked, encoderInitAckTimedOut, encoderInitPending, waited)) {
+            if (shouldEscapePendingEncoderInit(versionMatched, orderedInit, featureConfigAcked, encoderInitAckTimedOut, encoderInitPending, waited)) {
                 encoderInitAckTimedOut = true
                 log("CARLIFE: 98311 待决已等 ${waited}ms 仍无 98386 确认——超时逃生放行（防止 pending 永久卡死）")
+                // 逃生只豁免「等 98386 确认」，绝不豁免版本协商；版本还没匹配时继续挂 pending。
+                if (!canSendOrderedEncoderInit(orderedInit, versionMatched, featureConfigAcked, encoderInitAckTimedOut)) return
             } else {
                 if (!encoderInitPending) {
                     encoderInitPendingSince = now
@@ -2812,15 +2814,21 @@ class CarLifeHuClient(
          * 等满 [ORDERED_ACK_WAIT_MS] 就认定这台引擎不回 ACK，放行一次；语义与
          * [canSendOrderedEncoderInit] 的 ackTimedOut 一致，但覆盖所有压 pending 的入口
          * （重连重建、热更新、看门狗重发），不要求每个调用点各写一遍超时循环。
+         *
+         * ⚠️ [versionMatched] 必须参与判定：逃生只豁免「等 98386 确认」，不豁免版本协商。
+         * 视频口在版本协商完成前就可能重连并压 pending；若这里不看版本匹配，等满 2s 后
+         * 会把 98311 抢在 MD_VERSION_MATCH 之前发出去，重新引入「未定版本先定档」的黑屏。
          */
         internal fun shouldEscapePendingEncoderInit(
+            versionMatched: Boolean,
             orderedInit: Boolean,
             featureConfigAcked: Boolean,
             ackTimedOut: Boolean,
             pending: Boolean,
             waitedMs: Long,
             waitMs: Long = ORDERED_ACK_WAIT_MS,
-        ): Boolean = orderedInit && pending && !featureConfigAcked && !ackTimedOut && waitedMs >= waitMs
+        ): Boolean =
+            versionMatched && orderedInit && pending && !featureConfigAcked && !ackTimedOut && waitedMs >= waitMs
 
         /**
          * 连续重发时的最大间隔（毫秒）。

@@ -96,6 +96,7 @@ class CarLifeVideoReplayOrderTest {
         // 等满窗口必须放行，否则「握手成功但引擎永不出帧」成了稳态。
         assertTrue(
             CarLifeHuClient.shouldEscapePendingEncoderInit(
+                versionMatched = true,
                 orderedInit = true,
                 featureConfigAcked = false,
                 ackTimedOut = false,
@@ -103,9 +104,22 @@ class CarLifeVideoReplayOrderTest {
                 waitedMs = 2_000L,
             ),
         )
+        // 版本都没匹配时，等再久也不能逃生——视频口可能在版本协商完成前就重连并压 pending，
+        // 放行会把 98311 抢在 MD_VERSION_MATCH 之前发出去（2026-12-18 自查补漏）。
+        assertFalse(
+            CarLifeHuClient.shouldEscapePendingEncoderInit(
+                versionMatched = false,
+                orderedInit = true,
+                featureConfigAcked = false,
+                ackTimedOut = false,
+                pending = true,
+                waitedMs = 10_000L,
+            ),
+        )
         // 正常车 550~750ms 就回 ACK：窗口内绝不抢跑，防 98311 抢在 98386 前定档的语义不变。
         assertFalse(
             CarLifeHuClient.shouldEscapePendingEncoderInit(
+                versionMatched = true,
                 orderedInit = true,
                 featureConfigAcked = false,
                 ackTimedOut = false,
@@ -116,6 +130,7 @@ class CarLifeVideoReplayOrderTest {
         // 没有 pending 说明 98311 已经发出或还没被门禁拦，不需要逃生。
         assertFalse(
             CarLifeHuClient.shouldEscapePendingEncoderInit(
+                versionMatched = true,
                 orderedInit = true,
                 featureConfigAcked = false,
                 ackTimedOut = false,
@@ -126,6 +141,7 @@ class CarLifeVideoReplayOrderTest {
         // 已确认或本会话已超时逃生过：不该重复放行刷日志。
         assertFalse(
             CarLifeHuClient.shouldEscapePendingEncoderInit(
+                versionMatched = true,
                 orderedInit = true,
                 featureConfigAcked = true,
                 ackTimedOut = false,
@@ -135,6 +151,7 @@ class CarLifeVideoReplayOrderTest {
         )
         assertFalse(
             CarLifeHuClient.shouldEscapePendingEncoderInit(
+                versionMatched = true,
                 orderedInit = true,
                 featureConfigAcked = false,
                 ackTimedOut = true,
@@ -145,6 +162,7 @@ class CarLifeVideoReplayOrderTest {
         // 有序模式关闭时本来就没有门禁，pending 逃生无意义。
         assertFalse(
             CarLifeHuClient.shouldEscapePendingEncoderInit(
+                versionMatched = true,
                 orderedInit = false,
                 featureConfigAcked = false,
                 ackTimedOut = false,
