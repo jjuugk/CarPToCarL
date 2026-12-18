@@ -2448,8 +2448,10 @@ object SessionController {
      * 屏幕接管门等首帧的上限（ms）。
      *
      * 首帧都没送到就交给 first-frame-gate（那里的分类更准），这里不重复报。
+     * 个人版（VIVO-CarPlay 0.1）由 20s 放宽到 45s：2026-12-17 宝马车机实测首帧
+     * 从 SETUP 到送达 17~18 秒，20s 余量不足，会和首帧门/接管门一起误判「无画面」。
      */
-    private const val HANDOVER_FIRST_FRAME_WAIT_MS = 20_000L
+    private const val HANDOVER_FIRST_FRAME_WAIT_MS = 45_000L
 
     /**
      * 首帧送达后给车机的观察窗（ms）：这段时间内车机若一条事件命令都没有，

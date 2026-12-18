@@ -8,7 +8,8 @@ import android.os.SystemClock
  * 预算值不是新发明的，全部来自现有常量：等端点 = `PENDING_START_SESSION_WAIT_MS`（5 分钟，
  * 奥迪 MMI 9310 实测 0x4301 晚到 2 分 35 秒）、热点 = `CAR_WIFI_BIND_WAIT_MS`（45s 取整到
  * 60s）、配对 = `PAIRING_WINDOW_MILLIS`（120s）、SETUP = `INITIAL_SETUP_WINDOW_MS`（30s）。
- * 首帧 20s 是新加的：走到这一步说明会话已建立，20s 还出不来帧就不是「慢」而是「没有」。
+ * 首帧 45s：个人版（VIVO-CarPlay 0.1）由 20s 放宽而来——2026-12-17 实车日志里
+ * 首帧从 SETUP 到送达用了 17~18 秒，原 20s 只剩 2 秒余量，慢一点就会误报「无画面」。
  */
 enum class ConnectStage(
     val label: String,
@@ -18,7 +19,7 @@ enum class ConnectStage(
     WIFI("加入车机热点", 60_000L),
     PAIRING("AirPlay 配对", 120_000L),
     SETUP("会话建立（SETUP）", 30_000L),
-    FIRST_FRAME("等首帧", 20_000L),
+    FIRST_FRAME("等首帧", 45_000L),
     STREAMING("推流中", 0L),
     ;
 
@@ -74,7 +75,7 @@ class ConnectBudget(
             history.clear()
             current = Entry(ConnectStage.ENDPOINT, startedAt).also { history += it }
         }
-        sink("STAGE: 本轮开始（$note）——预算：等端点 5min / 热点 60s / 配对 120s / SETUP 30s / 首帧 20s")
+        sink("STAGE: 本轮开始（$note）——预算：等端点 5min / 热点 60s / 配对 120s / SETUP 30s / 首帧 45s")
     }
 
     /** 进入下一个阶段，返回**上一阶段实际耗时**（毫秒；第一阶段返回 0）。 */

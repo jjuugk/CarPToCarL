@@ -91,7 +91,7 @@ class ConnectBudgetTest {
         assertEquals(60_000L, ConnectStage.WIFI.budgetMs)
         assertEquals(120_000L, ConnectStage.PAIRING.budgetMs)
         assertEquals(30_000L, ConnectStage.SETUP.budgetMs)
-        assertEquals(20_000L, ConnectStage.FIRST_FRAME.budgetMs)
+        assertEquals(45_000L, ConnectStage.FIRST_FRAME.budgetMs)
     }
 
     @Test
