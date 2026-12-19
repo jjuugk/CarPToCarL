@@ -125,4 +125,69 @@ class CarDisplaySelectTest {
         val uuid = CarDisplayGeometry.select(CarDisplayGeometry.screens(root))!!.uuid
         assertEquals("10111213-1415-1617-1819-1a1b1c1d1e1f", uuid)
     }
+
+    @Test
+    fun altScreenPicksSecondDisplayWithUuid() {
+        val screens =
+            CarDisplayGeometry.screens(
+                info(
+                    screen(800, 480, type = 1, uuid = "cluster"),
+                    screen(1920, 720, type = 0, uuid = "main"),
+                ),
+            )
+        val main = CarDisplayGeometry.select(screens)!!
+        val alt = CarDisplayGeometry.selectAlt(screens, main)!!
+        assertEquals("cluster", alt.uuid)
+        assertEquals(0, alt.index)
+    }
+
+    @Test
+    fun altScreenWithoutUuidIsNotProjectable() {
+        // 没有 uuid 就没法在 SETUP 里指名目标屏，不能拿来当仪表屏
+        val screens =
+            CarDisplayGeometry.screens(
+                info(
+                    screen(800, 480, type = 1),
+                    screen(1920, 720, type = 0, uuid = "main"),
+                ),
+            )
+        val main = CarDisplayGeometry.select(screens)!!
+        assertNull(CarDisplayGeometry.selectAlt(screens, main))
+    }
+
+    @Test
+    fun altScreenNeverReturnsMainDisplay() {
+        val screens = CarDisplayGeometry.screens(info(screen(1920, 720, type = 0, uuid = "main")))
+        val main = CarDisplayGeometry.select(screens)!!
+        assertNull(CarDisplayGeometry.selectAlt(screens, main))
+    }
+
+    @Test
+    fun altScreenSkipsDisplayDeclaredAsMain() {
+        // 两块都声明 type=0：没有任何一块可以被当成仪表屏
+        val screens =
+            CarDisplayGeometry.screens(
+                info(
+                    screen(1920, 720, type = 0, uuid = "a"),
+                    screen(1920, 720, type = 0, uuid = "b"),
+                ),
+            )
+        val main = CarDisplayGeometry.select(screens)!!
+        assertNull(CarDisplayGeometry.selectAlt(screens, main))
+    }
+
+    @Test
+    fun altScreenPrefersDeclaredNonMainType() {
+        // 无 type 的占位屏排在后面，明确 type != 0 的副屏优先
+        val screens =
+            CarDisplayGeometry.screens(
+                info(
+                    screen(1920, 720, type = 0, uuid = "main"),
+                    screen(400, 300, uuid = "mystery"),
+                    screen(800, 480, type = 1, uuid = "cluster"),
+                ),
+            )
+        val main = CarDisplayGeometry.select(screens)!!
+        assertEquals("cluster", CarDisplayGeometry.selectAlt(screens, main)!!.uuid)
+    }
 }

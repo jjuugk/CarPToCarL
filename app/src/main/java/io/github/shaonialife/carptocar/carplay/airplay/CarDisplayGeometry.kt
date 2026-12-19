@@ -143,6 +143,38 @@ object CarDisplayGeometry {
     }
 
     /**
+     * 选仪表/副屏（Alt Screen 投屏目标）。
+     *
+     * 只挑「不是主屏、带 uuid、且没被声明成主屏（type=0）」的那块屏——Alt Screen 流的
+     * SETUP 必须用 `uuid` 指名目标屏，车机也会拿它校验；没有 uuid 的候选无法投，直接跳过。
+     * 明确声明了非 0 type 的候选优先（type 升序 → 面积 → 下标），
+     * 全是无 type 的多屏车机取主屏之外第一块带 uuid 的屏。
+     *
+     * @return null = 没有可投的副屏（单屏 / 车机未给第二块屏的 uuid）。
+     */
+    fun selectAlt(
+        screens: List<Screen>,
+        main: Screen?,
+    ): Screen? {
+        if (screens.size < 2) return null
+        val candidates =
+            screens.filter {
+                (main == null || it.index != main.index) &&
+                    it !== main &&
+                    !it.uuid.isNullOrBlank() &&
+                    (it.type == null || it.type != 0)
+            }
+        if (candidates.isEmpty()) return null
+        return candidates
+            .sortedWith(
+                compareBy<Screen> { if (it.type != null) 0 else 1 }
+                    .thenBy { it.type ?: Int.MAX_VALUE }
+                    .thenByDescending { it.area }
+                    .thenBy { it.index },
+            ).first()
+    }
+
+    /**
      * 主屏优先的比较器：type 0 最先，其余 type 升序；同 type 比面积、帧率，最后比下标。
      *
      * 没声明 type 的屏排在声明过的之后（它多半是副屏或被填充的占位项），

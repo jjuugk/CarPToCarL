@@ -6,8 +6,9 @@ import android.content.Context
  * SETUP `features` 清单裁剪开关（默认关闭）。
  *
  * 背景：我们在会话 SETUP 里固定提议 14 项能力（见 [AirPlayClient] 的 `CONTROLLER_FEATURES`），
- * 其中至少 7 项**代码里没有任何实现路径**：`cornerMasks` / `mainBuffered` / `altScreen` /
+ * 其中 6 项**代码里没有任何实现路径**：`cornerMasks` / `mainBuffered` /
  * `hevc` / `sessionManagement` / `logTransfer` / `vehicleStateProtocol`。
+ * （`altScreen` 已实现仪表屏投屏，不再属于无实现项，故不裁。）
  *
  * 车机侧的逻辑是 `enabledFeatures = 车机支持 ∩ 手机提议`——**没被提议的一律不启用**。
  * 所以：
@@ -23,8 +24,8 @@ import android.content.Context
  * 但它自己的 `docs/REFERENCE-REVIEW.md` 又留了一句「不能直接认定某项是 400 原因，
  * 不应全车型统一删减」——说明它内部也没把这条当定理。所以我们做成开关，不改良心默认。
  *
- * 打开后只裁掉上面那 7 项，**保留** `videoPlayback` / `viewAreas` / `h.264Level5.1` /
- * `uiContext` / `focusTransfer` / `enhancedSiri` / `iAPChannel` 七项——它们要么必需
+ * 打开后只裁掉上面那 6 项，**保留** `videoPlayback` / `viewAreas` / `h.264Level5.1` /
+ * `uiContext` / `focusTransfer` / `enhancedSiri` / `iAPChannel` / `altScreen` 八项——它们要么必需
  * （`videoPlayback` 缺了就 400）、要么是已实现或至少无害。关闭时清单与改动前逐字节一致。
  */
 object FeatureTrimOption {
@@ -41,7 +42,6 @@ object FeatureTrimOption {
         setOf(
             "cornerMasks",
             "mainBuffered",
-            "altScreen",
             "hevc",
             "sessionManagement",
             "logTransfer",
@@ -97,7 +97,7 @@ object FeatureTrimOption {
     val note: String
         get() =
             if (enabled) {
-                "已开启：不再提议 7 项无实现的扩展能力（cornerMasks / mainBuffered / altScreen / " +
+                "已开启：不再提议 6 项无实现的扩展能力（cornerMasks / mainBuffered / " +
                     "hevc / sessionManagement / logTransfer / vehicleStateProtocol）。下次连接起效。"
             } else {
                 "默认关：按 iPhone 全量清单提议 14 项能力。若出现「连上后功能半开、个别操作无响应」" +

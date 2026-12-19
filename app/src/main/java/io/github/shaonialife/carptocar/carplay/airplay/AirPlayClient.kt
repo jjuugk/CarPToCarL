@@ -113,6 +113,10 @@ class AirPlayClient(
 
     @Volatile
     private var screenUuid: String? = null
+
+    /** 仪表屏/副屏（type=111）流 SETUP 时指名的显示屏 uuid（TEARDOWN 要原样带回）。 */
+    @Volatile
+    private var altScreenUuid: String? = null
     private var connectionRefused = false
     private var cSeq = 0
 
@@ -1059,8 +1063,15 @@ class AirPlayClient(
         try {
             val stream = linkedMapOf<String, Any?>("type" to type)
             if (connectionId != null) stream["streamConnectionID"] = connectionId
-            if (type == SCREEN_STREAM_TYPE) {
-                (screenUuid ?: displayUuid)?.let { stream["uuid"] = it }
+            if (type == SCREEN_STREAM_TYPE || type == ALT_SCREEN_STREAM_TYPE) {
+                // 主屏与仪表屏各自登记自己 SETUP 时指名的 uuid；displayUuid 参数作兜底
+                val targetUuid =
+                    if (type == ALT_SCREEN_STREAM_TYPE) {
+                        altScreenUuid ?: displayUuid
+                    } else {
+                        screenUuid ?: displayUuid
+                    }
+                targetUuid?.let { stream["uuid"] = it }
             }
             val (statusLine, _) =
                 request(
@@ -1695,6 +1706,35 @@ class AirPlayClient(
                     " → 选中 displays[${selected?.index}]",
             )
         }
+        // 仪表屏投屏（Alt Screen，type=111）：**必须车机自己声明支持**才启用。
+        // 声明=SETUP 应答 enabledFeatures 里出现 altScreen（车机支持 ∩ 手机提议的结果），
+        // 目标=/info displays[] 里主屏之外带 uuid 的另一块屏。两样缺一都不投。
+        val enabledFeatures = (root["enabledFeatures"] as? List<*>)?.map { it.toString() }.orEmpty()
+        val altScreenDeclared = enabledFeatures.any { it.equals("altScreen", ignoreCase = true) }
+        val altScreen =
+            if (altScreenDeclared) {
+                CarDisplayGeometry.selectAlt(screens, selected).also { picked ->
+                    if (picked != null) {
+                        log(
+                            "AIRPLAY: 车机声明 altScreen → 仪表屏投屏目标 displays[${picked.index}] " +
+                                "${picked.text} uuid=${picked.uuid}",
+                        )
+                    } else {
+                        log(
+                            "AIRPLAY: 车机声明 altScreen，但 /info displays 里没有带 uuid 的第二块屏" +
+                                "——不启用仪表屏投屏",
+                        )
+                    }
+                }
+            } else {
+                if (screens.size > 1) {
+                    log(
+                        "AIRPLAY: /info 声明了 ${screens.size} 块屏，但车机 enabledFeatures 未包含 altScreen" +
+                            "——不启用仪表屏投屏",
+                    )
+                }
+                null
+            }
         // 车机分辨率：`displays[].widthPixels/heightPixels`。宽容解析见 CarDisplayGeometry——
         // 这里一旦静默落空，整条链路（流画布 / CarLife 98311 / 触摸映射）就全部
         // 按手机分辨率跑，画面比例当场错，所以成功与失败都必须落一条日志。
@@ -1823,7 +1863,7 @@ class AirPlayClient(
                 eventPort = portOf(root["eventPort"]),
                 timingPort = portOf(root["timingPort"]),
                 keepAlivePort = root["keepAlivePort"]?.let(::portOf)?.takeIf { it != 0 },
-                enabledFeatures = (root["enabledFeatures"] as? List<*>)?.map { it.toString() }.orEmpty(),
+                enabledFeatures = enabledFeatures,
                 displayWidth = carDisplay?.width ?: fallbackDisplay.first,
                 displayHeight = carDisplay?.height ?: fallbackDisplay.second,
                 // 来源标记：UI 要据此区分「车机通告的」与「手机兜底的」，
@@ -1846,6 +1886,11 @@ class AirPlayClient(
                 hidDescriptors = parsedHidDescriptors,
                 // 奥迪 MMI 0000 声明 true：屏幕流 keepAlive 用 opcode=5 带 bplist 统计体
                 keepAliveSendStatsAsBody = (infoRoot?.get("keepAliveSendStatsAsBody") as? Boolean) == true,
+                // 仪表屏投屏目标（/info displays[] 中主屏之外的第二块屏）；null = 不可投
+                altScreenUuid = altScreen?.uuid,
+                altScreenWidth = altScreen?.width ?: 0,
+                altScreenHeight = altScreen?.height ?: 0,
+                altScreenMaxFps = altScreen?.maxFps ?: 0,
                 // 声明类字段一律以 /info 为准（SETUP 响应里没有这几项）；infoRoot 为空
                 // （没拉到 /info）时退回 SETUP 响应，最终还是 null = 未声明。
                 extendedFeatures = CarCapabilityList.extendedFeatures(infoRoot ?: root),
@@ -2082,7 +2127,24 @@ class AirPlayClient(
         val keepAliveLowPower: Boolean = false,
         /** 车机蓝牙模块 MAC 清单（`bluetoothIDs`；`disableBluetooth` 的前置）。 */
         val bluetoothIds: List<String> = emptyList(),
-    )
+        /**
+         * 仪表屏/副屏投屏目标（`/info displays[]` 中主屏之外、带 uuid 的第二块屏）。
+         * null = 不投仪表屏（车机未声明 altScreen 或没有第二块屏）。
+         */
+        val altScreenUuid: String? = null,
+        val altScreenWidth: Int = 0,
+        val altScreenHeight: Int = 0,
+        val altScreenMaxFps: Int = 0,
+    ) {
+        /**
+         * 车机是否声明并具备仪表屏投屏条件：SETUP 应答 `enabledFeatures` 含 `altScreen`
+         *（车机支持 ∩ 手机提议）**且** `/info displays[]` 给出了带 uuid 的第二块屏。
+         */
+        val altScreenSupported: Boolean
+            get() =
+                altScreenUuid != null &&
+                    enabledFeatures.any { it.equals("altScreen", ignoreCase = true) }
+    }
 
     /** 屏幕流协商结果。 */
     class ScreenStreamInfo(
@@ -2914,6 +2976,9 @@ class AirPlayClient(
 
         /** 主屏视频流类型（对照接收端 STREAM_TYPE_MAIN_SCREEN；100 是音频、130 是数据/iAP 隧道）。 */
         const val SCREEN_STREAM_TYPE = 110L
+
+        /** 仪表屏/副屏视频流类型（AltScreen；uuid 指名 /info displays[] 里那块副屏）。 */
+        const val ALT_SCREEN_STREAM_TYPE = 111L
 
         /** 主音频流类型（DiPlay STREAM_TYPE_MAIN_AUDIO；PCM 通路）。 */
         const val AUDIO_STREAM_TYPE = 100L
@@ -4160,16 +4225,22 @@ class AirPlayClient(
     }
 
     /**
-     * SETUP #2：协商主屏视频流（type 110）。streamConnectionID 由客户端指定，
-     * 两端各自按会话加密方式派生流密钥；接收端开 TCP 数据端口并在应答里返回。
+     * SETUP #2：协商主屏视频流（type 110；[streamType]=111 时为仪表屏/副屏 AltScreen）。
+     * streamConnectionID 由客户端指定，两端各自按会话加密方式派生流密钥；接收端开 TCP
+     * 数据端口并在应答里返回。
      *
+     * [displayUuid]：目标显示屏 uuid（必须与接收端 `/info displays[].uuid` 一致）。
+     * [streamType]：110 = 主屏（默认，保持所有既有调用不变）、111 = 仪表屏/副屏。
      * [sessionKey]：pair-verify 派生的共享密钥；null = 未配对会话（`et=NONE`），
      * 按 catplay 走 AES-128-CTR + 全零会话密钥。
      */
     fun runScreenStream(
         sessionKey: ByteArray?,
         displayUuid: String? = null,
+        streamType: Long = SCREEN_STREAM_TYPE,
     ): ScreenStreamInfo? {
+        val isAlt = streamType == ALT_SCREEN_STREAM_TYPE
+        val label = if (isAlt) "仪表屏流(type=$streamType)" else "主屏流(type=$streamType)"
         // 对照 catplay（真车验证）：streamConnectionID = 随机 u64（+1 保证非零）
         val connectionId = java.security.SecureRandom().nextLong() and Long.MAX_VALUE or 1L
         val streamUuid =
@@ -4177,7 +4248,7 @@ class AirPlayClient(
                 .randomUUID()
                 .toString()
         log(
-            "AIRPLAY: 主屏流 SETUP uuid=$streamUuid " +
+            "AIRPLAY: $label SETUP uuid=$streamUuid " +
                 if (displayUuid == null) {
                     "（⚠️ /info 未提供 displayUuid，只能用随机值——车机可能收下流却不绑到任何屏）"
                 } else {
@@ -4190,7 +4261,8 @@ class AirPlayClient(
                     "streams" to
                         listOf(
                             linkedMapOf<String, Any?>(
-                                "type" to SCREEN_STREAM_TYPE, // 110 = 主屏（100 是音频，DiPlay 会开 UDP 端口）
+                                // 110 = 主屏，111 = 仪表屏/副屏（100 是音频，DiPlay 会开 UDP 端口）
+                                "type" to streamType,
                                 "streamConnectionID" to connectionId,
                                 // 真实 iPhone / catplay 发送端：uuid 与 latencyMs 都必带。
                                 // uuid 必须是接收端 /info displays[] 声明的显示屏 UUID（真车会校验；
@@ -4212,12 +4284,12 @@ class AirPlayClient(
                     contentType = "application/x-apple-binary-plist",
                 )
             } catch (error: IOException) {
-                log("AIRPLAY: 流协商失败 - ${error.message}")
+                log("AIRPLAY: $label 协商失败 - ${error.message}")
                 return null
             }
         if (!statusLine.contains("200")) {
             log(
-                "AIRPLAY: 流协商应答 [$statusLine]（响应头：${lastResponseHeadOfRequest()}）\n" +
+                "AIRPLAY: $label 协商应答 [$statusLine]（响应头：${lastResponseHeadOfRequest()}）\n" +
                     "  ↳ 请求体(${body.size}B)=" + body.joinToString("") { "%02x".format(it) },
             )
             return null
@@ -4228,18 +4300,18 @@ class AirPlayClient(
             } catch (error: IllegalArgumentException) {
                 null
             } ?: run {
-                log("AIRPLAY: 流协商应答解析失败")
+                log("AIRPLAY: $label 协商应答解析失败")
                 return null
             }
         val streams =
             root["streams"] as? List<*> ?: run {
-                log("AIRPLAY: 流协商应答缺少 streams")
+                log("AIRPLAY: $label 协商应答缺少 streams")
                 return null
             }
         val screen = streams.firstOrNull() as? Map<*, *>
         val dataPort = portOf(screen?.get("dataPort"))
         if (screen == null || dataPort == 0) {
-            log("AIRPLAY: 主屏流被拒绝（streams=$streams）")
+            log("AIRPLAY: $label 被拒绝（streams=$streams）")
             return null
         }
         val cipher =
@@ -4250,14 +4322,24 @@ class AirPlayClient(
                 StreamFrameCipher.AesCtr(key, iv)
             }
         log(
-            "AIRPLAY: ✓ 主屏流协商成功 dataPort=$dataPort connId=$connectionId " +
+            "AIRPLAY: ✓ $label 协商成功 dataPort=$dataPort connId=$connectionId " +
                 "加密=${if (cipher is StreamFrameCipher.ChaCha) "ChaCha20" else "AES-128-CTR（未配对会话）"}",
         )
         // 登记这条流：拆链时要按 (type, connId) 逐条 TEARDOWN
-        noteStream(SCREEN_STREAM_TYPE, connectionId)
-        screenUuid = streamUuid
+        noteStream(streamType, connectionId)
+        if (isAlt) {
+            altScreenUuid = streamUuid
+        } else {
+            screenUuid = streamUuid
+        }
         return ScreenStreamInfo(connectionId, dataPort, cipher)
     }
+
+    /** SETUP #2b：仪表屏/副屏视频流（type 111）。只给车机声明支持 altScreen 时调用。 */
+    fun runAltScreenStream(
+        sessionKey: ByteArray?,
+        displayUuid: String?,
+    ): ScreenStreamInfo? = runScreenStream(sessionKey, displayUuid, ALT_SCREEN_STREAM_TYPE)
 
     /** RECORD：激活会话（接收端 onSessionActive）。路径用相对 `/`（catplay record() 同款）。 */
     fun record(): Boolean {

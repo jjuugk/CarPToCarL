@@ -86,6 +86,12 @@ class VideoSender(
      */
     private val viewAreaSize: (() -> Pair<Int, Int>)? = null,
     private val clockMillis: () -> Long = { defaultMonotonicMillis() },
+    /**
+     * 副屏（仪表屏）等比适配目标面板尺寸（宽×高）：非 null 时，发送 VideoConfig 会按
+     * 真实码流尺寸与该面板算出**等比居中**的显示视口（params[3] 原点 + params[4] 宽高），
+     * 不缩放码流本身（原样镜像）。解码尺寸（params[1]）仍按码流声明，避免与 SPS 打架。
+     */
+    private val fitToDisplay: (() -> Pair<Int, Int>?)? = null,
 ) : VideoSink {
     private val width: Int = (width / 2) * 2
     private val height: Int = (height / 2) * 2
@@ -1084,7 +1090,36 @@ class VideoSender(
         // 旧实现三项都没写——DiPlay/WinPlay 只读 body、不校验头，所以测试台一直正常，
         // 真车（Audi 4851）却黑屏（2026-10-19 用户日志）。
         val viewArea = viewAreaSize?.invoke()?.takeIf { it.first > 0 && it.second > 0 }
-        val header = buildVideoConfigHeader(body.size, cfgWidth, cfgHeight, viewArea)
+        // 副屏分辨率与主屏码流不一致时的处理：不改码流（不重编码），只把显示视口声明成
+        // 「码流按比例缩放到副屏面板内、居中」的矩形；解码尺寸仍跟 SPS 走。
+        var viewportOrigin = 0 to 0
+        var effectiveViewArea = viewArea
+        var fittedViewport: Viewport? = null
+        val fitDisplay = fitToDisplay?.invoke()
+        if (fitDisplay != null && effectiveViewArea == null) {
+            val fitted = fitViewport(streamSize, fitDisplay)
+            if (fitted != null) {
+                fittedViewport = fitted
+                effectiveViewArea = fitted.width to fitted.height
+                viewportOrigin = fitted.x to fitted.y
+            }
+        }
+        val header =
+            buildVideoConfigHeader(
+                body.size,
+                cfgWidth,
+                cfgHeight,
+                effectiveViewArea,
+                viewportOrigin,
+            )
+        fittedViewport?.let { vp ->
+            log(
+                "VIDEO: 副屏视口适配（原样码流不重编码）码流 ${streamSize.first}x${streamSize.second}" +
+                    " → 视口 ${vp.width}x${vp.height}@(${vp.x},${vp.y})" +
+                    " 面板 ${fitDisplay?.first}x${fitDisplay?.second}" +
+                    "（等比缩放+居中，超出比例以黑边填充）",
+            )
+        }
         synchronized(writeLock) {
             // 换参数后旧 IDR 与新车机 avcC 不再匹配，与写新 config 原子更新，防止保活线程插队发出旧 IDR。
             lastIdrNals = null
@@ -1095,10 +1130,18 @@ class VideoSender(
             configSent = true
             configRefreshPending = false
         }
+        val viewAreaText =
+            effectiveViewArea?.let { area ->
+                if (viewportOrigin.first != 0 || viewportOrigin.second != 0) {
+                    "${area.first}x${area.second}@${viewportOrigin.first},${viewportOrigin.second}"
+                } else {
+                    area.toString()
+                }
+            } ?: "未声明"
         log(
             "VIDEO: ✓ VideoConfig 已发送 avcC=${body.size}B（SPS ${sps.size}B/PPS ${pps.size}B，" +
                 "profile=${sps[1].toInt() and 0xFF} level=${sps[3].toInt() and 0xFF} " +
-                "flags=0x%02x 解码=${cfgWidth}x$cfgHeight 视口=${viewArea ?: "未声明"}）"
+                "flags=0x%02x 解码=${cfgWidth}x$cfgHeight 视口=$viewAreaText）"
                     .format(header[6].toInt() and 0xFF) +
                 "\n  ↳ 头部前 48 字节=" + header.take(48).joinToString(" ") { "%02x".format(it) },
         )
@@ -1444,6 +1487,7 @@ class VideoSender(
             width: Int,
             height: Int,
             viewArea: Pair<Int, Int>? = null,
+            viewAreaOrigin: Pair<Int, Int> = 0 to 0,
         ): ByteArray {
             val header = ByteArray(HEADER_LEN)
             header[0] = (bodySize and 0xFF).toByte()
@@ -1461,12 +1505,55 @@ class VideoSender(
             if (viewArea != null) {
                 // 4580 的解析器在 32/36 读视口 x/y、40/44 读视口宽高：
                 // 编码尺寸（params[1]）与显示尺寸（params[4]）是分开的两个概念。
-                writeLittleEndianFloat(header, VIEW_AREA_ORIGIN_OFFSET, 0f)
-                writeLittleEndianFloat(header, VIEW_AREA_ORIGIN_OFFSET + 4, 0f)
+                writeLittleEndianFloat(header, VIEW_AREA_ORIGIN_OFFSET, viewAreaOrigin.first.toFloat())
+                writeLittleEndianFloat(header, VIEW_AREA_ORIGIN_OFFSET + 4, viewAreaOrigin.second.toFloat())
                 writeLittleEndianFloat(header, VIEW_AREA_SIZE_OFFSET, viewArea.first.toFloat())
                 writeLittleEndianFloat(header, VIEW_AREA_SIZE_OFFSET + 4, viewArea.second.toFloat())
             }
             return header
+        }
+
+        /** 显示视口（原点 + 宽高），坐标为面板逻辑像素。 */
+        internal data class Viewport(
+            val x: Int,
+            val y: Int,
+            val width: Int,
+            val height: Int,
+        )
+
+        /**
+         * 码流在副屏面板里的**等比居中**视口（纯函数，便于单测）。
+         *
+         * 规则：等比缩放至完整放入面板（不裁切、不拉伸），宽高向偶数对齐（H.264 4:2:0
+         * 习惯，也避免小数像素错位），原点居中。码流与面板尺寸完全一致时返回 null
+         * （无需写视口字段，保持最小声明）。
+         */
+        internal fun fitViewport(
+            stream: Pair<Int, Int>,
+            display: Pair<Int, Int>,
+        ): Viewport? {
+            val streamW = stream.first
+            val streamH = stream.second
+            val displayW = display.first
+            val displayH = display.second
+            if (streamW <= 0 || streamH <= 0 || displayW <= 0 || displayH <= 0) return null
+            if (streamW == displayW && streamH == displayH) return null
+            val streamWide =
+                streamW.toLong() * displayH.toLong() >= displayW.toLong() * streamH.toLong()
+            val rawW: Long
+            val rawH: Long
+            if (streamWide) {
+                rawW = displayW.toLong()
+                rawH = displayW.toLong() * streamH / streamW
+            } else {
+                rawH = displayH.toLong()
+                rawW = displayH.toLong() * streamW / streamH
+            }
+            val fitW = ((rawW.coerceIn(2L, displayW.toLong()) / 2) * 2).toInt().coerceAtLeast(2)
+            val fitH = ((rawH.coerceIn(2L, displayH.toLong()) / 2) * 2).toInt().coerceAtLeast(2)
+            val x = ((displayW - fitW) / 2).coerceAtLeast(0)
+            val y = ((displayH - fitH) / 2).coerceAtLeast(0)
+            return Viewport(x, y, fitW, fitH)
         }
 
         private fun writeLittleEndianFloat(

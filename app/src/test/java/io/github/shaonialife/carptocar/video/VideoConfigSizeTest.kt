@@ -161,6 +161,69 @@ class VideoConfigSizeTest {
         assertTrue("不合理尺寸要单独标注：$bad", bad.contains("⚠visible 不合理"))
     }
 
+    @Test
+    fun fitViewportSameAspectScalesToFullPanel() {
+        // 16:9 码流投 800×450 屏（同比例、分辨率不一致）：铺满整个副屏
+        val vp = VideoSender.fitViewport(1280 to 720, 800 to 450)!!
+        assertEquals(0, vp.x)
+        assertEquals(0, vp.y)
+        assertEquals(800, vp.width)
+        assertEquals(450, vp.height)
+    }
+
+    @Test
+    fun fitViewportDifferentAspectLetterboxesAndCenters() {
+        // 16:9 码流投 800×480 屏：等比缩放为 800×450，上下各留 15 像素黑边
+        val vp = VideoSender.fitViewport(1280 to 720, 800 to 480)!!
+        assertEquals(0, vp.x)
+        assertEquals(15, vp.y)
+        assertEquals(800, vp.width)
+        assertEquals(450, vp.height)
+        // 更窄的码流投更宽的屏：左右留黑边
+        val pillarbox = VideoSender.fitViewport(720 to 1280, 800 to 480)!!
+        assertEquals(265, pillarbox.x)
+        assertEquals(0, pillarbox.y)
+        assertEquals(270, pillarbox.width)
+        assertEquals(480, pillarbox.height)
+    }
+
+    @Test
+    fun fitViewportExactMatchNeedsNoDeclaration() {
+        // 码流与面板尺寸完全一致：返回 null，不写视口字段（保持最小声明）
+        assertEquals(null, VideoSender.fitViewport(800 to 480, 800 to 480))
+    }
+
+    @Test
+    fun fitViewportRejectsInvalidSizesAndAlignsEven() {
+        assertEquals(null, VideoSender.fitViewport(0 to 480, 800 to 480))
+        assertEquals(null, VideoSender.fitViewport(800 to 480, 0 to 480))
+        // 1280×720 投 801×481：宽高向下偶数对齐，且不超出面板
+        val vp = VideoSender.fitViewport(1280 to 720, 801 to 481)!!
+        assertEquals(0, vp.width % 2)
+        assertEquals(0, vp.height % 2)
+        assertTrue(vp.width <= 801 && vp.height <= 481)
+        assertTrue(vp.x >= 0 && vp.y >= 0)
+    }
+
+    @Test
+    fun viewportOriginIsWrittenIntoHeader() {
+        // 副屏等比居中需要写非零原点（params[3] x/y），不能恒为 0
+        val header =
+            VideoSender.buildVideoConfigHeader(
+                bodySize = 33,
+                width = 1280,
+                height = 720,
+                viewArea = 800 to 450,
+                viewAreaOrigin = 0 to 15,
+            )
+        val origin = ByteBuffer.wrap(header, 32, 8).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(0f, origin.float, 0.001f)
+        assertEquals(15f, origin.float, 0.001f)
+        val viewport = ByteBuffer.wrap(header, 40, 8).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(800f, viewport.float, 0.001f)
+        assertEquals(450f, viewport.float, 0.001f)
+    }
+
     private fun hex(value: String): ByteArray =
         value
             .split(" ")

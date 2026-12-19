@@ -14,7 +14,7 @@ object CarPlayConnection {
         LinkRouter.register(
             LinkProtocol.CARPLAY,
             ProtocolSinks(
-                video = DelegatingVideoSink { SessionController.videoSender },
+                video = DelegatingVideoSink { SessionController.videoSink },
                 mediaAudio = DelegatingAudioSink { SessionController.audioSender },
                 navAudio = DelegatingAudioSink { SessionController.navAudioSender },
             ),

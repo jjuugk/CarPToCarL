@@ -39,15 +39,16 @@ class FeatureTrimOptionTest {
     }
 
     @Test
-    fun `开启时裁掉七项无实现的扩展`() {
+    fun `开启时裁掉六项无实现的扩展`() {
         val result = FeatureTrimOption.apply(full, trim = true)
-        assertEquals(7, result.size)
+        assertEquals(8, result.size)
         assertEquals(
             listOf(
                 "uiContext",
                 "viewAreas",
                 "focusTransfer",
                 "h.264Level5.1",
+                "altScreen",
                 "enhancedSiri",
                 "iAPChannel",
                 "videoPlayback",
@@ -75,9 +76,15 @@ class FeatureTrimOptionTest {
     }
 
     @Test
-    fun `裁剪集合与清单的差集就是保留下来的七项`() {
-        assertEquals(7, FeatureTrimOption.TRIMMED.size)
+    fun `裁剪集合与清单的差集就是保留下来的八项`() {
+        assertEquals(6, FeatureTrimOption.TRIMMED.size)
         assertEquals(full.toSet() - FeatureTrimOption.TRIMMED, FeatureTrimOption.apply(full, true).toSet())
+    }
+
+    @Test
+    fun `已实现的 altScreen 不被裁掉`() {
+        // 仪表屏投屏已实现：裁剪开关打开时也要保留在提议清单里，车机声明支持才能启用
+        assertTrue(FeatureTrimOption.apply(full, trim = true).contains("altScreen"))
     }
 
     @Test
@@ -86,6 +93,6 @@ class FeatureTrimOptionTest {
         val withNew = full + "someFutureFeature"
         val result = FeatureTrimOption.apply(withNew, trim = true)
         assertTrue(result.contains("someFutureFeature"))
-        assertEquals(8, result.size)
+        assertEquals(9, result.size)
     }
 }

@@ -108,6 +108,8 @@ import io.github.shaonialife.carptocar.protocol.ProtocolEvent
 import io.github.shaonialife.carptocar.protocol.ProtocolId
 import io.github.shaonialife.carptocar.protocol.ProtocolRegistry
 import io.github.shaonialife.carptocar.protocol.SourceRouter
+import io.github.shaonialife.carptocar.protocol.media.MirrorVideoSink
+import io.github.shaonialife.carptocar.protocol.media.VideoSink
 import io.github.shaonialife.carptocar.service.CarPlayService
 import io.github.shaonialife.carptocar.service.ProcFreeze
 import io.github.shaonialife.carptocar.session.AppStateReporter
@@ -2163,6 +2165,16 @@ object SessionController {
     @Volatile
     var videoSender: VideoSender? = null
 
+    /**
+     * 仪表屏/副屏（Alt Screen）视频发送端：仅当车机声明 `altScreen` 且 `/info displays[]`
+     * 提供第二块带 uuid 的屏时存在；与主屏共用同一路 CarLife H.264 帧（见 [videoSink]）。
+     */
+    @Volatile
+    private var clusterVideoSender: VideoSender? = null
+
+    /** 主屏 + 仪表屏扇出：每次调用都取当前字段，会话中替换发送器/开关仪表屏立即生效。 */
+    val videoSink: VideoSink = MirrorVideoSink(primary = { videoSender }, mirror = { clusterVideoSender })
+
     @Volatile
     private var resourceStreams: CarPlayResourceStreams? = null
 
@@ -3815,6 +3827,8 @@ object SessionController {
         Iap2RouteGuidance.reset()
         videoSender?.stop()
         videoSender = null
+        clusterVideoSender?.stop()
+        clusterVideoSender = null
         audioSender?.stop()
         audioSender = null
         // 导航独立流（实验）随会话一起收：留着会在下一轮被当成「已建好」而跳过重建
@@ -5083,6 +5097,8 @@ object SessionController {
         setup: AirPlayClient.SetupInfo,
         initial: VideoSender?,
         factory: (AirPlayClient.ScreenStreamInfo) -> VideoSender,
+        initialAlt: VideoSender? = null,
+        altFactory: ((AirPlayClient.ScreenStreamInfo) -> VideoSender)? = null,
     ): CarPlayResourceStreams = CarPlayResourceStreams(
         client = client,
         sessionKey = secret,
@@ -5090,6 +5106,11 @@ object SessionController {
         audioIntent = audioIntent,
         initialSender = initial,
         createSender = factory,
+        // 仪表屏投屏：只有车机声明 altScreen 且 /info 给了第二块屏 uuid 才启用
+        altDisplayUuid = setup.altScreenUuid?.takeIf { setup.altScreenSupported },
+        initialAltSender = initialAlt,
+        createAltSender = altFactory,
+        onAltSenderChanged = { sender -> clusterVideoSender = sender },
         onScreenPaused = { streamKept ->
             synchronized(sessionLifecycleLock) {
                 if (currentClient === client) {
@@ -8110,6 +8131,18 @@ object SessionController {
                             hidDeclaredUuids = setup.hidDeviceUuids
                             hidHasMediaKeyDevice = setup.hasMediaKeyHid
                             val screen = if (screenAcquired) client.runScreenStream(sessionKey, setup.displayUuid) else null
+                            // 仪表屏流（type=111）：只在车机声明 altScreen 且有第二块屏 uuid 时协商；
+                            // 失败只丢仪表屏，不影响主屏链路（SETUP 内部已记原因日志）。
+                            val clusterScreen =
+                                if (screen != null && setup.altScreenSupported) {
+                                    client.runAltScreenStream(sessionKey, setup.altScreenUuid).also {
+                                        if (it == null) {
+                                            appendLog("VIDEO[仪表]: 仪表屏流 SETUP 失败——本轮只投主屏")
+                                        }
+                                    }
+                                } else {
+                                    null
+                                }
                             requireAttempt(attempt)
                             if (screen != null || !screenAcquired) {
                                 // 地址取 client 真正连通的那个（配对期间可能被 mDNS 刷新过）：
@@ -8250,25 +8283,60 @@ object SessionController {
                                         } else {
                                             null
                                         }
-                                    val makeSender: (AirPlayClient.ScreenStreamInfo) -> VideoSender = { negotiatedScreen ->
+                                    // 仪表屏（Alt Screen）画布：/info 里第二块屏自己的分辨率。
+                                    // 码流仍是主屏那一路（原样镜像，不重编码），但解码器画布按仪表屏声明，
+                                    // 与主屏「画布 1412×654、码流 1280×720」是同一套模式。
+                                    val clusterCanvas: Pair<Int, Int>? =
+                                        if (setup.altScreenSupported &&
+                                            setup.altScreenWidth > 0 &&
+                                            setup.altScreenHeight > 0
+                                        ) {
+                                            setup.altScreenWidth to setup.altScreenHeight
+                                        } else {
+                                            null
+                                        }
+                                    fun buildSender(
+                                        negotiatedScreen: AirPlayClient.ScreenStreamInfo,
+                                        senderCanvas: Pair<Int, Int>?,
+                                        cluster: Boolean,
+                                    ): VideoSender {
                                         var created: VideoSender? = null
-                                        VideoSender(
+                                        val senderLog: (String) -> Unit =
+                                            if (cluster) {
+                                                { line ->
+                                                    appendLog(
+                                                        if (line.startsWith("VIDEO:")) {
+                                                            "VIDEO[仪表]:" + line.removePrefix("VIDEO:")
+                                                        } else {
+                                                            line
+                                                        },
+                                                    )
+                                                }
+                                            } else {
+                                                { line -> appendLog(line) }
+                                            }
+                                        return VideoSender(
                                             host = host,
                                             dataPort = negotiatedScreen.dataPort,
                                             frameCipher = negotiatedScreen.cipher,
                                             width = streamOutW,
                                             height = streamOutH,
                                             targetFps = sessionTargetFps,
-                                            log = { line -> appendLog(line) },
+                                            log = senderLog,
                                             keepAliveWithStats = setup.keepAliveSendStatsAsBody,
                                             // VideoConfig 头声明的画布 = 车机 /info 通告的画布。
                                             // 真车按它建解码器与 surface，与画布不符就黑屏
                                             // （2026-11-04 奥迪 3810：画布 1412×654、直通码流
                                             // 被引擎降档成 1280×720，照码流声明 → 整屏黑）。
                                             canvasSize =
-                                                if (VideoCanvasMode.sizeFromCanvas) {
+                                                if (cluster) {
+                                                    // 仪表屏始终按真实码流尺寸声明解码器（params[1] 跟 SPS），
+                                                    // 不套用主屏的画布实验档；与副屏面板不一致时由
+                                                    // fitToDisplay 写等比居中视口（见下方）。
+                                                    null
+                                                } else if (VideoCanvasMode.sizeFromCanvas) {
                                                     // 只有 car 档把解码尺寸写成车机画布。
-                                                    carCanvas?.let { size -> { size } }
+                                                    senderCanvas?.let { size -> { size } }
                                                 } else {
                                                     // raw / stream 档：params[1] 交给码流尺寸（下方 liveSize）。
                                                     null
@@ -8277,9 +8345,21 @@ object SessionController {
                                             // 默认 raw 档**不写**：参考 AMCar（explicitVideoGeometry=false），
                                             // 只声明解码尺寸、视口整段留 0，少一个字段就少一处与车机固件
                                             // 理解不一致的风险。stream 档才写车机画布做 A/B。
+                                            // 仪表屏不写全屏拉伸视口，统一交给 fitToDisplay 做等比适配。
                                             viewAreaSize =
-                                                if (VideoCanvasMode.writeViewport) {
-                                                    carCanvas?.let { size -> { size } }
+                                                if (cluster) {
+                                                    null
+                                                } else if (VideoCanvasMode.writeViewport) {
+                                                    senderCanvas?.let { size -> { size } }
+                                                } else {
+                                                    null
+                                                },
+                                            // 仪表屏分辨率/比例与主屏码流不一致时的方案：
+                                            // 码流原样镜像不重编码，VideoConfig 里按副屏面板尺寸算出
+                                            // 等比居中的显示视口（含黑边偏移），由车机解码器缩放。
+                                            fitToDisplay =
+                                                if (cluster && clusterCanvas != null) {
+                                                    { clusterCanvas }
                                                 } else {
                                                     null
                                                 },
@@ -8292,21 +8372,57 @@ object SessionController {
                                                 } else {
                                                     null
                                                 },
-                                            onEnded = {
-                                                Bg.run("video-session-ended") {
-                                                    synchronized(sessionLifecycleLock) {
-                                                        if (currentClient === client &&
-                                                            videoSender === created &&
-                                                            resourceStreams?.screenPaused != true
-                                                        ) {
-                                                            endClientSession(client, "视频通道终止", attributeAudio = true)
+                                            onEnded =
+                                                if (cluster) {
+                                                    {
+                                                        Bg.run("video-cluster-ended") {
+                                                            synchronized(sessionLifecycleLock) {
+                                                                if (clusterVideoSender === created) {
+                                                                    clusterVideoSender = null
+                                                                    appendLog(
+                                                                        "VIDEO[仪表]: 仪表屏视频通道已终止" +
+                                                                            "（主屏不受影响）",
+                                                                    )
+                                                                }
+                                                            }
                                                         }
                                                     }
-                                                }
-                                            },
+                                                } else {
+                                                    {
+                                                        Bg.run("video-session-ended") {
+                                                            synchronized(sessionLifecycleLock) {
+                                                                if (currentClient === client &&
+                                                                    videoSender === created &&
+                                                                    resourceStreams?.screenPaused != true
+                                                                ) {
+                                                                    endClientSession(
+                                                                        client,
+                                                                        "视频通道终止",
+                                                                        attributeAudio = true,
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                },
                                         ).also { created = it }
                                     }
+                                    val makeSender: (AirPlayClient.ScreenStreamInfo) -> VideoSender = { info ->
+                                        buildSender(info, carCanvas, false)
+                                    }
                                     val initialSender = screen?.let(makeSender)
+                                    val initialClusterSender =
+                                        if (clusterScreen != null) {
+                                            buildSender(clusterScreen, clusterCanvas, true)
+                                        } else {
+                                            null
+                                        }
+                                    val clusterFactory: ((AirPlayClient.ScreenStreamInfo) -> VideoSender)? =
+                                        if (setup.altScreenSupported) {
+                                            { info -> buildSender(info, clusterCanvas, true) }
+                                        } else {
+                                            null
+                                        }
                                     // 会话起步时按落盘设置武装「车机占屏策略」：没有 Activity
                                     // （开机自启、被冻结后自动恢复）也必须生效，所以读在这里而不是界面里。
                                     CarPlayResourceStreams.keepScreenStreamOnTake =
@@ -8330,8 +8446,18 @@ object SessionController {
                                     synchronized(sessionLifecycleLock) {
                                         requireAttempt(attempt)
                                         videoSender = initialSender
+                                        clusterVideoSender = initialClusterSender
                                         resourceStreams =
-                                            createResourceStreams(context, client, sessionKey, setup, initialSender, makeSender)
+                                            createResourceStreams(
+                                                context,
+                                                client,
+                                                sessionKey,
+                                                setup,
+                                                initialSender,
+                                                makeSender,
+                                                initialClusterSender,
+                                                clusterFactory,
+                                            )
                                     }
                                     if (pendingScreenRequestFromCarUi.get()) {
                                         resourceStreams?.requestScreen(fromRequestUi = true)
@@ -8341,6 +8467,17 @@ object SessionController {
                                     // 先连端口（车机看门狗），编码器等 RECORD 后再启动
                                     if (screen != null && (target == null || !target.openDataPort())) {
                                         endClientSession(client, "视频数据端口连接失败")
+                                    }
+                                    // 仪表屏数据口同样要在 RECORD 前连上（车机看门狗）；
+                                    // 连不上就放弃仪表屏，主屏不受影响。
+                                    clusterVideoSender?.let { cluster ->
+                                        if (!cluster.openDataPort()) {
+                                            appendLog(
+                                                "VIDEO[仪表]: 仪表屏数据口未连通——关闭仪表屏投屏，仅保留主屏",
+                                            )
+                                            cluster.stop()
+                                            if (clusterVideoSender === cluster) clusterVideoSender = null
+                                        }
                                     }
                                     requireAttempt(attempt)
                                 }
@@ -8478,6 +8615,26 @@ object SessionController {
                                         appendLog("RESOURCE: 主屏尚未归还，视频流将在取得资源后启动")
                                     } else if (target.startPassthrough()) {
                                         appendLog("MODE: CarLife 直通（车机画面 = 本机 CarLife+）")
+                                        // 仪表屏镜像：同一路 CarLife H.264 原样转发（不重编码）。
+                                        // 必须在 attachVideo **之前**启动，缓存回放帧才会两边都收到。
+                                        val cluster = clusterVideoSender
+                                        if (cluster != null) {
+                                            if (cluster.startPassthrough()) {
+                                                appendLog(
+                                                    "VIDEO[仪表]: 仪表屏投屏已启动" +
+                                                        "（type=111，原样镜像主画面）",
+                                                )
+                                            } else {
+                                                appendLog(
+                                                    "VIDEO[仪表]: 仪表屏直通启动失败" +
+                                                        "——关闭仪表屏投屏，仅保留主屏",
+                                                )
+                                                cluster.stop()
+                                                if (clusterVideoSender === cluster) {
+                                                    clusterVideoSender = null
+                                                }
+                                            }
+                                        }
                                         // 引擎**实编**尺寸只有 SPS 说得准：98311 申请值/65544
                                         // 回包值都只是「谈定的档位」，引擎会按白名单降档
                                         // （申请 1412×654 实编 1280×720，2026-10-29 实测）。
@@ -8509,6 +8666,10 @@ object SessionController {
                                         initialScreenAttached = true
                                     } else {
                                         appendLog("MODE: 数据端口未就绪，直通启动失败")
+                                        clusterVideoSender?.let { cluster ->
+                                            cluster.stop()
+                                            if (clusterVideoSender === cluster) clusterVideoSender = null
+                                        }
                                     }
                                     if (!CarLifeHijack.isStreaming) {
                                         appendLog(

@@ -23,6 +23,13 @@ internal class CarPlayResourceStreams(
     private val audioIntent: CarPlayAudioIntent,
     initialSender: VideoSender?,
     private val createSender: (AirPlayClient.ScreenStreamInfo) -> VideoSender,
+    /** 仪表屏（Alt Screen）目标 uuid；null = 车机未声明 altScreen 或不具备第二块屏。 */
+    private val altDisplayUuid: String? = null,
+    initialAltSender: VideoSender? = null,
+    /** 恢复主屏时顺带重建仪表屏流；null = 不投仪表屏。 */
+    private val createAltSender: ((AirPlayClient.ScreenStreamInfo) -> VideoSender)? = null,
+    /** 仪表屏发送器被替换 / 退役 / 启动失败时同步会话字段（null = 当前无仪表屏流）。 */
+    private val onAltSenderChanged: (VideoSender?) -> Unit = {},
     /** [streamKept] = true 表示实验开关生效、视频流被保留（调用方不要 detach 采集）。 */
     private val onScreenPaused: (Boolean) -> Unit,
     /** [soft] = true 表示沿用现有视频流（没有重新 SETUP），只需补关键帧与重武装 HID。 */
@@ -61,7 +68,9 @@ internal class CarPlayResourceStreams(
 
     // 以下状态只在工作线程上读写
     private var sender: VideoSender? = initialSender
+    private var altSender: VideoSender? = initialAltSender
     private var screenNegotiated = initialSender != null
+    private var altNegotiated = initialAltSender != null
     private var screenStreaming = false
     private var screenStarted = false
     private var audioStarted = false
@@ -314,6 +323,14 @@ internal class CarPlayResourceStreams(
         sender?.stop()
         sender = null
         screenNegotiated = false
+        // 仪表屏随主屏一起让出：停止发送并拆掉 type=111 流，主屏归还后成对恢复。
+        altSender?.stop()
+        altSender = null
+        if (altNegotiated) {
+            client.teardownStream(TYPE_ALT_SCREEN, altDisplayUuid)
+            altNegotiated = false
+        }
+        onAltSenderChanged(null)
         if (!client.teardownStream(TYPE_SCREEN, displayUuid)) {
             if (alive()) fail("主屏资源让出时 TEARDOWN 失败")
             return false
@@ -324,12 +341,50 @@ internal class CarPlayResourceStreams(
     private fun resumeScreen() {
         val screen = client.runScreenStream(sessionKey, displayUuid) ?: return fail("主屏资源归还后 SETUP 失败")
         if (!alive()) return
+        // 仪表屏流（type=111）：只在车机声明 altScreen 时重建；失败只丢仪表屏，不影响主屏恢复
+        val altScreen =
+            if (altDisplayUuid != null && createAltSender != null) {
+                client.runAltScreenStream(sessionKey, altDisplayUuid)?.also {
+                    if (!alive()) return
+                }
+            } else {
+                null
+            }
+        if (altDisplayUuid != null && createAltSender != null && altScreen == null) {
+            log("MODE: 仪表屏流恢复 SETUP 失败——本次仅恢复主屏")
+        }
         val replacement = createSender(screen)
+        // 先把仪表屏数据口连上（车机看门狗要求 RECORD 前端口已通），再走 RECORD
+        var altReplacement: VideoSender? = null
+        val altFactory = createAltSender
+        if (altScreen != null && altFactory != null) {
+            val created = runCatching { altFactory(altScreen) }.getOrNull()
+            if (created != null && created.openDataPort()) {
+                altReplacement = created
+            } else {
+                created?.stop()
+                log("MODE: 仪表屏数据口未连通——本次仅恢复主屏")
+            }
+        }
         sender = replacement
         screenNegotiated = true
         if (!(replacement.openDataPort() && client.record() && replacement.startPassthrough())) {
+            altReplacement?.stop()
+            onAltSenderChanged(null)
             return fail("主屏资源归还后视频通道未能恢复")
         }
+        if (altReplacement != null) {
+            if (altReplacement.startPassthrough()) {
+                altSender = altReplacement
+                altNegotiated = true
+                log("MODE: 仪表屏投屏已恢复（type=111，原样镜像主画面）")
+            } else {
+                altReplacement.stop()
+                log("MODE: 仪表屏直通启动失败——本次仅恢复主屏")
+            }
+        }
+        // 先同步会话字段再挂载源：attach 会立刻回放缓存帧，仪表屏必须已经就绪
+        onAltSenderChanged(altSender)
         if (!onScreenResumed(replacement, false)) {
             // SETUP/RECORD 期间车机又改判（日志里的 RVC_END → POPUP 只隔 20ms）：
             // 回调因为 !phoneOwnsScreen 拒绝挂载。旧代码拆完流就结束，只能等下一轮
@@ -404,6 +459,9 @@ internal class CarPlayResourceStreams(
 
     companion object {
         const val TYPE_SCREEN = 110L
+
+        /** 仪表屏/副屏（Alt Screen）流类型。 */
+        const val TYPE_ALT_SCREEN = 111L
 
         /** 车机「还屏 → 立刻又借走」的抖动窗口：300ms 后重试，不连续抢。 */
         private const val SCREEN_REQUEST_RETRY_DELAY_MS = 300L
