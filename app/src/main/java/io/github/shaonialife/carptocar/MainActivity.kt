@@ -2721,6 +2721,22 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        // 投屏到仪表 / 第 2 屏（默认关，下次连接起效）：
+        // 只是用户意愿；车机还必须在 SETUP 声明 altScreen 且 /info 给出第二块屏 uuid。
+        val clusterVideoSwitch = findViewById<SwitchCompat>(R.id.switchClusterVideo)
+        clusterVideoSwitch.isChecked = DisplayPrefs.clusterVideo(ctx)
+        clusterVideoSwitch.setOnCheckedChangeListener { _, checked ->
+            DisplayPrefs.setClusterVideo(ctx, checked)
+            snack(
+                if (checked) {
+                    "已开启「投屏到仪表 / 第 2 屏」——下次连接起效；仍需车机声明 altScreen 并提供第二块屏"
+                } else {
+                    "已关闭「投屏到仪表 / 第 2 屏」——下次连接起效，仅投主屏"
+                },
+            )
+            log("MODE: 仪表屏投屏开关切到 ${if (checked) "开" else "关"}（下次连接起效；仍需车机支持）")
+        }
+
         // 媒体保活伪装（默认开）：关掉后不再注册假 MediaSession，车机就不会把
         // 本 App 当成音乐软件。当前会话内立即释放会话，前台类型下次启动完全生效。
         KeepAliveMediaOption.load(ctx)

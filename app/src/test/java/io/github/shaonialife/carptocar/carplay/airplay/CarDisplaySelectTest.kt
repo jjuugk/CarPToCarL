@@ -1,6 +1,8 @@
 package io.github.shaonialife.carptocar.carplay.airplay
 
+import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -189,5 +191,14 @@ class CarDisplaySelectTest {
             )
         val main = CarDisplayGeometry.select(screens)!!
         assertEquals("cluster", CarDisplayGeometry.selectAlt(screens, main)!!.uuid)
+    }
+
+    @Test
+    fun clusterVideoRequiresBothUserSwitchAndCarCapability() {
+        // 第 2 屏默认关；车机支持也不能越过用户开关，用户开但车机不支持同样不投
+        assertFalse(DisplayPrefs.CLUSTER_VIDEO_DEFAULT)
+        assertFalse(DisplayPrefs.clusterVideoAllowed(false, true))
+        assertFalse(DisplayPrefs.clusterVideoAllowed(true, false))
+        assertTrue(DisplayPrefs.clusterVideoAllowed(true, true))
     }
 }

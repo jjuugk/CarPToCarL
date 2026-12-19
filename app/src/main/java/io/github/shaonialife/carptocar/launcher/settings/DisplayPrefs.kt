@@ -39,12 +39,22 @@ object DisplayPrefs {
      */
     const val KEEP_SCREEN_STREAM_DEFAULT = false
 
+    /**
+     * 投屏到仪表 / 第 2 屏（CarPlay Alt Screen，type=111）：**默认关**。
+     *
+     * 必须同时满足两个条件才投：①用户显式打开本开关；②车机 SETUP 声明 `altScreen`
+     * 且 `/info displays[]` 给出第二块带 uuid 的屏。车机不支持时开开关也不会投，
+     * 只会在日志里说明原因。主屏链路不受影响，仪表屏协商失败也只丢仪表屏。
+     */
+    const val CLUSTER_VIDEO_DEFAULT = false
+
     /** 连上后主动取一次主音频（实验，**默认关**；不按车机指纹判定，由用户按车型自行开启）。 */
     const val PROACTIVE_AUDIO_DEFAULT = false
 
     private const val PREFS_NAME = "settings"
     private const val KEY_ADAPTIVE_TOUCH = "adaptive_touch_domain"
     private const val KEY_KEEP_SCREEN_STREAM = "keep_screen_stream_on_take"
+    private const val KEY_CLUSTER_VIDEO = "cluster_video_cast"
     private const val KEY_PROACTIVE_AUDIO = "proactive_audio_on_link"
     private const val KEY_NAVIGATION_NOW_PLAYING = "navigation_now_playing"
     private const val KEY_AA_NAVIGATION_GUIDE = "aa_navigation_guide"
@@ -259,6 +269,33 @@ object DisplayPrefs {
             .putBoolean(KEY_KEEP_SCREEN_STREAM, enabled)
             .apply()
     }
+
+    /**
+     * 投屏到仪表 / 第 2 屏（默认关）：仅表示用户意愿，车机能力另算。
+     *
+     * 会话层还必须满足 `setup.altScreenSupported`，两者缺一不可（见 [clusterVideoAllowed]）。
+     */
+    fun clusterVideo(context: Context): Boolean =
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CLUSTER_VIDEO, CLUSTER_VIDEO_DEFAULT)
+
+    fun setClusterVideo(
+        context: Context,
+        enabled: Boolean,
+    ) {
+        context
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_CLUSTER_VIDEO, enabled)
+            .apply()
+    }
+
+    /** 第 2 屏是否真的投：用户开关 AND 车机声明 altScreen + 第二块屏 uuid。 */
+    fun clusterVideoAllowed(
+        userEnabled: Boolean,
+        carSupported: Boolean,
+    ): Boolean = userEnabled && carSupported
 
     /**
      * 连上后主动取一次主音频（实验，默认关）。

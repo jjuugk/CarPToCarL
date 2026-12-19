@@ -5097,6 +5097,8 @@ object SessionController {
         setup: AirPlayClient.SetupInfo,
         initial: VideoSender?,
         factory: (AirPlayClient.ScreenStreamInfo) -> VideoSender,
+        /** 第 2 屏是否投：用户开关 AND 车机 altScreen 能力（本轮会话开始时算一次）。 */
+        clusterAllowed: Boolean,
         initialAlt: VideoSender? = null,
         altFactory: ((AirPlayClient.ScreenStreamInfo) -> VideoSender)? = null,
     ): CarPlayResourceStreams = CarPlayResourceStreams(
@@ -5106,8 +5108,8 @@ object SessionController {
         audioIntent = audioIntent,
         initialSender = initial,
         createSender = factory,
-        // 仪表屏投屏：只有车机声明 altScreen 且 /info 给了第二块屏 uuid 才启用
-        altDisplayUuid = setup.altScreenUuid?.takeIf { setup.altScreenSupported },
+        // 仪表屏投屏：用户开关 + 车机声明 altScreen + /info 第二块屏 uuid，三者缺一不投
+        altDisplayUuid = setup.altScreenUuid?.takeIf { clusterAllowed },
         initialAltSender = initialAlt,
         createAltSender = altFactory,
         onAltSenderChanged = { sender -> clusterVideoSender = sender },
@@ -8131,10 +8133,24 @@ object SessionController {
                             hidDeclaredUuids = setup.hidDeviceUuids
                             hidHasMediaKeyDevice = setup.hasMediaKeyHid
                             val screen = if (screenAcquired) client.runScreenStream(sessionKey, setup.displayUuid) else null
-                            // 仪表屏流（type=111）：只在车机声明 altScreen 且有第二块屏 uuid 时协商；
+                            // 第 2 屏必须「用户开关开」AND「车机声明 altScreen + 第二块屏 uuid」；
+                            // 默认关，避免车机恰好声明能力时未经用户同意就往仪表推流。
+                            val clusterUserEnabled = DisplayPrefs.clusterVideo(context)
+                            val clusterAllowed =
+                                DisplayPrefs.clusterVideoAllowed(clusterUserEnabled, setup.altScreenSupported)
+                            appendLog(
+                                if (clusterAllowed) {
+                                    "VIDEO[仪表]: 第 2 屏已开启（开关开 + 车机声明 altScreen）"
+                                } else if (!clusterUserEnabled) {
+                                    "VIDEO[仪表]: 第 2 屏未开启——设置开关关闭（默认关），本轮只投主屏"
+                                } else {
+                                    "VIDEO[仪表]: 第 2 屏未开启——车机未声明 altScreen 或 /info 没有第二块屏 uuid"
+                                },
+                            )
+                            // 仪表屏流（type=111）：只在两道门都开时协商；
                             // 失败只丢仪表屏，不影响主屏链路（SETUP 内部已记原因日志）。
                             val clusterScreen =
-                                if (screen != null && setup.altScreenSupported) {
+                                if (screen != null && clusterAllowed) {
                                     client.runAltScreenStream(sessionKey, setup.altScreenUuid).also {
                                         if (it == null) {
                                             appendLog("VIDEO[仪表]: 仪表屏流 SETUP 失败——本轮只投主屏")
@@ -8287,7 +8303,7 @@ object SessionController {
                                     // 码流仍是主屏那一路（原样镜像，不重编码），但解码器画布按仪表屏声明，
                                     // 与主屏「画布 1412×654、码流 1280×720」是同一套模式。
                                     val clusterCanvas: Pair<Int, Int>? =
-                                        if (setup.altScreenSupported &&
+                                        if (clusterAllowed &&
                                             setup.altScreenWidth > 0 &&
                                             setup.altScreenHeight > 0
                                         ) {
@@ -8418,7 +8434,7 @@ object SessionController {
                                             null
                                         }
                                     val clusterFactory: ((AirPlayClient.ScreenStreamInfo) -> VideoSender)? =
-                                        if (setup.altScreenSupported) {
+                                        if (clusterAllowed) {
                                             { info -> buildSender(info, clusterCanvas, true) }
                                         } else {
                                             null
@@ -8455,6 +8471,7 @@ object SessionController {
                                                 setup,
                                                 initialSender,
                                                 makeSender,
+                                                clusterAllowed,
                                                 initialClusterSender,
                                                 clusterFactory,
                                             )
