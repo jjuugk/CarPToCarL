@@ -5,7 +5,8 @@ import android.content.Context
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
-import io.github.shaonialife.carptocar.util.SysShell
+import io.github.shaonialife.carptocar.carlife.OppoCompat
+import rikka.shizuku.Shizuku
 
 /**
  * 本机身份解析：蓝牙 MAC 与设备名（无线 CarPlay 协议必需）。
@@ -37,6 +38,22 @@ object DeviceIdentity {
     /** 与主界面共用同一个偏好文件（MainActivity 用 getSharedPreferences("settings")）。 */
     private const val PREFS = "settings"
     private const val KEY_MAC_OVERRIDE = "bt_mac_override"
+
+    /** [OPPO] 自动解析成功后的持久缓存（与手填分开存，手填仍然优先且可覆盖）。 */
+    private const val KEY_AUTO_MAC = "bt_mac_auto"
+
+    /** [OPPO] 可执行 su 的绝对路径候选（Runtime/ProcessBuilder 都不查 PATH）。 */
+    private val SU_PATHS = listOf("/system/bin/su", "/debug_ramdisk/su", "/system/xbin/su")
+
+    /** [OPPO] 自动解析失败时留给日志/界面的原因。 */
+    @Volatile
+    var lastAutoFailure: String? = null
+        private set
+
+    /** [OPPO] 给界面用的一句话（不含 su / KernelSU / 反射等技术细节）。 */
+    @Volatile
+    var lastAutoHint: String? = null
+        private set
 
     private val MAC_REGEX = Regex("([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}")
 
@@ -87,6 +104,11 @@ object DeviceIdentity {
         // 手填地址优先：它是唯一能突破厂商脱敏的来源，且必须能覆盖任何自动解析结果
         readOverride(context)?.let { return it }
         cachedMac?.let { return it }
+        // [OPPO] 上一次自动解析成功的结果（磁盘缓存），命中就不用再走一遍 root 提权
+        readAutoCached(context)?.let {
+            cachedMac = it
+            return it
+        }
         val now = SystemClock.uptimeMillis()
         if (!forceRetry && now - lastAttemptAtMillis < RETRY_QUIET_MILLIS) return PLACEHOLDER_MAC
         synchronized(this) {
@@ -97,8 +119,29 @@ object DeviceIdentity {
             // 应用身份，`content query settings/secure` 多数机型直接拒绝，所以必须
             // 先试不依赖任何特权的来源（sysfs / 适配器反射）。
             val resolved =
-                resolveViaSysfs() ?: resolveViaSettings(context) ?: resolveViaAdapter(context) ?: resolveViaShell() ?: PLACEHOLDER_MAC
-            if (resolved != PLACEHOLDER_MAC) cachedMac = resolved
+                resolveViaSysfs()
+                    ?: resolveViaSettings(context)
+                    ?: resolveViaAdapter(context)
+                    ?: resolveViaShell()
+                    ?: if (OppoCompat.isOppo(context)) {
+                        // [OPPO] ColorOS 上 sysfs 节点不存在、Settings.Secure 对普通 uid 拒绝，
+                        // 只有 shell/root 身份能读到真实地址：Shizuku 优先，其次 root su。
+                        resolveViaShizuku() ?: resolveViaRoot()
+                    } else {
+                        null
+                    }
+                    ?: PLACEHOLDER_MAC
+            if (resolved != PLACEHOLDER_MAC) {
+                cachedMac = resolved
+                // [OPPO] 落盘：MAC 是硬件不变的，root/Shizuku 只做一次，之后冷启动直接读缓存
+                runCatching {
+                    context
+                        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(KEY_AUTO_MAC, resolved)
+                        .apply()
+                }
+            }
             return resolved
         }
     }
@@ -327,6 +370,106 @@ object DeviceIdentity {
                 .getString(context.contentResolver, "bluetooth_address")
                 ?.takeIf { MAC_REGEX.matches(it) }
                 ?.uppercase()
+        } catch (_: Exception) {
+            null
+        }
+
+    /** [OPPO] 失败原因只记第一条（优先级最高的来源），后续来源不覆盖。 */
+    private fun noteFailure(msg: String) {
+        if (lastAutoFailure == null) lastAutoFailure = msg
+    }
+
+    /** [OPPO] 通过 Shizuku 以 shell 身份读 `Settings.Secure.bluetooth_address`。 */
+    private fun resolveViaShizuku(): String? {
+        return try {
+            if (!Shizuku.pingBinder()) {
+                noteFailure("Shizuku 未运行")
+                lastAutoHint = "未取到 —— 请在下方地址栏手动填写"
+                return null
+            }
+            if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                noteFailure("Shizuku 已运行但未授权本应用")
+                lastAutoHint = "未取到 —— 请在 Shizuku 里允许本应用，或手动填写"
+                return null
+            }
+            val process =
+                shizukuNewProcess(arrayOf("sh", "-c", "settings get secure bluetooth_address"))
+                    ?: return null
+            val out =
+                try {
+                    process.inputStream.bufferedReader().use { it.readText() }
+                } finally {
+                    runCatching { process.waitFor() }
+                    runCatching { process.destroy() }
+                }
+            MAC_REGEX
+                .find(out)
+                ?.value
+                ?.uppercase()
+                ?.takeIf { it != PLACEHOLDER_MAC }
+                ?: run {
+                    noteFailure("Shizuku 已执行但读不到 bluetooth_address")
+                    null
+                }
+        } catch (t: Throwable) {
+            noteFailure("Shizuku 读取失败（${t.javaClass.simpleName}）")
+            null
+        }
+    }
+
+    /** [OPPO] `Shizuku.newProcess` 在 13.x 里是 private，同进程反射调用。 */
+    private fun shizukuNewProcess(cmd: Array<String>): Process? =
+        try {
+            val m =
+                Shizuku::class.java.getDeclaredMethod(
+                    "newProcess",
+                    Array<String>::class.java,
+                    Array<String>::class.java,
+                    String::class.java,
+                )
+            m.isAccessible = true
+            m.invoke(null, cmd, null, null) as? Process
+        } catch (t: Throwable) {
+            noteFailure("Shizuku newProcess 反射失败（${t.javaClass.simpleName}）")
+            null
+        }
+
+    /** [OPPO] root 直读 `Settings.Secure.bluetooth_address`（KernelSU/Magisk）。 */
+    private fun resolveViaRoot(): String? {
+        for (su in SU_PATHS) {
+            try {
+                val process =
+                    ProcessBuilder(su, "-c", "settings get secure bluetooth_address")
+                        .redirectErrorStream(true)
+                        .start()
+                if (!process.waitFor(3, java.util.concurrent.TimeUnit.SECONDS)) {
+                    process.destroyForcibly()
+                    noteFailure("su 超时（KernelSU 可能在等授权）")
+                    continue
+                }
+                val out = process.inputStream.bufferedReader().use { it.readText() }
+                MAC_REGEX
+                    .find(out)
+                    ?.value
+                    ?.uppercase()
+                    ?.takeIf { it != PLACEHOLDER_MAC }
+                    ?.let { return it }
+                noteFailure("su 已执行但读不到 bluetooth_address")
+            } catch (e: Throwable) {
+                // KernelSU 对未授权应用会隐藏 su：exists() 为 false，只能硬执行靠异常区分
+                noteFailure("su 不可执行（${e.javaClass.simpleName}）——多半未在 KernelSU 里给本应用授权")
+            }
+        }
+        return null
+    }
+
+    /** [OPPO] 上一次自动解析成功并落盘的地址。 */
+    private fun readAutoCached(context: Context): String? =
+        try {
+            context
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY_AUTO_MAC, null)
+                ?.let { normalize(it) }
         } catch (_: Exception) {
             null
         }

@@ -82,6 +82,7 @@ import io.github.shaonialife.carptocar.ui.AaSettingsUi
 import io.github.shaonialife.carptocar.ui.ConnectionStageCard
 import io.github.shaonialife.carptocar.ui.DarkMessageDialog
 import io.github.shaonialife.carptocar.ui.PanelWindow
+import rikka.shizuku.Shizuku
 import io.github.shaonialife.carptocar.ui.SignalWavesView
 import io.github.shaonialife.carptocar.util.AppVersion
 import io.github.shaonialife.carptocar.util.Bg
@@ -112,6 +113,9 @@ class MainActivity : AppCompatActivity() {
         const val DEFAULT_CONNECTING_HINT = "蓝牙 iAP2 握手 → 加入车机热点 → 建立 CarPlay 会话"
         const val KEY_DISCLAIMER_DEADLINE = "disclaimer_deadline"
         const val KEY_STEERING_PHONE_PERMISSION_REQUESTED = "steering_phone_permission_requested"
+
+        /** OPPO：Shizuku 授权请求码（免 root 读本机蓝牙 MAC）。 */
+        const val REQ_SHIZUKU = 1001
 
         /** 本机蓝牙地址未填写：英雄卡副标题与输入框下方提示共用同一句。 */
         const val HINT_MAC_MISSING = "本机蓝牙地址未填写 —— 请先在下方填写并保存"
@@ -1793,20 +1797,61 @@ class MainActivity : AppCompatActivity() {
         log("CarPToCarL ${AppVersion.nameWithTag(this)}（画面=本地劫持 CarLife · 音频=PCM 直通）就绪")
         log("真车：与车机蓝牙配对 + 手机加入车机热点 -> 点「启动连接」（自动主动连入车机）")
         log("测试台：两台手机蓝牙配对 -> 备用机跑 xcertplay 无线模式 -> 点「启动连接」等待回连")
+        // OPPO：先请求 Shizuku 授权，随后在后台线程解析（解析链可能含 Shizuku/root 等待，不能阻塞主线程）。
+        requestShizukuPermissionIfNeeded()
         // 接收端（WinPlay 等）按真实蓝牙地址过滤设备：解析不到就等于注定 SETUP 403，
         // 必须在启动时就明确告知，而不是让用户对着「接收端拒绝了会话」无从上手。
-        val identityMac = DeviceIdentity.bluetoothMac(this)
-        if (identityMac == DeviceIdentity.PLACEHOLDER_MAC) {
-            log(
-                "MAC: 未取到本机真实蓝牙地址（厂商脱敏/Shizuku 已移除）——" +
-                    "请在上方「本机蓝牙地址」填入后保存；否则 WinPlay 类接收端会回 SETUP 403",
-            )
-        } else {
-            val from = if (DeviceIdentity.hasOverride(this)) "手填" else "自动解析"
-            log("MAC: 本机蓝牙地址=$identityMac（$from）")
+        Thread(
+            {
+                val identityMac = DeviceIdentity.bluetoothMac(this@MainActivity)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (identityMac == DeviceIdentity.PLACEHOLDER_MAC) {
+                        log(
+                            "MAC: 未取到本机真实蓝牙地址（厂商脱敏/Shizuku 已移除）——" +
+                                "请在上方「本机蓝牙地址」填入后保存；否则 WinPlay 类接收端会回 SETUP 403",
+                        )
+                        DeviceIdentity.lastAutoFailure?.let { log("MAC: 自动获取失败原因 —— $it") }
+                    } else {
+                        val from = if (DeviceIdentity.hasOverride(this@MainActivity)) "手填" else "自动解析"
+                        log("MAC: 本机蓝牙地址=$identityMac（$from）")
+                    }
+                    // 启动即按上面的解析结果刷新门禁（副标题/按钮置灰/输入框提示行）
+                    refreshMacGate()
+                }
+            },
+            "mac-resolve",
+        ).start()
+    }
+
+    /** OPPO：主动请求 Shizuku 授权（未运行/未安装时静默跳过，后续走 root 或手填）。 */
+    private fun requestShizukuPermissionIfNeeded() {
+        try {
+            if (!Shizuku.pingBinder()) return
+            if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) return
+            Shizuku.requestPermission(REQ_SHIZUKU)
+        } catch (_: Throwable) {
+            // Shizuku 未安装 / 版本过旧 / binder 已断：不打扰用户
         }
-        // 启动即按上面的解析结果刷新门禁（副标题/按钮置灰/输入框提示行）
-        refreshMacGate()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_SHIZUKU) return
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        log("MAC: Shizuku 授权${if (granted) "已允许——重新尝试免 root 读取" else "被拒绝（仍可走 root 或手填）"}")
+        if (!granted) return
+        Thread(
+            {
+                DeviceIdentity.bluetoothMac(this@MainActivity, forceRetry = true)
+                runOnUiThread { refreshMacGate() }
+            },
+            "mac-shizuku",
+        ).start()
     }
 
     private fun bindExpandable(
