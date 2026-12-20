@@ -105,9 +105,11 @@ object DeviceIdentity {
         readOverride(context)?.let { return it }
         cachedMac?.let { return it }
         // [OPPO] 上一次自动解析成功的结果（磁盘缓存），命中就不用再走一遍 root 提权
-        readAutoCached(context)?.let {
-            cachedMac = it
-            return it
+        if (OppoCompat.isOppo(context)) {
+            readAutoCached(context)?.let {
+                cachedMac = it
+                return it
+            }
         }
         val now = SystemClock.uptimeMillis()
         if (!forceRetry && now - lastAttemptAtMillis < RETRY_QUIET_MILLIS) return PLACEHOLDER_MAC
@@ -134,12 +136,14 @@ object DeviceIdentity {
             if (resolved != PLACEHOLDER_MAC) {
                 cachedMac = resolved
                 // [OPPO] 落盘：MAC 是硬件不变的，root/Shizuku 只做一次，之后冷启动直接读缓存
-                runCatching {
-                    context
-                        .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        .edit()
-                        .putString(KEY_AUTO_MAC, resolved)
-                        .apply()
+                if (OppoCompat.isOppo(context)) {
+                    runCatching {
+                        context
+                            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                            .edit()
+                            .putString(KEY_AUTO_MAC, resolved)
+                            .apply()
+                    }
                 }
             }
             return resolved
