@@ -1,6 +1,8 @@
 package io.github.shaonialife.carptocar.carlife
 
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import io.github.shaonialife.carptocar.carplay.media.audio.AudioRatePreference
 import io.github.shaonialife.carptocar.input.TouchDomainMapping
 import io.github.shaonialife.carptocar.launcher.settings.DisplayPrefs
@@ -33,6 +35,19 @@ import java.util.concurrent.atomic.AtomicBoolean
 object CarLifeHijack {
     private const val PREFS = "settings"
     private const val KEY_ENABLED = "carlife_hijack_enabled"
+
+    // ---- [OPPO] ColorOS Car+ 自动拉起 / 断连恢复参数 ----
+    // 荣耀「引擎不能自动拉起」的结论不适用于 OPPO：ColorOS 的 Car+ 提供两个 exported
+    // 入口，普通权限 startActivity 即可拉起 CarLife 通道并监听 7240。
+    private const val KEY_AUTO_LAUNCH = "carlife_auto_launch"
+    private const val LAUNCH_COOLDOWN_MS = 5_000L
+    private const val LAUNCH_SETTLE_MS = 4_500L
+    private const val PORT_LOST_GRACE_MS = 300L
+    private const val RESCUE_INTERVAL_MS = 5_000L
+    private const val ENGINE_SILENT_RESCUE_MS = 25_000L
+    private const val ENGINE_BACKGROUND_GRACE_MS = 2_000L
+    private const val MAX_ENGINE_SILENT_RESCUES = 3
+    private const val CANVAS_REALIGN_ASPECT_TOLERANCE = 0.25
 
     /** 向 CarLife 引擎申请的编码帧率（60 = 跟手，30 = 省电）。 */
     private const val KEY_FPS = "carlife_fps"
@@ -178,6 +193,50 @@ object CarLifeHijack {
      */
     @Volatile
     private var screenReactivateNeeded = false
+
+    /** 当前设备是否走 OPPO / ColorOS 适配路径（prewarm 时按设备判定）。 */
+    @Volatile
+    private var oppoMode = false
+
+    /** [OPPO] 上一次尝试拉起 Car+ 的时刻（uptimeMillis，0 = 还没拉过）。 */
+    private var lastLaunchAtMs = 0L
+
+    /** [OPPO] 累计成功拉起次数（诊断用）。 */
+    private var launchCount = 0
+
+    /** [OPPO] 连续失败次数：达到 6 次判定本机没有 Car+ 入口。 */
+    private var launchFailStreak = 0
+
+    /** [OPPO] 上次「引擎假活救援」的时刻（抑制外层重复拉起）。 */
+    @Volatile
+    private var lastEngineSilentRescueAtMs = 0L
+
+    /** [OPPO] 引擎端口在听但零帧时自动重建 Car+ 的次数。 */
+    private var engineSilentRescues = 0
+
+    /** [OPPO] 是否已经成功接管过至少一次（冷启动引导 vs 断连恢复的分水岭）。 */
+    @Volatile
+    private var hijackEverSucceeded = false
+
+    /** [OPPO] 7240 第一次消失的时刻（0 = 没在断连中）。 */
+    @Volatile
+    private var portLostAtMs = 0L
+
+    /** [OPPO] 本轮断连已经救援拉起了几次。 */
+    @Volatile
+    private var rescueCount = 0
+
+    /** [OPPO] 本轮断连已经打过「进入静默等待」的日志（防刷屏）。 */
+    @Volatile
+    private var portLostLogged = false
+
+    /** [OPPO] 最近一次成功接管的时刻（统计会话存活时长）。 */
+    @Volatile
+    private var hijackStartedAtMs = 0L
+
+    /** [OPPO] 累计断连次数（仅诊断用）。 */
+    @Volatile
+    private var disconnectCount = 0
 
     /** 当期首帧写进车机通道时回调上层（SessionController 补发 RECORD）。 */
     @Volatile
@@ -495,6 +554,14 @@ object CarLifeHijack {
 
     @Volatile
     private var requestedH = 0
+
+    /** [OPPO] 车机画布与引擎实编尺寸比例差太多时，待执行的一次对齐重建。 */
+    @Volatile
+    private var pendingCanvasRealign: Pair<Int, Int>? = null
+
+    /** [OPPO] 已为哪套车机画布做过对齐重建。 */
+    @Volatile
+    private var canvasRealignTriedFor: Pair<Int, Int>? = null
 
     /**
      * 首轮 `98311` 要报的编码分辨率 = **上次连过的车机画布**（[CarCanvasMemory]）。
@@ -956,6 +1023,14 @@ object CarLifeHijack {
         running.set(true)
         logSink = log
         appContext = context.applicationContext
+        oppoMode = OppoCompat.isOppo(context)
+        log(
+            if (oppoMode) {
+                "CARLIFE: 检测到 OPPO / ColorOS —— 启用 Car+ 自动拉起与 OPPO 引擎适配"
+            } else {
+                "CARLIFE: 非 OPPO 设备 —— 保持官方 CarLife 等待/协议路径"
+            },
+        )
         // 上次连过的车机画布：首轮 98311 就按它申请，引擎才有可能在建编码器时就用对尺寸
         // （详见 CarCanvasMemory 的说明）。没有缓存 = 首次连这台车，只能先用默认 1280×720。
         val cachedCanvas = CarCanvasMemory.last(context)
@@ -996,6 +1071,16 @@ object CarLifeHijack {
         hasVideo = false
         lastSourceFrameAt = 0L
         stallSince = 0L
+        // [OPPO] 新一轮守候重新按「冷启动引导」走
+        hijackEverSucceeded = false
+        portLostAtMs = 0L
+        rescueCount = 0
+        portLostLogged = false
+        launchFailStreak = 0
+        hijackStartedAtMs = 0L
+        disconnectCount = 0
+        engineSilentRescues = 0
+        pendingCanvasRealign = null
         requestedFps =
             context
                 .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -1226,6 +1311,74 @@ object CarLifeHijack {
             // 所以改回：用户手动打开 CarLife+ 点「无线连接」，本线程只负责守候并接管。
             if (!portListening(CarLifeProtocol.PORT_CMD)) {
                 hasVideo = false
+                if (oppoMode) {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (portLostAtMs == 0L) {
+                        portLostAtMs = now
+                        if (hijackStartedAtMs > 0) {
+                            disconnectCount++
+                            logSink?.invoke(
+                                "CARLIFE: 本次会话存活 ${(now - hijackStartedAtMs) / 1000}s 后断开" +
+                                    "（累计断连 ${disconnectCount} 次）",
+                            )
+                        }
+                    }
+                    val lostFor = now - portLostAtMs
+                    // ① 冷启动引导：还没接上过，CLEAR_TASK 拉起拿干净状态。
+                    if (!hijackEverSucceeded) {
+                        if (tryAutoLaunchOpponent(clearTask = true)) {
+                            sleep(LAUNCH_SETTLE_MS)
+                            continue
+                        }
+                        if (!announcedWait) {
+                            announcedWait = true
+                            logSink?.invoke(
+                                "CARLIFE: 7240 未监听，等待本机 CarLife 引擎启动" +
+                                    "（请在手机端打开 CarLife+ 并点「无线连接」，端口一开立即接管）",
+                            )
+                        }
+                        sleep(1500)
+                        continue
+                    }
+                    // ② 接管过之后：端口消失先静默等引擎自恢复。
+                    if (lostFor < PORT_LOST_GRACE_MS) {
+                        if (!portLostLogged) {
+                            portLostLogged = true
+                            logSink?.invoke(
+                                "CARLIFE: 引擎通道断开，静默 ${PORT_LOST_GRACE_MS}ms 后重建" +
+                                    "（先给引擎一点自恢复余量）",
+                            )
+                        }
+                        sleep(600)
+                        continue
+                    }
+                    // ③ 静默期过了还没回来 → CLEAR_TASK 重建 Car+（NEW_TASK 不会重建 Activity）。
+                    if (now - lastLaunchAtMs >= RESCUE_INTERVAL_MS &&
+                        now - lastEngineSilentRescueAtMs > 15_000
+                    ) {
+                        if (tryAutoLaunchOpponent(clearTask = true)) {
+                            rescueCount++
+                            if (rescueCount == 1 || rescueCount % 4 == 0) {
+                                logSink?.invoke(
+                                    "CARLIFE: 已断 ${lostFor / 1000}s → 重建 Car+ 第 $rescueCount 次" +
+                                        "（CLEAR_TASK：只有清栈才会重新拉起 CarLife 引擎）",
+                                )
+                            }
+                            sleep(LAUNCH_SETTLE_MS)
+                            continue
+                        }
+                    }
+                    if (rescueCount >= 8 && !announcedWait) {
+                        announcedWait = true
+                        logSink?.invoke(
+                            "CARLIFE: 已连续重建 $rescueCount 次仍无 7240 —— 若一直这样，" +
+                                "请手动打开 Car+ 确认它本身是否正常（本线程会继续重试）",
+                        )
+                    }
+                    sleep(1500)
+                    continue
+                }
+                // 非 OPPO：保持官方行为（不自动拉起，等待用户手动打开 CarLife+）
                 if (!announcedWait) {
                     announcedWait = true
                     logSink?.invoke(
@@ -1235,6 +1388,15 @@ object CarLifeHijack {
                 }
                 sleep(1500)
                 continue
+            }
+            if (oppoMode && portLostAtMs != 0L) {
+                logSink?.invoke(
+                    "CARLIFE: 7240 已恢复（中断 ${(android.os.SystemClock.uptimeMillis() - portLostAtMs) / 1000}s，" +
+                        "救援 $rescueCount 次）",
+                )
+                portLostAtMs = 0L
+                rescueCount = 0
+                portLostLogged = false
             }
             announcedWait = false
             val sink = CarLifeAudioSink(logSink ?: {})
@@ -1265,6 +1427,7 @@ object CarLifeHijack {
                                 if (w == requestedW && h == requestedH) " —— 一致 ✓" else " —— 不一致，引擎仍按自己档位编码",
                         )
                         onActualStreamSize?.invoke(w, h)
+                        if (oppoMode) noteCanvasMismatch(w, h)
                     },
                     onAudioFormat = { rate, channels ->
                         // 「跟随车机」策略的输入：这就是引擎（车机协商后）实际输出的采样率。
@@ -1360,6 +1523,7 @@ object CarLifeHijack {
                     // 之后拿到的真实画布仍由 setRequestedResolution 覆盖并落盘。
                     initialWidth = initialCanvasW,
                     initialHeight = initialCanvasH,
+                    oppoMode = oppoMode,
                 )
             hu.onCarMicRequest = { active -> onCarMicRequest?.invoke(active) }
             // start() 在握手返回前就会拉起视频读线程：必须先用旧会话栅栏通知解码状态复位，
@@ -1376,6 +1540,10 @@ object CarLifeHijack {
             if (hu.start()) {
                 restartArmed = false
                 client = hu
+                if (oppoMode) {
+                    hijackEverSucceeded = true
+                    hijackStartedAtMs = android.os.SystemClock.uptimeMillis()
+                }
                 // SETUP 先于 client 创建的边界（requestedW/H 已缓存车机画布）：把它回放为
                 // 「申请值」，让引擎尝试按车机画布编码；确认值（videoWidth）仍由引擎回显，
                 // 不受影响。
@@ -1411,8 +1579,56 @@ object CarLifeHijack {
                 logSink?.invoke("CARLIFE: 握手失败，2 秒后重试（确认 CarLife 停在「正在连接」）")
             }
             // 保持连接直到断开或停止
+            val sessionStartAt = android.os.SystemClock.uptimeMillis()
             while (running.get() && hu.isRunning) {
                 sleep(500)
+                if (oppoMode) {
+                    // [OPPO] 端口在听、握手也过了，但引擎一帧都不给 → 假活救援
+                    if (!hasVideo) {
+                        val silentFor = android.os.SystemClock.uptimeMillis() - sessionStartAt
+                        val backgrounded =
+                            hu.engineBackgrounded && silentFor > ENGINE_BACKGROUND_GRACE_MS
+                        if (backgrounded || silentFor > ENGINE_SILENT_RESCUE_MS) {
+                            val reason =
+                                if (backgrounded) {
+                                    "引擎报「已切后台」（累计 ${hu.backgroundPacketCount} 个后台空包）"
+                                } else {
+                                    "端口在听却不推流"
+                                }
+                            if (engineSilentRescues < MAX_ENGINE_SILENT_RESCUES) {
+                                if (tryAutoLaunchOpponent(clearTask = true)) {
+                                    engineSilentRescues++
+                                    lastEngineSilentRescueAtMs = android.os.SystemClock.uptimeMillis()
+                                    logSink?.invoke(
+                                        "CARLIFE: 会话已建立但引擎 ${silentFor / 1000}s 零帧" +
+                                            "（$reason）——CLEAR_TASK 重建 Car+" +
+                                            "（第 $engineSilentRescues/$MAX_ENGINE_SILENT_RESCUES 次）",
+                                    )
+                                    hu.stop()
+                                }
+                            } else if (engineSilentRescues == MAX_ENGINE_SILENT_RESCUES) {
+                                engineSilentRescues++
+                                logSink?.invoke(
+                                    "CARLIFE: 引擎连续 $MAX_ENGINE_SILENT_RESCUES 轮零帧，停止自动重建 Car+——" +
+                                        "请手动打开 Car+ 确认它是否停在车机列表页（反复清栈会把 Car+ 打坏）",
+                                )
+                            }
+                        }
+                    }
+                    // [OPPO] 画布对齐：引擎只在建编码器那一刻认车机画布
+                    pendingCanvasRealign?.let { (aw, ah) ->
+                        pendingCanvasRealign = null
+                        canvasRealignTriedFor = requestedW to requestedH
+                        if (tryAutoLaunchOpponent(clearTask = true)) {
+                            lastEngineSilentRescueAtMs = android.os.SystemClock.uptimeMillis()
+                            logSink?.invoke(
+                                "CARLIFE: 已重建 Car+ 对齐画布（引擎实编 ${aw}×$ah，" +
+                                    "车机画布 ${requestedW}×${requestedH}）——引擎会按新画布重新建编码器",
+                            )
+                            hu.stop()
+                        }
+                    }
+                }
             }
             if (client === hu) client = null
             sink.stop()
@@ -1581,6 +1797,7 @@ object CarLifeHijack {
             }
             if (!hasVideo && data.isNotEmpty()) {
                 hasVideo = true
+                engineSilentRescues = 0
                 logSink?.invoke("CARLIFE: ✓ 收到 CarLife 首帧（${data.size}B，keyFrame=$keyFrame）")
             }
             rememberSpsPps(data)
@@ -2229,6 +2446,94 @@ object CarLifeHijack {
 
     /** 「音频被丢弃」提示的限频（毫秒）。 */
     private const val AUDIO_DROP_LOG_MS = 10_000L
+
+    // ---- [OPPO] Car+ 自动拉起 / 画布对齐 ----
+
+    /**
+     * 比对「车机画布」与「引擎实编尺寸」，比例差过大时登记一次待对齐重建。
+     * 只在比例差超过 25% 时动手（避免引擎正常降档 1412×654 → 1280×720 被反复清栈）。
+     */
+    private fun noteCanvasMismatch(actualW: Int, actualH: Int) {
+        val reqW = requestedW
+        val reqH = requestedH
+        if (canvasRealignTriedFor == (reqW to reqH)) return
+        if (reqW <= 0 || reqH <= 0 || actualW <= 0 || actualH <= 0) return
+        if (actualW == reqW && actualH == reqH) return
+        val reqRatio = reqW.toDouble() / reqH
+        val actRatio = actualW.toDouble() / actualH
+        val relative = kotlin.math.abs(reqRatio - actRatio) / reqRatio
+        if (relative < CANVAS_REALIGN_ASPECT_TOLERANCE) return
+        if (pendingCanvasRealign != null) return
+        pendingCanvasRealign = actualW to actualH
+        logSink?.invoke(
+            "CARLIFE: 车机画布 ${reqW}×$reqH 与引擎实编 ${actualW}×$actualH 比例差" +
+                " ${(relative * 100).toInt()}%——本轮将重建一次 Car+ 让引擎按车机画布建编码器",
+        )
+    }
+
+    /** 端口没开时尝试拉起 Car+（仅 OPPO 模式调用）。 */
+    private fun tryAutoLaunchOpponent(clearTask: Boolean): Boolean {
+        if (!oppoMode) return false
+        val context = appContext ?: return false
+        if (!autoLaunchEnabled(context)) return false
+        if (launchFailStreak >= 6) return false
+        val now = android.os.SystemClock.uptimeMillis()
+        if (lastLaunchAtMs > 0 && now - lastLaunchAtMs < LAUNCH_COOLDOWN_MS) return false
+        return launchOppoCarPlus(clearTask = clearTask)
+    }
+
+    /** 自动拉起开关（默认开；非 ColorOS 机型上入口不存在会自动失效）。 */
+    private fun autoLaunchEnabled(context: Context): Boolean =
+        try {
+            context
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_LAUNCH, true)
+        } catch (_: Throwable) {
+            true
+        }
+
+    /** 依次尝试 Car+ 的两个 exported 入口（普通权限即可，不需要 root）。 */
+    private fun launchOppoCarPlus(
+        clearTask: Boolean,
+        quiet: Boolean = false,
+    ): Boolean {
+        val context = appContext ?: return false
+        lastLaunchAtMs = android.os.SystemClock.uptimeMillis()
+        val entries =
+            arrayOf(
+                "${OppoCompat.OPPO_CAR_PACKAGE}.CarlifeActivity",
+                "${OppoCompat.OPPO_CAR_PACKAGE}.connect.carlife.CarlifeAccessoryFoundActivity",
+            )
+        for (className in entries) {
+            try {
+                val intent =
+                    Intent().apply {
+                        component = ComponentName(OppoCompat.OPPO_CAR_PACKAGE, className)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (clearTask) addFlags(Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                    }
+                context.startActivity(intent)
+                launchCount++
+                launchFailStreak = 0
+                if (!quiet) {
+                    logSink?.invoke(
+                        "CARLIFE: 已拉起 Car+ → ${OppoCompat.OPPO_CAR_PACKAGE}/$className" +
+                            if (clearTask) "（CLEAR_TASK 重开）" else "",
+                    )
+                }
+                return true
+            } catch (error: Throwable) {
+                if (!quiet && launchFailStreak <= 3) {
+                    logSink?.invoke("CARLIFE: 拉起 $className 失败：$error")
+                }
+            }
+        }
+        launchFailStreak++
+        if (!quiet && launchFailStreak == 4) {
+            logSink?.invoke("CARLIFE: 没有可用的 Car+ 入口（非 ColorOS 机型？），改为等待手动打开")
+        }
+        return false
+    }
 
     private fun portListening(port: Int): Boolean =
         try {
