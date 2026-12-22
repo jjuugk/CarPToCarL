@@ -22,6 +22,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.method.ScrollingMovementMethod
 import android.view.View
+import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -47,6 +48,8 @@ import io.github.shaonialife.carptocar.bt.DiscoverableOption
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
+import io.github.shaonialife.carptocar.carlife.CarLinkCoordinator
+import io.github.shaonialife.carptocar.carlife.PhoneCarLink
 import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.carplay.SessionController
 import io.github.shaonialife.carptocar.carplay.airplay.AirPlayTransportOption
@@ -170,6 +173,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchLog: androidx.appcompat.widget.SwitchCompat
     private lateinit var logText: TextView
     private lateinit var carLifeStatus: TextView
+
+    /** 上一拍视频是否在推流（用于检测画面源投屏成功的上升沿，记录自动拉起判据）。 */
+    private var lastVideoFlowing = false
     private lateinit var snackbar: TextView
 
     /** 连接阶段卡片（只读快照，沿用英雄卡的 1s tick 刷新）。 */
@@ -1066,6 +1072,12 @@ class MainActivity : AppCompatActivity() {
             }
             // 可发现只在手动启动 + 用户显式开启开关时才请求；自动拉起绝不弹系统框。
             ensureDiscoverableForCarPlay(allowDiscoverable)
+            // 新连接轮次开闸：与 hypercar 的 attempt gate 对齐，每轮最多自动拉起一次画面源
+            // （系统车联管理页仍受「近 2 分钟成功投屏」限制，首次使用绝不弹）。
+            CarLinkCoordinator.beginRound()
+            CarLinkCoordinator.maybeAutoLaunch(applicationContext) { line ->
+                runOnUiThread { log(line) }
+            }
             ConnectionRouter.start(this)
         }
     }
@@ -1162,6 +1174,8 @@ class MainActivity : AppCompatActivity() {
                 CarLifeHijack.prewarm(applicationContext) { line -> runOnUiThread { log(line) } }
             }
         }
+        // 车联画面源卡片：识别 + 拉起 + 劫持开关（2026-12-22 从设置页合并到首页）
+        bindCarLinkCard()
         signalWaves = findViewById(R.id.signalWaves)
         hubPlate = findViewById(R.id.hubPlate)
         hubCar = findViewById(R.id.hubCar)
@@ -1774,18 +1788,24 @@ class MainActivity : AppCompatActivity() {
         KnobRouter.logSink = { line -> log(line) }
 
         // 启动即开始守候 CarLife 端口 —— 车机画面的唯一来源（隐形屏已按用户要求移除）。
-        // **不自动拉起 CarLife+**：由用户手动打开它并点「无线连接」，端口一开即接管。
+        // 2026-12-22：拉起车联入口是**画面源**（让手机引擎 listen 7240），与车机连接方式无关，
+        // 默认开。守候启动后按闸门判断要不要自动拉起：CarWith/Car+ 首次也拉；
+        // 荣耀/三星/vivo 系统页只在近 2 分钟成功投屏过的重连才拉。
         if (CarLifeHijack.isEnabled(this)) {
             mainHandler.postDelayed(
                 {
                     CarLifeHijack.prewarm(applicationContext) { line ->
                         runOnUiThread { log(line) }
                     }
+                    // 守候已跑起来，再尝试拉起画面源（拉起失败不影响守候）
+                    CarLinkCoordinator.maybeAutoLaunch(applicationContext) { line ->
+                        runOnUiThread { log(line) }
+                    }
                 },
                 800L,
             )
         } else {
-            log("CARLIFE: 本地劫持已在设置里关闭——本轮不会有车机画面")
+            log("CARLIFE: 车联画面源已在首页卡片关闭——本轮不会有车机画面")
         }
 
         // 版本号走运行时读取：BuildConfig.VERSION_NAME 会被 Kotlin 折叠成字面量，
@@ -1872,6 +1892,16 @@ class MainActivity : AppCompatActivity() {
      * 已劫持没连车机 / 正在推流」哪一步。
      */
     private fun updateCarLifeStatus() {
+        // 画面源投屏成功的上升沿：记下时间，供车联系统页「仅重连自动拉起」判据使用
+        // （近 2 分钟成功投过屏才算重连，首次使用不弹系统设置页）。
+        val flowingNow = SessionController.videoSender?.isVideoFlowing == true
+        if (flowingNow && !lastVideoFlowing) {
+            CarLinkCoordinator.noteProjection(applicationContext)
+        } else if (!flowingNow && lastVideoFlowing) {
+            // 车机侧断流：清掉本轮「已拉起」标记，下一轮重连仍可尝试拉起画面源
+            CarLinkCoordinator.onDisconnected()
+        }
+        lastVideoFlowing = flowingNow
         val text =
             when {
                 !CarLifeHijack.isEnabled(this) -> "CarLife 劫持已在设置里关闭 —— 不会有车机画面"
@@ -2234,33 +2264,72 @@ class MainActivity : AppCompatActivity() {
         heroSubline.text = String.format(Locale.US, "已连接 · %s · %02d:%02d · 视频推流中", ssid, mm, ss)
     }
 
+    /**
+     * 首页「车联画面源」卡片：识别结果 + 拉起按钮 + 劫持开关（2026-12-22）。
+     *
+     * 劫持开关从设置页搬来，与车联拉起合并——拉起是画面源（让手机车联引擎 listen 7240），
+     * 与车机连接方式无关。开关控制是否接管码流 + 是否自动拉起；按钮手动拉起当前识别到的
+     * 车联方式（不受"仅重连自动"闸门限制）。
+     */
+    private fun bindCarLinkCard() {
+        val ctx = this
+        CarLinkCoordinator.load(applicationContext)
+
+        val hijackSwitch = findViewById<SwitchCompat>(R.id.switchCarLifeHijack)
+        val detectedText = findViewById<TextView>(R.id.carLinkDetected)
+        val noteText = findViewById<TextView>(R.id.carLinkLaunchNote)
+        val launchButton = findViewById<Button>(R.id.btnCarLinkLaunch)
+
+        hijackSwitch.isChecked = CarLifeHijack.isEnabled(ctx)
+
+        fun refreshDetected() {
+            val detection = CarLinkCoordinator.refreshDetection(ctx)
+            val available = detection.launchable
+            detectedText.text =
+                when {
+                    available.isNotEmpty() ->
+                        "已识别：${detection.manufacturer} ${detection.model} · " +
+                            available.joinToString(" / ") { it.label }
+                    detection.installedOnly.isNotEmpty() ->
+                        "检测到车联但未找到可拉起入口：${detection.installedOnly.joinToString(" / ") { it.label }}（请手动打开车联）"
+                    else ->
+                        "未识别到车联组件（${detection.manufacturer} ${detection.model}），请手动打开手机车联"
+                }
+            launchButton.isEnabled = available.isNotEmpty()
+            noteText.text =
+                when {
+                    !hijackSwitch.isChecked ->
+                        "劫持已关：不接管手机 CarLife 码流，也不自动拉起。"
+                    SourceRouter.isActive -> "已生效：当前画面来自手机原生 CarLife（触控经 CarLife 通道回传）。"
+                    available.isNotEmpty() ->
+                        "默认开：接管手机原生 CarLife 码流直推车机；点下方按钮拉起画面源。"
+                    else -> "已开启。请在手机上手动打开车联的无线连接，端口一开即自动接管。"
+                }
+        }
+        refreshDetected()
+
+        hijackSwitch.setOnCheckedChangeListener { _, checked ->
+            CarLifeHijack.setEnabled(ctx, checked)
+            CarLinkCoordinator.setAutoLaunchEnabled(ctx, checked)
+            refreshDetected()
+            snack(if (checked) "车联画面源已开启（下次连接起效）" else "车联画面源已关闭")
+        }
+
+        launchButton.setOnClickListener {
+            val source = CarLinkCoordinator.detection?.recommended
+            if (source == null) {
+                snack("未识别到可拉起的车联方式，请在手机上手动打开")
+                return@setOnClickListener
+            }
+            CarLinkCoordinator.launchManually(ctx, source) { line -> runOnUiThread { log(line) } }
+            snack("已尝试拉起 ${source.label}，请确认手机上是否弹出车联页面")
+        }
+    }
+
     private fun bindDisplayCard() {
         val ctx = this
 
-        // 本地 CarLife 劫持开关：接管手机原生 CarLife 码流（默认开；失败自动回退隐形屏）
-        val hijackSwitch = findViewById<SwitchCompat>(R.id.switchCarLifeHijack)
-        val hijackNote = findViewById<TextView>(R.id.carLifeHijackNote)
-        hijackSwitch.isChecked = CarLifeHijack.isEnabled(ctx)
-
-        fun refreshHijackNote() {
-            val running = SourceRouter.isActive
-            hijackNote.text =
-                when {
-                    !hijackSwitch.isChecked ->
-                        "开启后每次连接都会优先尝试：需先在荣耀车联里进入「无线 WLAN 连接」并停在" +
-                            "「正在连接」；1.5 秒内接管不到会自动回退隐形屏。"
-                    running -> "已生效：当前画面来自手机原生 CarLife（触控经 CarLife 通道回传）。"
-                    else -> "已开启。请在手机上手动打开 CarLife+ 并点「无线连接」，端口一开即自动接管。"
-                }
-        }
-        refreshHijackNote()
-        hijackSwitch.setOnCheckedChangeListener { _, checked ->
-            CarLifeHijack.setEnabled(ctx, checked)
-            refreshHijackNote()
-            snack(
-                if (checked) "本地 CarLife 劫持已开启（下次连接起效）" else "本地 CarLife 劫持已关闭",
-            )
-        }
+        // 本地 CarLife 劫持开关已移到首页「车联画面源」卡片（见 bindCarLinkCard）。
 
         // 「使用车机 GPS」（默认开）：只控制要不要把车机 0xFFFB 定位转成 CarLife 0x18010。
         // 关掉即回到「完全用手机定位」，随时可来回切（下一条定位就按新值走）。

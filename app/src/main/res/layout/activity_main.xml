@@ -324,6 +324,74 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
+            <!-- ==================== 车联画面源（识别 + 拉起 + 劫持开关） ====================
+                 2026-12-22：把设置页里的「本地 CarLife 劫持」开关拉出来，与车联入口
+                 拉起合并成一张首页卡。拉起是画面源（让手机车联引擎 listen 7240），
+                 与车机连接方式无关，所以默认开、放首页一眼可见。 -->
+            <LinearLayout
+                android:id="@+id/carLinkCard"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:background="@drawable/bg_card"
+                android:orientation="vertical"
+                android:paddingStart="16dp"
+                android:paddingEnd="16dp"
+                android:paddingBottom="14dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal"
+                    android:paddingTop="14dp"
+                    android:gravity="center_vertical">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:letterSpacing="0.06"
+                        android:text="车联画面源"
+                        android:textColor="#8FA09F"
+                        android:textSize="12.5sp"
+                        android:textStyle="bold" />
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        xmlns:app="http://schemas.android.com/apk/res-auto"
+                        android:id="@+id/switchCarLifeHijack"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track" />
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/carLinkDetected"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="识别中…"
+                    android:textColor="@color/m3_on_var"
+                    android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/carLinkLaunchNote"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="接管手机原生 CarLife 的码流直推车机（不改分辨率压缩）。"
+                    android:textColor="#7C8B8B"
+                    android:textSize="11.5sp" />
+
+                <Button
+                    android:id="@+id/btnCarLinkLaunch"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:text="拉起车联画面源"
+                    android:textAllCaps="false" />
+            </LinearLayout>
+
             <!-- ==================== 连接准备 ==================== -->
             <LinearLayout
                 android:layout_width="match_parent"
