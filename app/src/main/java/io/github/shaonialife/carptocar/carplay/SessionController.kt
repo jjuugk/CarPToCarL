@@ -3626,6 +3626,26 @@ object SessionController {
         BtSessionGate.clearRemoteDisconnectGrace()
         // 后台发布：start() 首次要读真实蓝牙 MAC（可能走 shell），不能在主线程做
         Bg.run("ctrl-publish") { ctrlAdvertiser?.start() }
+        // 热点凭据预热（2026-12-22，见 docs/current/wifi-hotspot-prewarm-plan.md）：
+        // 用上次成功建链的记忆，**只登记 WiFi 建议**（幂等/不弹框/不碰当前网络），
+        // 让系统在蓝牙握手期间就把手机关联到车机热点。等真凭据（0x5703/0x4301）到达时，
+        // autoJoinCarWifi 的 adoptIfAlreadyConnected 就能秒级复用，省掉 15s+20s 阶梯等待。
+        // 不发 requestNetwork：凭据未确认前它可能连错热点/弹框/release 当前网络。
+        Bg.run("wifi-prewarm") {
+            if (!sessionWanted || connectCancelled) return@run
+            val cached = NetworkMemory.pick(context)
+            if (cached == null) {
+                appendLog("WIFI 预热：无历史凭据，跳过（本轮等真凭据）")
+                return@run
+            }
+            val ep = cached.endpoint
+            if (!NetworkMemory.isCacheable(ep)) return@run
+            val ok = wifiConnector?.registerSuggestion(ep.ssid, ep.passphrase, ep.securityType) == true
+            appendLog(
+                "WIFI 预热：登记 \"${ep.ssid}\" 的建议（${NetworkMemory.describeAge(cached.savedAtMillis)}成功过）" +
+                    " → ${if (ok) "已登记，等系统后台关联" else "登记失败，沿用原流程"}",
+            )
+        }
         // 真车路径：手机主动连车机（SDP …caff 配件服务）
         // 测试台路径：监听手机侧 iPhone UUID，等 DiPlay/xcertplay 回连
         bluetoothClient?.start()
@@ -3976,6 +3996,17 @@ object SessionController {
         // 重注册，把组播落到车机所在网络（真车实测必需）。
         ctrlAdvertiser?.ensureForNetwork(wifi.ssid)
         appendLog("CTRL: 广播已在启动连接时发布，此处对齐到热点 ${wifi.ssid}")
+        // 预热命中校验（2026-12-22）：只比对 SSID，不拿缓存冒充本轮凭据——
+        // 缓存只用于提前登记建议，真正入网永远用 0x5703/0x4301 下发的真凭据。
+        appContext?.let { NetworkMemory.pick(it) }?.let { cached ->
+            if (cached.endpoint.ssid == wifi.ssid) {
+                appendLog("WIFI 预热命中：${wifi.ssid} 的建议已提前登记（本轮可走复用快路）")
+            } else {
+                appendLog(
+                    "WIFI 预热未命中：缓存 ${cached.endpoint.ssid} ≠ 本轮 ${wifi.ssid}——以真凭据为准",
+                )
+            }
+        }
         // 绑定与切换统一走自动加入流程：bindCurrentWifi 是「任意 WiFi 即成功」的盲绑，
         // 手机连着公司 WiFi 时会误判已在车机热点（ctrl 广播落在错误网络 → 双方互等死锁），
         // 必须先核对真实 SSID 再决定绑定或切换
