@@ -219,7 +219,7 @@ AA / Windows DHU 文字异常：先区分仪表缺字、媒体乱码与实际停
 ```
 
 - `pre-commit` 自动跑 Spotless/ktlint + `lintDebug`；**别随手 `spotlessApply`**（HEAD 本身不满足当前 ktlint，会重排 50+ 文件）。
-- 版本号唯一来源：`app/build.gradle.kts` 顶部 `appVersionName`；**禁止连续两个 4**（`1.2.44` 构建立刻失败）。
+- 版本号唯一来源：`app/build.gradle.kts` 顶部 `appVersionName`；**禁止出现数字 4**（`1.3.24` 构建立刻失败，跳过发 `1.3.25`）。
 - 发版同步四处：README 下载行 / 固定包文件名与链接 / 签名覆盖版本 → 根 [`CHANGELOG.md`](../../CHANGELOG.md) 新条目 → `app/build.gradle.kts` 的 `appVersionName` →（`bieke` 另有后缀规则）。固定 tag 直链，**不用 `releases/latest`**；版本流水只写 `CHANGELOG.md`，不再回填 README。
 - 协作约定：**改完只本地提交**；用户说「推送/发版」才推、才建 Release；只动指定分支，未说「合并」不并到 `bieke`。PR 常为 draft 且无 CI，合并后必须本地重编译再发版。
 

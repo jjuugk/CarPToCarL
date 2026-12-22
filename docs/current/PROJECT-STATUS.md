@@ -135,7 +135,7 @@ Android 手机连 CarPlay 车机没有官方路径——车机只认 iPhone。�
 ### 4.3 发版规则（写死在构建脚本里）
 
 - 版本号唯一来源：`app/build.gradle.kts` 顶部 `appVersionName`；`versionCode` 由它推导（`major*10000 + minor*100 + patch`）。
-- **禁止连续两个 4**：`1.2.44` 会命中 `require`，构建立刻失败（去点后找 `44` 子串）。
+- **禁止出现数字 4**：`1.3.24` 会命中 `require`，构建立刻失败（去点后找 `4` 字符，跳过发 `1.3.25`）。
 - tag 与 Release 按 `v1.2.70` 固定直链，**刻意不用 `releases/latest`**（`-switchpool` 分支包会抢指针）。
 - ⚠️ **现状缺口**：本地 tag 只到 `v1.2.65`，`v1.2.66`～`v1.2.70` 未在本地打 tag（远端 Release 存在）。建议发版脚本补一条 `git tag` + 推送。
 

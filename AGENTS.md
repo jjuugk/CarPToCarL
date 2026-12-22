@@ -10,7 +10,7 @@
 
 - **JDK 17**：Gradle 必须运行在 JDK 17（`gradle.properties` 已固定），不要升级到 JDK 21/25。
 - **定向格式化**：`HEAD` 存量文件不满足全局 ktlint，**只保持改动文件整洁，不要运行全局 `./gradlew spotlessApply`**（会重排 50+ 无关文件）。
-- **版本号唯一来源**：`app/build.gradle.kts` 顶部的 `appVersionName`；版本号**禁止连续两个 `4`**（如 `1.2.44`，构建脚本会直接拦截）。
+- **版本号唯一来源**：`app/build.gradle.kts` 顶部的 `appVersionName`；版本号**禁止出现数字 `4`**（如 `1.3.24` 跳过发 `1.3.25`，构建脚本会直接拦截）。
 - **合规守卫**：提交前运行 `bash scripts/check-no-vendor-artifacts.sh`；仓库不得包含反编译产物、厂商 SDK、抓包二进制、私钥或真实车机/手机名（统一使用脱敏占位符）。
 - **Lint 基线对比**：若上游基线已存在 `lintDebug` 报错，验证时对比基线确保**零新增（`new=0`）**，不要顺手改动无关文件。
 
