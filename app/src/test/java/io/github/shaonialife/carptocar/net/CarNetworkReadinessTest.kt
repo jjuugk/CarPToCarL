@@ -23,6 +23,8 @@ class CarNetworkReadinessTest {
         hasBound: Boolean = false,
         hasAddress: Boolean = false,
         associatedReady: Boolean = false,
+        expectedGateway: String? = null,
+        unnamedWifiIps: List<String> = emptyList(),
     ) = CarNetworkSnapshot(
         expectedSsid = expected,
         boundSsid = bound,
@@ -30,6 +32,8 @@ class CarNetworkReadinessTest {
         hasBoundNetwork = hasBound,
         hasAddress = hasAddress,
         associatedReady = associatedReady,
+        expectedGateway = expectedGateway,
+        unnamedWifiIps = unnamedWifiIps,
     )
 
     @Test
@@ -105,6 +109,60 @@ class CarNetworkReadinessTest {
             )
         assertEquals(CarNetworkReadiness.State.READY, subject.state)
         assertTrue(subject.detail.contains("无法核对"))
+    }
+
+    @Test
+    fun unnamedWifiMatchingCarGatewayIsAdoptedNotAbsent() {
+        // 2026-12-22 荣耀 Magic7 Pro：SSID 读不到，但手机实际挂在车机热点 192.168.137.210 上。
+        // 旧逻辑判 ABSENT → 重新发 specifier → release 掉已关联热点 → 一直卡在等待入网。
+        val subject =
+            CarNetworkReadiness.inspect(
+                snapshot(
+                    expectedGateway = "192.168.137.1",
+                    unnamedWifiIps = listOf("192.168.1.185", "192.168.137.210"),
+                ),
+            )
+        assertEquals(CarNetworkReadiness.State.ADOPT_BY_SUBNET, subject.state)
+        assertTrue(subject.detail.contains("192.168.137.210"))
+        assertTrue(subject.detail.contains("绑定即可用"))
+        assertFalse(subject.ready)
+    }
+
+    @Test
+    fun gatewayMismatchIsStillAbsent() {
+        // 只有家里 WiFi 192.168.1.x，与本轮车机网关 192.168.137.1 不同段 → 不能认领
+        val subject =
+            CarNetworkReadiness.inspect(
+                snapshot(
+                    expectedGateway = "192.168.137.1",
+                    unnamedWifiIps = listOf("192.168.1.185"),
+                ),
+            )
+        assertEquals(CarNetworkReadiness.State.ABSENT, subject.state)
+    }
+
+    @Test
+    fun noGatewayEvidenceNeverGuesses() {
+        // 本轮没下发网关：读不到 SSID 就是没证据，不猜、不认领
+        val subject =
+            CarNetworkReadiness.inspect(
+                snapshot(unnamedWifiIps = listOf("192.168.137.210")),
+            )
+        assertEquals(CarNetworkReadiness.State.ABSENT, subject.state)
+    }
+
+    @Test
+    fun readableOtherSsidStillWinsOverGatewayMatch() {
+        // 能读到 SSID 且不是目标：明确是别的网络，别被同段兜底覆盖
+        val subject =
+            CarNetworkReadiness.inspect(
+                snapshot(
+                    associated = "HomeWiFi",
+                    expectedGateway = "192.168.137.1",
+                    unnamedWifiIps = listOf("192.168.137.210"),
+                ),
+            )
+        assertEquals(CarNetworkReadiness.State.WRONG_NETWORK, subject.state)
     }
 
     @Test

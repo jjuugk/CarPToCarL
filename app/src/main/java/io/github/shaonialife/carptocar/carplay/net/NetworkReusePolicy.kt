@@ -14,6 +14,7 @@ package io.github.shaonialife.carptocar.carplay.net
  *  - 「网络在但没就绪」→ [Decision.WaitForAddress]，等地址，**绝不重新发 specifier**
  *    （`joinCarPlayNetwork` 第一行是 `release()`，会把正在建立的网络拆掉）；
  *  - 「已关联未绑定」→ [Decision.AdoptNow]，零交互绑一下；
+ *  - 「按网关网段认领」→ 同样 [Decision.AdoptNow]（只是证据不同，日志会说清）；
  *  - 「真的掉了」/「不是这条」→ [Decision.Rejoin]，才走完整入网。
  */
 object NetworkReusePolicy {
@@ -49,7 +50,9 @@ object NetworkReusePolicy {
     fun decide(observation: CarNetworkReadiness.Observation): Decision =
         when (observation.state) {
             CarNetworkReadiness.State.READY -> Decision.Reuse(observation.detail)
-            CarNetworkReadiness.State.ADOPT -> Decision.AdoptNow(observation.detail)
+            CarNetworkReadiness.State.ADOPT,
+            CarNetworkReadiness.State.ADOPT_BY_SUBNET,
+            -> Decision.AdoptNow(observation.detail)
             CarNetworkReadiness.State.NOT_READY ->
                 Decision.WaitForAddress(observation.detail, WAIT_FOR_ADDRESS_MILLIS)
             CarNetworkReadiness.State.WRONG_NETWORK -> Decision.Rejoin(observation.detail)

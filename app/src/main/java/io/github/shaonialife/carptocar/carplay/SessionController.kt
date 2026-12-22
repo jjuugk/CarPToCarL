@@ -2644,6 +2644,16 @@ object SessionController {
     @Volatile
     private var lastGoodEndpoint: Iap2SenderSession.CarPlayEndpoint? = null
 
+    /**
+     * 本轮 0x4301 下发的车机地址（热点网关就是车机，如 192.168.137.1）。
+     *
+     * 专供 SSID 读不到时的入网复用兜底：读不到 SSID 就判 ABSENT、重新发 specifier
+     * 会把系统已经关联好的热点 release 掉（2026-12-22 荣耀 Magic7 Pro 一直卡在等待入网）。
+     * 只用本轮真凭据下发的地址，不拿缓存冒充；新轮次在 [onCarPlayEndpoint] 里覆盖。
+     */
+    @Volatile
+    private var currentCarGateway: String? = null
+
     private data class NetworkSessionTarget(
         val endpoint: Iap2SenderSession.CarPlayEndpoint,
         val onCurrentWifi: Boolean,
@@ -3996,16 +4006,30 @@ object SessionController {
         // 重注册，把组播落到车机所在网络（真车实测必需）。
         ctrlAdvertiser?.ensureForNetwork(wifi.ssid)
         appendLog("CTRL: 广播已在启动连接时发布，此处对齐到热点 ${wifi.ssid}")
-        // 预热命中校验（2026-12-22）：只比对 SSID，不拿缓存冒充本轮凭据——
-        // 缓存只用于提前登记建议，真正入网永远用 0x5703/0x4301 下发的真凭据。
+        // 预热命中校验（2026-12-22）：不能只比缓存 SSID 字符串就宣称"可走复用快路"——
+        // 荣耀 Magic7 Pro 上读不到 SSID，字符串对上了复用判定仍会误判 ABSENT，
+        // 预热登记的建议反而被下一轮 release 拆掉。这里查真实网络状态（含按网关网段认领），
+        // 只有确实可复用才记"命中"，否则如实说明还要走判定。
         appContext?.let { NetworkMemory.pick(it) }?.let { cached ->
-            if (cached.endpoint.ssid == wifi.ssid) {
-                appendLog("WIFI 预热命中：${wifi.ssid} 的建议已提前登记（本轮可走复用快路）")
-            } else {
-                appendLog(
-                    "WIFI 预热未命中：缓存 ${cached.endpoint.ssid} ≠ 本轮 ${wifi.ssid}——以真凭据为准",
-                )
-            }
+            val ssidMatched = cached.endpoint.ssid == wifi.ssid
+            val reusable =
+                wifiConnector?.let { connector ->
+                    val observation =
+                        CarNetworkReadiness.inspect(
+                            connector.networkSnapshot(wifi.ssid, currentCarGateway),
+                        )
+                    NetworkReusePolicy.decide(observation) !is NetworkReusePolicy.Decision.Rejoin
+                } == true
+            appendLog(
+                when {
+                    !ssidMatched ->
+                        "WIFI 预热未命中：缓存 ${cached.endpoint.ssid} ≠ 本轮 ${wifi.ssid}——以真凭据为准"
+                    reusable ->
+                        "WIFI 预热命中：${wifi.ssid} 已真实可复用（含按网关网段认领），本轮可走复用快路"
+                    else ->
+                        "WIFI 预热建议已登记但网络尚未就绪——本轮仍按真实网络判定入网"
+                },
+            )
         }
         // 绑定与切换统一走自动加入流程：bindCurrentWifi 是「任意 WiFi 即成功」的盲绑，
         // 手机连着公司 WiFi 时会误判已在车机热点（ctrl 广播落在错误网络 → 双方互等死锁），
@@ -4174,8 +4198,10 @@ object SessionController {
         expectedSsid: String,
         where: String,
         waitForAddress: Boolean = true,
+        expectedGateway: String? = null,
     ): android.net.Network? {
-        val observation = CarNetworkReadiness.inspect(connector.networkSnapshot(expectedSsid))
+        val observation =
+            CarNetworkReadiness.inspect(connector.networkSnapshot(expectedSsid, expectedGateway))
         val decision = NetworkReusePolicy.decide(observation)
         if (NetworkReusePolicy.shouldLog(decision)) {
             appendLog("WIFI[$where] " + NetworkReusePolicy.describe(decision))
@@ -4183,7 +4209,13 @@ object SessionController {
         return when (decision) {
             is NetworkReusePolicy.Decision.Reuse -> connector.currentUsableNetwork()
             is NetworkReusePolicy.Decision.AdoptNow -> {
-                val bound = connector.adoptAssociated(expectedSsid)
+                // 两种证据都只差一次 bind：SSID 能读到走精确认领，读不到走本轮网关同 /24 认领。
+                val bound =
+                    if (observation.state == CarNetworkReadiness.State.ADOPT_BY_SUBNET) {
+                        connector.adoptByGateway(observation.snapshot.expectedGateway)
+                    } else {
+                        connector.adoptAssociated(expectedSsid)
+                    }
                 if (bound != null) {
                     boundCarSsid = expectedSsid
                     appendLog("WIFI[$where] 只补了一次绑定就可用（零交互）——没有重新入网")
@@ -4234,7 +4266,7 @@ object SessionController {
         // 复用判定（不再只看 `boundCarSsid` 这本账，见 tryReuseCarNetwork）：
         // 「已绑定且就绪」「已关联只差绑定」都算复用成功；「关联了但没地址」会先等一小会儿；
         // 只有「真的掉了」或「绑着的不是这条」才往下走完整入网。
-        tryReuseCarNetwork(connector, wifi.ssid, "入网前")?.let { reused ->
+        tryReuseCarNetwork(connector, wifi.ssid, "入网前", expectedGateway = currentCarGateway)?.let { reused ->
             appendLog("WIFI: 应用专属网络已在位——跳过重复加入（只复用网络，认证照常重做）")
             return WifiCarPlayConnector.JoinResult.Joined(reused)
         }
@@ -4785,7 +4817,7 @@ object SessionController {
             // 「没绑上」有三种完全不同的现场，以前它们都只写一句「手机没挂在任何 WiFi 上」，
             // 事后根本分不清是热点关了、还是网在但 DHCP 没走完（后者再等两秒就好），
             // 还是系统挂在别的网络上。这里让状态自己说话（[CarNetworkReadiness]）。
-            val observation = CarNetworkReadiness.inspect(connector.networkSnapshot(ssid))
+            val observation = CarNetworkReadiness.inspect(connector.networkSnapshot(ssid, currentCarGateway))
             appendLog(
                 "PROBE #$attempt: 绑定当前 WiFi 失败——${CarNetworkReadiness.summarize(observation)}" +
                     "；跳过本轮探测（蓝牙保活不受影响）",
@@ -7112,7 +7144,12 @@ object SessionController {
         // 记下这一轮的完整端点：进程被系统冻结后车机不会再补发 0x4301，
         // 解冻恢复只能靠这份快照重走交接（见 onProcessResumed）。
         // onCurrentWifi 的端点不能存：里面的 ssid 是标签，解冻后拿去入网必然失败。
-        if (!onCurrentWifi) lastGoodEndpoint = endpoint
+        if (!onCurrentWifi) {
+            lastGoodEndpoint = endpoint
+            // 本轮网关证据：只取 0x4301/缓存里真的下发的 IPv4，不猜
+            currentCarGateway =
+                endpoint.ipAddresses.firstOrNull { EndpointHosts.isIpv4(it) && !EndpointHosts.isPlaceholder(it) }
+        }
         // 认证归属：先按端点算一次（配对前就失败的轮次——没入网、端口没开——也要能计数，
         // 否则「连不上两次」这类最常见的失败根本进不了认证重做的判据）。
         // 口径与配对阶段一致（[PairingMemory.receiverKey]），那边拿到 mDNS 的 pk 后会覆盖。
@@ -8942,7 +8979,15 @@ object SessionController {
         wifiConnector?.let { connector ->
             // 这里跑在 BT 回调线程上：不许阻塞等地址（waitForAddress = false），
             // 只做「已就绪 / 已关联」两种零等待复用。
-            if (tryReuseCarNetwork(connector, endpoint.ssid, source, waitForAddress = false) != null) {
+            if (
+                tryReuseCarNetwork(
+                    connector,
+                    endpoint.ssid,
+                    source,
+                    waitForAddress = false,
+                    expectedGateway = currentCarGateway,
+                ) != null
+            ) {
                 appendLog(">>> [$source] 复用就绪的车机热点 ${endpoint.ssid}（认证照常重做）")
                 continueWithNetwork(true)
                 return

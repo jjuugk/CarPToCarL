@@ -27,6 +27,8 @@ class NetworkReusePolicyTest {
         hasBound: Boolean = false,
         hasAddress: Boolean = false,
         associatedReady: Boolean = false,
+        expectedGateway: String? = null,
+        unnamedWifiIps: List<String> = emptyList(),
     ): Decision =
         NetworkReusePolicy.decide(
             CarNetworkReadiness.inspect(
@@ -37,6 +39,8 @@ class NetworkReusePolicyTest {
                     hasBoundNetwork = hasBound,
                     hasAddress = hasAddress,
                     associatedReady = associatedReady,
+                    expectedGateway = expectedGateway,
+                    unnamedWifiIps = unnamedWifiIps,
                 ),
             ),
         )
@@ -53,6 +57,18 @@ class NetworkReusePolicyTest {
         val subject = decide(associated = "BUICK_3767", associatedReady = true)
         assertTrue(subject is Decision.AdoptNow)
         assertTrue(NetworkReusePolicy.shouldLog(subject))
+    }
+
+    @Test
+    fun subnetAdoptNeverRejoins() {
+        // 读不到 SSID 但同 /24：必须只补一次绑定，绝不能走重新入网（release 会拆掉已连热点）
+        val subject =
+            decide(
+                expectedGateway = "192.168.137.1",
+                unnamedWifiIps = listOf("192.168.137.210"),
+            )
+        assertTrue(subject is Decision.AdoptNow)
+        assertTrue(NetworkReusePolicy.describe(subject).contains("不重新入网"))
     }
 
     @Test
@@ -94,6 +110,6 @@ class NetworkReusePolicyTest {
     @Test
     fun everyStateHasADecision() {
         // 枚举扩了而 decide 忘了补分支时，when 是穷尽的 → 编译期就会失败；这里再钉住数量
-        assertEquals(5, State.values().size)
+        assertEquals(6, State.values().size)
     }
 }

@@ -33,6 +33,16 @@ data class CarNetworkSnapshot(
     val localIpv4: String? = null,
     val gateway: String? = null,
     val interfaceName: String? = null,
+    /**
+     * 本轮 0x4301 下发的车机地址（热点网关就是车机，如 192.168.137.1）。
+     * 只在 SSID 读不到时兜底用，null = 本轮没有网关证据，不猜。
+     */
+    val expectedGateway: String? = null,
+    /**
+     * 系统里「SSID 读不到」的 WiFi 网络各自的 IPv4。
+     * 与 [expectedGateway] 同 /24 时即可认领车机热点（见 [CarNetworkSubnet]）。
+     */
+    val unnamedWifiIps: List<String> = emptyList(),
 ) {
     /** 有没有「某条 WiFi 网络」存在（不管就绪与否）。 */
     val networkPresent: Boolean get() = hasBoundNetwork || associatedSsid != null
@@ -54,6 +64,12 @@ object CarNetworkReadiness {
 
         /** 系统已关联在目标热点上，进程还没绑过去——只差一次 bind，零交互。 */
         ADOPT("已关联未绑定（差一次绑定）"),
+
+        /**
+         * 读不到 SSID，但有 IPv4 与本轮网关同 /24：按网段认领车机热点，只差一次 bind。
+         * 与 [ADOPT] 动作相同，单列状态是为了让日志说清「凭什么认的」。
+         */
+        ADOPT_BY_SUBNET("按网关网段认领（差一次绑定）"),
 
         /** 网络在（绑着或关联着），但拿不到地址：DHCP 没走完 / 只有链路本地。 */
         NOT_READY("网络在但没就绪（没有地址）"),
@@ -129,6 +145,23 @@ object CarNetworkReadiness {
                 "系统连在 \"$associated\" 上，不是目标${if (expected == null) "" else " \"$expected\""}",
                 snapshot,
             )
+        }
+        // SSID 读不到的兜底：本轮 0x4301 下发了网关，系统里有一条 WiFi 与它同 /24。
+        // 车机热点网关就是车机自己，手机侧地址必然同段；这条证据比「读不到 SSID 就当
+        // 没连」可靠得多，且能挡住「连着热点却反复 release 重入网」的循环。
+        // 必须在 ABSENT 之前判——这正是 Magic7 Pro 一直卡在等待入网的原因。
+        val gateway = snapshot.expectedGateway
+        if (gateway != null) {
+            val matchedIp =
+                snapshot.unnamedWifiIps.firstOrNull { CarNetworkSubnet.sameSubnet(it, gateway) }
+            if (matchedIp != null) {
+                return Observation(
+                    State.ADOPT_BY_SUBNET,
+                    "读不到 SSID，但系统 WiFi $matchedIp 与本轮车机网关 $gateway 同 /24" +
+                        "——确认是车机热点，绑定即可用，不必重新入网",
+                    snapshot,
+                )
+            }
         }
         return Observation(
             State.ABSENT,

@@ -747,6 +747,41 @@ class WifiCarPlayConnector(
         }
     }
 
+    /**
+     * SSID 读不到时，按「与本轮网关同 /24」认领系统里那条车机热点并绑定。
+     *
+     * 与 [adoptAssociated] 同级：不发请求、不弹框、不 release 任何网络，只做
+     * `bindProcessToNetwork`。网关来自本轮 0x4301（车机热点网关就是车机），
+     * 同段证据见 [CarNetworkSubnet]；读不到或同段的多于一条时一律不猜（返回 null）。
+     */
+    fun adoptByGateway(gateway: String?): Network? {
+        if (gateway == null) return null
+        val candidates =
+            runCatching {
+                connectivityManager.allNetworks.filter { network ->
+                    val caps = connectivityManager.getNetworkCapabilities(network) ?: return@filter false
+                    if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@filter false
+                    val ip =
+                        connectivityManager
+                            .getLinkProperties(network)
+                            ?.linkAddresses
+                            ?.mapNotNull { it.address?.hostAddress }
+                            ?.firstOrNull { it.contains('.') && !it.contains(':') }
+                    CarNetworkSubnet.sameSubnet(ip, gateway) && linkReady(network)
+                }
+            }.getOrDefault(emptyList())
+        // 同段只有一条才认领：两条以上说明证据不足（可能一个家里热点刚好同段），不猜
+        val network = candidates.singleOrNull() ?: return null
+        return try {
+            if (!connectivityManager.bindProcessToNetwork(network)) return null
+            boundNetwork.set(network)
+            watchLoss(null, network)
+            network
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** 这条网络是否已经拿到地址（说明关联 + 地址分配走完了，可以建 socket）。 */
     private fun linkReady(network: Network): Boolean =
         try {
@@ -980,7 +1015,10 @@ class WifiCarPlayConnector(
      *
      * @param expectedSsid 目标热点名；null = 不按 SSID 判断（读不到 SSID 的探测路径）
      */
-    fun networkSnapshot(expectedSsid: String?): CarNetworkSnapshot {
+    fun networkSnapshot(
+        expectedSsid: String?,
+        expectedGateway: String? = null,
+    ): CarNetworkSnapshot {
         val bound = boundNetwork.get()
         val boundCaps = bound?.let { runCatching { connectivityManager.getNetworkCapabilities(it) }.getOrNull() }
         val ownsBinding =
@@ -999,6 +1037,28 @@ class WifiCarPlayConnector(
                 else -> currentSystemSsid()
             }
         val link = bound?.let { runCatching { connectivityManager.getLinkProperties(it) }.getOrNull() }
+        // SSID 读不到时的兜底证据：把系统里每条 WiFi 的 IPv4 都采下来，交给纯逻辑
+        // 用「与本轮网关同 /24」认领车机热点。只读，不请求、不 release（见方法注释）。
+        val unnamedWifiIps =
+            if (expectedGateway == null || associated != null) {
+                emptyList()
+            } else {
+                runCatching {
+                    connectivityManager.allNetworks.mapNotNull { network ->
+                        val caps = connectivityManager.getNetworkCapabilities(network) ?: return@mapNotNull null
+                        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return@mapNotNull null
+                        // 能读出目标 SSID 的网络已经走上面的 associated 分支了，这里只收读不到的
+                        val info = caps.transportInfo as? WifiInfo
+                        if (info != null && plainSsid(info.ssid) != null) return@mapNotNull null
+                        connectivityManager
+                            .getLinkProperties(network)
+                            ?.linkAddresses
+                            ?.mapNotNull { it.address?.hostAddress }
+                            ?.firstOrNull { it.contains('.') && !it.contains(':') }
+                            ?.substringBefore('/')
+                    }
+                }.getOrDefault(emptyList()).distinct()
+            }
         return CarNetworkSnapshot(
             expectedSsid = expectedSsid,
             boundSsid = boundSsid,
@@ -1017,6 +1077,8 @@ class WifiCarPlayConnector(
                     ?.mapNotNull { it.gateway?.hostAddress?.substringBefore('%') }
                     ?.firstOrNull { it.contains('.') && !EndpointHosts.isPlaceholder(it) },
             interfaceName = link?.interfaceName,
+            expectedGateway = expectedGateway,
+            unnamedWifiIps = unnamedWifiIps,
         )
     }
 
