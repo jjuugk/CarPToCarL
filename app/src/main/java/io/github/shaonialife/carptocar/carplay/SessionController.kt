@@ -33,6 +33,7 @@ import io.github.shaonialife.carptocar.carplay.airplay.AirPlayTransportOption
 import io.github.shaonialife.carptocar.carplay.airplay.AudioFirstOption
 import io.github.shaonialife.carptocar.carplay.airplay.CarPlayAudioIntent
 import io.github.shaonialife.carptocar.carplay.airplay.CarPlayResourceStreams
+import io.github.shaonialife.carptocar.carplay.airplay.ClusterDisplayNegotiation
 import io.github.shaonialife.carptocar.carplay.airplay.FreshAuthPolicy
 import io.github.shaonialife.carptocar.carplay.airplay.PairVerifyClient
 import io.github.shaonialife.carptocar.carplay.airplay.PairingGate
@@ -7698,6 +7699,20 @@ object SessionController {
                                     carEventTypes.add(type)
                                     lastCarEventAtUptime = android.os.SystemClock.uptimeMillis()
                                 }
+                                // 仪表 type111 协商证据（2026-12-22 借鉴 hypercar）：车机在副屏发
+                                // showUI/stopUI 就证明它认了这块屏并切到（或离开）地图页。
+                                // 只记日志、不改推流——我们是原样镜像，何时显示由车机 HMI 决定。
+                                ClusterDisplayNegotiation.parseSelection(command)?.let { selection ->
+                                    val key = "${selection.command}|${selection.displayUuid}|${selection.mapOptions}"
+                                    if (clusterSelectionLog.add(key)) {
+                                        appendLog(
+                                            "VIDEO[仪表]: 车机 ${selection.command}" +
+                                                " uuid=${selection.displayUuid ?: "-"}" +
+                                                " 内容=${selection.mapPath ?: "非地图页"}" +
+                                                (selection.mapOptions?.let { " 地图选项=0x${it.toString(16)}" } ?: ""),
+                                        )
+                                    }
+                                }
                                 when (command["type"]) {
                                     "hidSendReport" -> {
                                         val uuid = command["uuid"]?.toString()
@@ -8130,6 +8145,7 @@ object SessionController {
                             // 新一轮 /info：HID 计数与「首次来自 uuid」标记都属于上一轮，清零
                             hidReportCounts.clear()
                             hidReportFirstLogged.clear()
+                            clusterSelectionLog.clear()
                             hidDeclaredUuids = setup.hidDeviceUuids
                             hidHasMediaKeyDevice = setup.hasMediaKeyHid
                             val screen = if (screenAcquired) client.runScreenStream(sessionKey, setup.displayUuid) else null
@@ -9042,6 +9058,12 @@ object SessionController {
 
     /** 已打过「首次来自 uuid=X」log 的设备（每种一行，不刷屏）。 */
     private val hidReportFirstLogged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * 仪表 type111 的 showUI/stopUI 选择已记过日志的键（命令+屏+选项），每种一行不刷屏。
+     * 会话重建时清空，见 [hidReportFirstLogged] 旁边的清理点。
+     */
+    private val clusterSelectionLog = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** 本轮 `/info` 声明的 HID 设备 uuid（空 = 车机没声明，触摸/按键都走不了 HID 通路）。 */
     @Volatile
