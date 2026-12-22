@@ -7702,15 +7702,17 @@ object SessionController {
                                 // 仪表 type111 协商证据（2026-12-22 借鉴 hypercar）：车机在副屏发
                                 // showUI/stopUI 就证明它认了这块屏并切到（或离开）地图页。
                                 // 只记日志、不改推流——我们是原样镜像，何时显示由车机 HMI 决定。
-                                ClusterDisplayNegotiation.parseSelection(command)?.let { selection ->
-                                    val key = "${selection.command}|${selection.displayUuid}|${selection.mapOptions}"
-                                    if (clusterSelectionLog.add(key)) {
-                                        appendLog(
-                                            "VIDEO[仪表]: 车机 ${selection.command}" +
-                                                " uuid=${selection.displayUuid ?: "-"}" +
-                                                " 内容=${selection.mapPath ?: "非地图页"}" +
-                                                (selection.mapOptions?.let { " 地图选项=0x${it.toString(16)}" } ?: ""),
-                                        )
+                                if (!DisplayPrefs.CLUSTER_VIDEO_DISABLED) {
+                                    ClusterDisplayNegotiation.parseSelection(command)?.let { selection ->
+                                        val key = "${selection.command}|${selection.displayUuid}|${selection.mapOptions}"
+                                        if (clusterSelectionLog.add(key)) {
+                                            appendLog(
+                                                "VIDEO[仪表]: 车机 ${selection.command}" +
+                                                    " uuid=${selection.displayUuid ?: "-"}" +
+                                                    " 内容=${selection.mapPath ?: "非地图页"}" +
+                                                    (selection.mapOptions?.let { " 地图选项=0x${it.toString(16)}" } ?: ""),
+                                            )
+                                        }
                                     }
                                 }
                                 when (command["type"]) {
@@ -8155,7 +8157,9 @@ object SessionController {
                             val clusterAllowed =
                                 DisplayPrefs.clusterVideoAllowed(clusterUserEnabled, setup.altScreenSupported)
                             appendLog(
-                                if (clusterAllowed) {
+                                if (DisplayPrefs.CLUSTER_VIDEO_DISABLED) {
+                                    "VIDEO[仪表]: 第二屏出画已整体屏蔽（总闸），本轮只投主屏"
+                                } else if (clusterAllowed) {
                                     "VIDEO[仪表]: 第 2 屏已开启（开关开 + 车机声明 altScreen）"
                                 } else if (!clusterUserEnabled) {
                                     "VIDEO[仪表]: 第 2 屏未开启——设置开关关闭（默认关），本轮只投主屏"

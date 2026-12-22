@@ -1566,13 +1566,16 @@
                         app:track="@drawable/sw_track" />
                 </LinearLayout>
 
-                <!-- 投屏到仪表 / 第 2 屏（默认关）：必须车机声明 altScreen 且有第二块屏 -->
+                <!-- 投屏到仪表 / 第 2 屏：2026-12-22 整体屏蔽（DisplayPrefs.CLUSTER_VIDEO_DISABLED）。
+                     恢复时把 visibility 改回 visible，并把总闸常量改回 false。 -->
                 <LinearLayout
+                    android:id="@+id/clusterVideoRow"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
                     android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:orientation="horizontal"
+                    android:visibility="gone">
 
                     <LinearLayout
                         android:layout_width="0dp"

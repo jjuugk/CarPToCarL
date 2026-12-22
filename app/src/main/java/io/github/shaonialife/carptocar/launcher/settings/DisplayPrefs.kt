@@ -48,6 +48,21 @@ object DisplayPrefs {
      */
     const val CLUSTER_VIDEO_DEFAULT = false
 
+    /**
+     * 第二屏（仪表 / CarPlay Alt Screen，type=111）**总闸：整体屏蔽**。
+     *
+     * 2026-12-22 用户决定：先把第二屏出画相关全部屏蔽，设置页开关也一起屏蔽。
+     * 依据：BMW MGU-81 日志证实 type=111 流每次都协商成功、帧也进了接收端前级，
+     * 但车机 HMI 从未发 `showUI`/`stopUI`，画面始终没上交仪表；同时该轮伴随高频
+     * 热点断连，先排除第二屏这条支路的影响。
+     *
+     * - 置 true 时 [clusterVideo] 恒为 false、[setClusterVideo] 不写盘，会话层拿不到
+     *   用户意愿 → 不 SETUP type=111、不建仪表发送端、不推第二屏帧；
+     * - 主屏链路、SETUP 里 `altScreen` 能力声明都不动（已通车型报文逐字节保护）；
+     * - 恢复时改回 false，并把 `view_settings_page.xml` 的 `clusterVideoRow` 改回 visible。
+     */
+    const val CLUSTER_VIDEO_DISABLED = true
+
     /** 连上后主动取一次主音频（实验，**默认关**；不按车机指纹判定，由用户按车型自行开启）。 */
     const val PROACTIVE_AUDIO_DEFAULT = false
 
@@ -275,15 +290,18 @@ object DisplayPrefs {
      *
      * 会话层还必须满足 `setup.altScreenSupported`，两者缺一不可（见 [clusterVideoAllowed]）。
      */
-    fun clusterVideo(context: Context): Boolean =
-        context
+    fun clusterVideo(context: Context): Boolean {
+        if (CLUSTER_VIDEO_DISABLED) return false
+        return context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_CLUSTER_VIDEO, CLUSTER_VIDEO_DEFAULT)
+    }
 
     fun setClusterVideo(
         context: Context,
         enabled: Boolean,
     ) {
+        if (CLUSTER_VIDEO_DISABLED) return
         context
             .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()

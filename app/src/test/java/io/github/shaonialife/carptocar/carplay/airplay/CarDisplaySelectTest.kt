@@ -201,4 +201,12 @@ class CarDisplaySelectTest {
         assertFalse(DisplayPrefs.clusterVideoAllowed(true, false))
         assertTrue(DisplayPrefs.clusterVideoAllowed(true, true))
     }
+
+    @Test
+    fun secondScreenIsShieldedByMasterGate() {
+        // 2026-12-22：第二屏出画与设置页开关一起屏蔽。
+        // 屏蔽走 clusterVideo(context) 恒 false + 布局隐藏；纯逻辑门保持原样，恢复总闸即可复用。
+        assertTrue(DisplayPrefs.CLUSTER_VIDEO_DISABLED)
+        assertTrue(DisplayPrefs.clusterVideoAllowed(true, true))
+    }
 }
