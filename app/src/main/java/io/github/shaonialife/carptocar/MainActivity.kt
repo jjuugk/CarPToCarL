@@ -1896,13 +1896,11 @@ class MainActivity : AppCompatActivity() {
      * 已劫持没连车机 / 正在推流」哪一步。
      */
     private fun updateCarLifeStatus() {
-        // 画面源投屏成功的上升沿：记下时间，供车联系统页「仅重连自动拉起」判据使用
-        // （近 2 分钟成功投过屏才算重连，首次使用不弹系统设置页）。
+        // 画面源已接管：占住本轮拉起机会（有画面就不拉）；断流则清标记，下轮可再拉。
         val flowingNow = SessionController.videoSender?.isVideoFlowing == true
         if (flowingNow && !lastVideoFlowing) {
-            CarLinkCoordinator.noteProjection(applicationContext)
+            CarLinkCoordinator.noteProjection()
         } else if (!flowingNow && lastVideoFlowing) {
-            // 车机侧断流：清掉本轮「已拉起」标记，下一轮重连仍可尝试拉起画面源
             CarLinkCoordinator.onDisconnected()
         }
         lastVideoFlowing = flowingNow
