@@ -192,19 +192,51 @@ object CarLifeNaviGuide {
     /**
      * CarLife `nextTurn` → Apple `RouteGuidanceManeuverType`（iAP2 `0x5202` field 3）。
      *
-     * Apple 侧取值来自 DiPlay 的 `BydManeuverCodes.gaode()` / `BydClusterFrame.from()`。
-     * 挑的是每个类别里的**规范**值：
-     * 左转 1、右转 2、直行 11、掉头 4、缓左 13、缓右 14、环岛进 6、环岛出 7、
-     * 目的地 12、急左 47、急右 48（实测直行=11、左转=1、到达=12）。中国是右行，
-     * `0x5202` 的 drivingSide 实测写 2（不是 0）。
+     * ## 口径：改用 Apple CarPlay 规范枚举（2026-12-22，与 hypercar 对齐）
      *
-     * 无法可靠对应的枚举（CAR_SELF / ENTER_TUNNEL / 未知）返回 0 = NONE：
-     * 车机不会画一个凭空猜的箭头，宁可空白。
+     * 原先用 DiPlay 实测的 `BydManeuverCodes.gaode()` 方言（直行=11、左前/右前=13/14）。
+     * 2026-12-22 用户明确决定**全量切到 Apple `CPManeuverType` 规范口径**，对齐
+     * `fw867/hypercar` 的 `NavigationTurn.wireType`，换取向 BMW ID8.5 / MGU22 等
+     * 按 Apple 规范解码的车机正确出画。规范值：
+     * 左转 1、右转 2、直行/顺行 3、掉头 4、环岛进 6、环岛出 7、
+     * 开始导航 11、目的地 12、靠左 13、靠右 14、急左 47、急右 48、缓左 49、缓右 50。
+     *
+     * **⚠️ 已通车型影响**：DiPlay 直行会从 11 变 3——它此前按 gaode 方言解码，
+     * 切换后需实车复验。旧口径完整保留在 [appleManeuverTypeDiPlay]，一行回退：
+     * 把 [Iap2RouteGuidance] 里的调用点换回该函数即可，其余报文不动。
+     *
+     * 无法可靠对应的枚举（ENTER_TUNNEL / 未知）返回 0 = NONE：
+     * Apple 规范没有隧道转向，猜一个方向不如留空。
      */
     fun appleManeuverType(nextTurn: Int): Int = when (nextTurn) {
         LEFT_TURN -> 1
         RIGHT_TURN -> 2
-        // 直行实测 type=11（DiPlay 映射 gaode 直行码 11）。
+        // Apple CPManeuverType: STRAIGHT/CONTINUE = 3（不是 DiPlay 方言的 11）。
+        STRAIGHT -> 3
+        U_TURN_LEFT -> 4
+        ROUNDABOUT_ENTER -> 6
+        ROUNDABOUT_EXIT -> 7
+        // 开始导航 = 11（hypercar START；DiPlay 方言把这个值当作直行）。
+        CAR_SELF -> 11
+        ARRIVE_WAYPOINT, ARRIVE_DEST, ARRIVE_SERVICE, ARRIVE_TOLL -> 12
+        // 缓左/缓右 = 49/50（Apple 规范），不再是 DiPlay 的 13/14。
+        LEFT_FRONT -> 49
+        RIGHT_FRONT -> 50
+        // 急左/急右 = 47/48，与旧口径一致。
+        LEFT_BACK -> 47
+        RIGHT_BACK -> 48
+        else -> 0
+    }
+
+    /**
+     * 切换前的 DiPlay 方言映射（直行 11、左前/右前 13/14）。
+     *
+     * 仅作回退对照与单测钉子，**不在生产路径调用**。2026-12-22 全量切规范口径后，
+     * 若某台已通 DiPlay 车机出现直行画错，把 [appleManeuverType] 的调用点换回本函数即可。
+     */
+    fun appleManeuverTypeDiPlay(nextTurn: Int): Int = when (nextTurn) {
+        LEFT_TURN -> 1
+        RIGHT_TURN -> 2
         STRAIGHT -> 11
         U_TURN_LEFT -> 4
         ROUNDABOUT_ENTER -> 6

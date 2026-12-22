@@ -82,8 +82,30 @@ object AccessoryDeclaration {
     private val ROUTE_GUIDANCE_RANGE = 0x5200..0x52FF
 
     /**
-     * 组件声明。参数 24 / 30 是「组」，可重复出现；这里只记存在性与组内名字，
-     * 不解析子参数语义（无真机样本，不猜）。
+     * iAP2 `0x00 1E`（十进制 30，Navigation Display Component）里**逐组件**的
+     * 导航文本字节上限与描述容量。字段号对齐 Apple CarPlay 规范 / hypercar 的
+     * `Iap2Messages.GuidanceTextLimits`：
+     * - 2 = 当前道路（0x5201 field 0x03）字节上限
+     * - 4 = 转向后道路（0x5202 field 0x04）字节上限
+     * - 5 = 转向文案（0x5202 field 0x02）字节上限
+     * - 6 = 路口描述槽位数（maneuverCapacity）；0 = 车机不收描述
+     * - 8 = 车道引导组容量（laneGuidanceCapacity）；0 = 车机不收车道
+     *
+     * null = 车机未声明该项 → 沿用旧行为（不猜容量）。
+     */
+    data class GuidanceLimits(
+        val currentRoad: Int? = null,
+        val nextRoad: Int? = null,
+        val instruction: Int? = null,
+        val maneuverCapacity: Int? = null,
+        val laneGuidanceCapacity: Int? = null,
+    )
+
+    /**
+     * 组件声明。参数 24 / 30 是「组」，可重复出现。
+     *
+     * 参数 30 除了组内名字，还带逐组件的 [GuidanceLimits]——2026-12-22 借鉴
+     * hypercar 加入，用于按车机声明裁剪导航文本；未声明时一律 null，保持旧行为。
      */
     data class Components(
         val currentLanguage: String? = null,
@@ -92,10 +114,11 @@ object AccessoryDeclaration {
         val wirelessCarPlayNames: List<String> = emptyList(),
         val navigationDisplayDeclared: Boolean = false,
         val navigationDisplayNames: List<String> = emptyList(),
+        val guidanceLimits: Map<Int, GuidanceLimits> = emptyMap(),
     ) {
         val isEmpty: Boolean
             get() = currentLanguage == null && supportedLanguages.isEmpty() &&
-                !wirelessCarPlayDeclared && !navigationDisplayDeclared
+                !wirelessCarPlayDeclared && !navigationDisplayDeclared && guidanceLimits.isEmpty()
     }
 
     data class Snapshot(
@@ -236,7 +259,45 @@ object AccessoryDeclaration {
             wirelessCarPlayNames = groupNames(PARAM_WIRELESS_CARPLAY_COMPONENT),
             navigationDisplayDeclared = navigation.isNotEmpty(),
             navigationDisplayNames = groupNames(PARAM_NAVIGATION_DISPLAY_COMPONENT),
+            guidanceLimits = parseGuidanceLimits(navigation),
         )
+    }
+
+    /**
+     * 从参数 30 的组里解析逐组件导航文本上限。
+     *
+     * 严格校验：组内 TLV 必须完整覆盖（字节和 == 组体大小），组件 ID 必须是唯一 u16，
+     * 否则整组丢弃——与 hypercar 的 `guidanceTextLimits()` 同纪律。缺字段的项写 null，
+     * 调用方按「沿用旧行为」处理，绝不猜一个默认容量。
+     */
+    private fun parseGuidanceLimits(groups: List<Iap2Csm.Param>): Map<Int, GuidanceLimits> {
+        val out = HashMap<Int, GuidanceLimits>()
+        for (group in groups) {
+            val fields = runCatching { Iap2Csm.parseParams(group.value) }.getOrDefault(emptyList())
+            if (fields.sumOf { it.value.size + 4 } != group.value.size) continue
+            val idBytes =
+                fields.firstOrNull { it.id == 0 }?.value
+                    ?.takeIf { it.size == 2 }
+                    ?: continue
+            val id = ((idBytes[0].toInt() and 0xFF) shl 8) or (idBytes[1].toInt() and 0xFF)
+            fun limit(field: Int): Int? =
+                fields.firstOrNull { it.id == field }?.value?.takeIf { it.size == 2 }
+                    ?.let { ((it[0].toInt() and 0xFF) shl 8) or (it[1].toInt() and 0xFF) }
+            // 同一组件重复声明 → 整项丢弃（无法判断哪个是真的）。
+            if (id in out) {
+                out.remove(id)
+                continue
+            }
+            out[id] =
+                GuidanceLimits(
+                    currentRoad = limit(2),
+                    nextRoad = limit(4),
+                    instruction = limit(5),
+                    maneuverCapacity = limit(6),
+                    laneGuidanceCapacity = limit(8),
+                )
+        }
+        return out
     }
 
     /**

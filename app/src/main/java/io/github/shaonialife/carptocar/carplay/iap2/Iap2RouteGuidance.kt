@@ -32,7 +32,10 @@ import java.util.EnumMap
  * ```
  *
  * 实测关键证据：
- * - 直行的 0x5202 `[3] u8=11`，DiPlay 映射为 gaode 直行码 11；
+ * - 0x5202 `[3]` 转向类型：**2026-12-22 起全量切 Apple `CPManeuverType` 规范口径**
+ *   （直行=3、左转=1、缓左/右=49/50、急左/右=47/48），对齐 hypercar 的
+ *   `NavigationTurn.wireType`；切换前的 DiPlay gaode 方言（直行=11、缓左/右=13/14）
+ *   保留在 [CarLifeNaviGuide.appleManeuverTypeDiPlay] 供一行回退。**DiPlay 直行需实车复验**。
  * - 左转的 0x5202 `[3] u8=1`，对应 CarLife 高德 ICON 2（protobuf raw 7），
  *   **不是** protobuf raw 值本身；转换在 [CarLifeNaviGuide.rawToIcon] 完成；
  * - 驾驶侧实测 `u8=2`（不是 0），把 0 发成左行会让箭头左右颠倒；
@@ -105,6 +108,21 @@ object Iap2RouteGuidance {
 
     private val lock = Any()
     private val subscribed = EnumMap<Link, LinkedHashSet<Int>>(Link::class.java)
+
+    /**
+     * 每条链路的订阅选项（2026-12-22 借鉴 hypercar 的 0x5200 param1/param2）：
+     * - source = 车机在 0x5200 带空体 param1 → 要 0x13 来源名；
+     * - support = 车机带空体 param2 → 要 0x14 支持标志。
+     *
+     * 默认**两者都 true**：车机没带标志时沿用旧行为（恒带 0x13/0x14），
+     * 已通车型逐字节不变。只有明确带标志才按标志裁剪。
+     */
+    private data class SubscribeOptions(
+        val source: Boolean = true,
+        val support: Boolean = true,
+    )
+
+    private val subscribeOptions = EnumMap<Link, SubscribeOptions>(Link::class.java)
     private val lastUpdateSeq = mutableMapOf<Pair<Link, Int>, Int>()
     private val lastManeuverSeq = mutableMapOf<Pair<Link, Int>, Int>()
     private var current: Snapshot? = null
@@ -197,6 +215,9 @@ object Iap2RouteGuidance {
         body: ByteArray = ByteArray(0),
     ): ByteArray {
         synchronized(lock) {
+            // 严格校验（2026-12-22）：非空体但 TLV 不完整时整帧丢弃，不按半截订阅登记。
+            // 空体仍按旧行为回退组件 42（DiPlay 等空体订阅不能破坏）。
+            if (body.isNotEmpty() && !bodyWellFormed(body)) return IDLE_BODY
             val ids = parseComponentIds(body).ifEmpty { listOf(DEFAULT_COMPONENT_ID) }
             val linkComponents = subscribed.getOrPut(link) { linkedSetOf() }
             for (id in ids) {
@@ -204,14 +225,24 @@ object Iap2RouteGuidance {
                     linkComponents.add(id)
                 }
             }
+            // 0x5200 的 param1(source) / param2(support)：空体表示车机要该项。
+            // 都未带时保持默认 true（旧行为）；明确带了才按值裁剪。
+            val params = Iap2Csm.parseParams(body)
+            val source = if (params.any { it.id == 1 }) params.any { it.id == 1 && it.value.isEmpty() } else true
+            val support = if (params.any { it.id == 2 }) params.any { it.id == 2 && it.value.isEmpty() } else true
+            subscribeOptions[link] = SubscribeOptions(source, support)
             val snapshot = current ?: return IDLE_BODY
             val primaryId = ids.first()
             // 订阅应答本身就是一帧 0x5201，只标记该组件 update 已发；0x5202 详情
             // 及额外组件留给紧随其后的下一拍补上，否则晚订阅的车机永远拿不到 maneuver。
             lastUpdateSeq[link to primaryId] = sequence
-            return encodeUpdate(snapshot, primaryId)
+            return encodeUpdate(snapshot, primaryId, subscribeOptions[link] ?: SubscribeOptions())
         }
     }
+
+    /** TLV 必须完整覆盖整帧（字节和 == body 大小），否则是半截/畸形订阅。 */
+    private fun bodyWellFormed(body: ByteArray): Boolean =
+        Iap2Csm.parseParams(body).sumOf { it.value.size + 4 } == body.size
 
     /** 车机 0x5203 停止订阅：带组件 ID 时仅移除对应组件，空体时清掉整条链路。 */
     fun onUnsubscribe(
@@ -222,6 +253,7 @@ object Iap2RouteGuidance {
             val ids = parseComponentIds(body)
             if (ids.isEmpty()) {
                 subscribed.remove(link)
+                subscribeOptions.remove(link)
                 lastUpdateSeq.keys.removeAll { it.first == link }
                 lastManeuverSeq.keys.removeAll { it.first == link }
                 return
@@ -249,6 +281,7 @@ object Iap2RouteGuidance {
             val components = subscribed[link] ?: return emptyList()
             if (components.isEmpty()) return emptyList()
             val snapshot = current ?: return emptyList()
+            val options = subscribeOptions[link] ?: SubscribeOptions()
             val out = ArrayList<Pair<Int, ByteArray>>(components.size * 3)
             for (componentId in components) {
                 val key = link to componentId
@@ -259,7 +292,7 @@ object Iap2RouteGuidance {
                 }
                 if (lastUpdateSeq[key] != sequence) {
                     lastUpdateSeq[key] = sequence
-                    out += Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE to encodeUpdate(snapshot, componentId)
+                    out += Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE to encodeUpdate(snapshot, componentId, options)
                 }
             }
             return out
@@ -283,7 +316,8 @@ object Iap2RouteGuidance {
             val componentId = subscribed[link]?.firstOrNull() ?: return null
             val snapshot = current ?: return null
             lastUpdateSeq[link to componentId] = sequence
-            return Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE to encodeUpdate(snapshot, componentId)
+            return Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE to
+                encodeUpdate(snapshot, componentId, subscribeOptions[link] ?: SubscribeOptions())
         }
     }
 
@@ -295,10 +329,11 @@ object Iap2RouteGuidance {
             val components = subscribed[link] ?: return emptyList()
             if (components.isEmpty()) return emptyList()
             val snapshot = current ?: return emptyList()
+            val options = subscribeOptions[link] ?: SubscribeOptions()
             val out = ArrayList<Pair<Int, ByteArray>>(components.size)
             for (componentId in components) {
                 lastUpdateSeq[link to componentId] = sequence
-                out += Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE to encodeUpdate(snapshot, componentId)
+                out += Iap2SubscriptionReplies.ROUTE_GUIDANCE_UPDATE to encodeUpdate(snapshot, componentId, options)
             }
             return out
         }
@@ -308,6 +343,7 @@ object Iap2RouteGuidance {
     fun reset() {
         synchronized(lock) {
             subscribed.clear()
+            subscribeOptions.clear()
             lastUpdateSeq.clear()
             lastManeuverSeq.clear()
             current = null
@@ -336,11 +372,14 @@ object Iap2RouteGuidance {
         if (info.action == CarLifeNaviGuide.ACTION_END) return clearSnapshot()
         val state =
             if (info.action == CarLifeNaviGuide.ACTION_START) STATE_ROUTE_READY else STATE_GUIDING
-        val road = sanitizeRoad(info.roadName)
+        // 2026-12-22：Snapshot 保留 NUL 清洗后的完整路名，按组件声明的字节上限在
+        // encode 时裁剪（车机声明 >64 时能真正放大）。未声明时 encode 仍按 64 字节，
+        // 与旧行为逐字节一致。
+        val road = cleanRoad(info.roadName)
         val type = CarLifeNaviGuide.appleManeuverType(info.nextTurn)
         // 真机 0x5202 的 field2 是 maneuvers 文字；用「<转向><道路>」这个形态，
         // 车机即使不认识 field3 也能从文字里读出意图。
-        val description = "${CarLifeNaviGuide.label(info.nextTurn)}$road"
+        val description = "${CarLifeNaviGuide.label(info.nextTurn)}${clipUtf8(road, MAX_ROAD_BYTES)}"
         val cleanSource = sanitizeRoad(sourceName).ifEmpty { DEFAULT_SOURCE_APP }
         return Snapshot(
             clear = false,
@@ -353,9 +392,17 @@ object Iap2RouteGuidance {
         )
     }
 
+    /**
+     * 取该组件的导航文本上限（2026-12-22 借鉴 hypercar 的 0x1d01 参数30 解析）。
+     * 车机未声明 / 数值非法时返回 null → 调用方沿用旧行为，已通车型逐字节不变。
+     */
+    private fun limitsFor(componentId: Int): AccessoryDeclaration.GuidanceLimits? =
+        AccessoryDeclaration.components().guidanceLimits[componentId]
+
     private fun encodeUpdate(
         snapshot: Snapshot,
         componentId: Int,
+        options: SubscribeOptions = SubscribeOptions(),
     ): ByteArray {
         if (snapshot.clear) {
             // 与真机结束帧一致：只带 0x00=componentId、0x01=0、0x07=0，不附 0x5202。
@@ -363,32 +410,42 @@ object Iap2RouteGuidance {
                 Iap2Csm.u8(0x01, STATE_CLEARED) +
                 Iap2Csm.u32(0x07, 0L)
         }
+        // 车机声明的当前道路字节上限（field 0x03）；未声明沿用 64 字节。
+        val roadLimit = limitsFor(componentId)?.currentRoad?.coerceIn(1, 512) ?: MAX_ROAD_BYTES
+        val road = clipUtf8(snapshot.road, roadLimit)
         // CarLife 0x10030 field 4（totalDistance）是路段总距离而非全程剩余里程，
         // 不填入 iAP2 0x07（RouteGuidanceDistanceRemaining，规范可选字段），避免仪表显示错误总剩余里程。
         return Iap2Csm.u16(0x00, componentId) +
             Iap2Csm.u8(0x01, snapshot.state) +
             Iap2Csm.string(0x03, "") +
-            (if (snapshot.road.isEmpty()) ByteArray(0) else Iap2Csm.string(0x04, snapshot.road)) +
+            (if (road.isEmpty()) ByteArray(0) else Iap2Csm.string(0x04, road)) +
             Iap2Csm.u32(0x0a, snapshot.remainDistance.toLong()) +
             // Apple 实测是 4 字节（两个 u16：0 与当前条目索引）；DiPlay 按 u16 读前两字节得 0。
             // 轮换开关打开后索引随每条诱导变化，必须与上面 0x5202 定义的索引一致。
             Iap2Csm.u32(0x0d, snapshot.maneuverIndex.toLong()) +
-            Iap2Csm.string(0x13, snapshot.sourceName) +
-            Iap2Csm.u8(0x14, 1)
+            // 来源名/支持标志按车机 0x5200 的 param1/param2 决定；未带标志时默认都发（旧行为）。
+            (if (options.source) Iap2Csm.string(0x13, snapshot.sourceName) else ByteArray(0)) +
+            (if (options.support) Iap2Csm.u8(0x14, 1) else ByteArray(0))
     }
 
     private fun encodeManeuver(
         snapshot: Snapshot,
         componentId: Int,
         index: Int,
-    ): ByteArray =
-        Iap2Csm.u16(0x00, componentId) +
+    ): ByteArray {
+        val limits = limitsFor(componentId)
+        // maneuverCapacity=0 = 车机明确不收路口描述 → 省略 0x02（描述），仍发转向类型 field 3。
+        val instruction = if (limits?.instruction == 0) "" else snapshot.description
+        val instructionLimit = limits?.instruction?.coerceIn(1, 512) ?: Int.MAX_VALUE
+        val nextRoadLimit = limits?.nextRoad?.coerceIn(1, 512) ?: MAX_ROAD_BYTES
+        return Iap2Csm.u16(0x00, componentId) +
             Iap2Csm.u16(0x01, index) +
-            Iap2Csm.string(0x02, snapshot.description) +
+            Iap2Csm.string(0x02, clipUtf8(instruction, instructionLimit)) +
             Iap2Csm.u8(0x03, snapshot.maneuverType) +
-            (if (snapshot.road.isEmpty()) ByteArray(0) else Iap2Csm.string(0x04, snapshot.road)) +
+            (if (snapshot.road.isEmpty()) ByteArray(0) else Iap2Csm.string(0x04, clipUtf8(snapshot.road, nextRoadLimit))) +
             Iap2Csm.u8(0x07, DRIVING_SIDE_RIGHT) +
             Iap2Csm.string(0x08, "")
+    }
 
     internal fun parseComponentIds(body: ByteArray): List<Int> {
         if (body.isEmpty()) return emptyList()
@@ -403,11 +460,20 @@ object Iap2RouteGuidance {
     }
 
     /** iAP2 字符串是 NUL 结尾 UTF-8，且路名过长会挤爆 CSM 分片预算。 */
-    private fun sanitizeRoad(raw: String): String {
+    private fun sanitizeRoad(raw: String): String = clipUtf8(raw, MAX_ROAD_BYTES)
+
+    /** 只清 NUL / 首尾空白，不截断——给「按组件上限在 encode 时再裁」留完整数据。 */
+    private fun cleanRoad(raw: String): String = raw.replace('\u0000', ' ').trim()
+
+    /**
+     * 按 UTF-8 字节数截断，不切半个多字节字符（中文路名必须整字截断）。
+     * [limit] 是文本可用字节数（不含 NUL，由 [Iap2Csm.string] 追加）。
+     */
+    private fun clipUtf8(raw: String, limit: Int): String {
         val cleaned = raw.replace('\u0000', ' ').trim()
         val bytes = cleaned.encodeToByteArray()
-        if (bytes.size <= MAX_ROAD_BYTES) return cleaned
-        var end = MAX_ROAD_BYTES
+        if (bytes.size <= limit) return cleaned
+        var end = limit.coerceAtLeast(0)
         while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
         return String(bytes, 0, end, Charsets.UTF_8)
     }

@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.carplay.iap2
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -221,5 +222,43 @@ class AccessoryDeclarationTest {
         assertFalse(AccessoryDeclaration.isStrictDeclaredOnly)
         identification(gmReceiveList)
         assertTrue(note(0x4E0D))
+    }
+
+    @Test
+    fun parseGuidanceLimitsReadsPerComponentTextCaps() {
+        // 参数30 组：field0=u16 组件ID(42)，field2=当前道路上限 30，field4=下条路 40，
+        // field5=文案 60，field6=路口槽位 2，field8=车道组容量 0（明确不收车道）。
+        val group =
+            Iap2Csm.u16(0, 42) +
+                Iap2Csm.u16(2, 30) +
+                Iap2Csm.u16(4, 40) +
+                Iap2Csm.u16(5, 60) +
+                Iap2Csm.u16(6, 2) +
+                Iap2Csm.u16(8, 0)
+        val c = AccessoryDeclaration.parseComponents(Iap2Csm.param(30, group))
+        val limits = c.guidanceLimits[42]
+        assertNotNull(limits)
+        assertEquals(30, limits!!.currentRoad)
+        assertEquals(40, limits.nextRoad)
+        assertEquals(60, limits.instruction)
+        assertEquals(2, limits.maneuverCapacity)
+        assertEquals(0, limits.laneGuidanceCapacity)
+    }
+
+    @Test
+    fun parseGuidanceLimitsIgnoresMalformedAndDuplicateGroups() {
+        // field0 只有 1 字节 → 不是合法 u16 组件ID，整组跳过
+        val badId = Iap2Csm.param(30, Iap2Csm.u8(0, 7) + Iap2Csm.u16(2, 30))
+        assertTrue(AccessoryDeclaration.parseComponents(badId).guidanceLimits.isEmpty())
+
+        // 同一组件重复声明 → 丢弃（无法判断哪个是真的）
+        val dup =
+            Iap2Csm.param(30, Iap2Csm.u16(0, 42) + Iap2Csm.u16(2, 30)) +
+                Iap2Csm.param(30, Iap2Csm.u16(0, 42) + Iap2Csm.u16(2, 50))
+        assertTrue(AccessoryDeclaration.parseComponents(dup).guidanceLimits.isEmpty())
+
+        // 参数30 只带名字（field0=1字节）时，不产生 limits（旧行为）
+        val nameOnly = Iap2Csm.param(30, Iap2Csm.u8(0, 7) + Iap2Csm.string(1, "HUD"))
+        assertTrue(AccessoryDeclaration.parseComponents(nameOnly).guidanceLimits.isEmpty())
     }
 }

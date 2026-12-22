@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.carlife
 
+import io.github.shaonialife.carptocar.carplay.iap2.AccessoryDeclaration
 import io.github.shaonialife.carptocar.carplay.iap2.Iap2Csm
 import io.github.shaonialife.carptocar.carplay.iap2.Iap2RouteGuidance
 import io.github.shaonialife.carptocar.carplay.iap2.Iap2SubscriptionReplies
@@ -13,8 +14,9 @@ import org.junit.Test
  * CarLife 0x10030 解析与 iAP2 0x5201/0x5202 编码回归。
  *
  * 字段号来自反编译 APK 的 `CarlifeNaviNextTurnInfoProto` 生成类；
- * 期望的 Apple 侧取值按实测格式：0x5202 直行 type=11、左转 type=1、到达 type=12、
- * drivingSide=2、0x5201 的 0x0d 是 4 字节 `00 00 00 02`。
+ * 期望的 Apple 侧取值：0x5202 按 `CPManeuverType` 规范（直行=3、左转=1、到达=12；
+ * 2026-12-22 从 DiPlay 方言直行=11 全量切换）、drivingSide=2、
+ * 0x5201 的 0x0d 是 4 字节 `00 00 00 02`。
  */
 class CarLifeNaviGuideTest {
     private fun varint(value: Int): ByteArray {
@@ -101,12 +103,33 @@ class CarLifeNaviGuideTest {
     }
 
     @Test
-    fun `Apple 转向码映射符合实测`() {
+    fun `Apple 转向码映射采用 CPManeuverType 规范口径`() {
+        // 2026-12-22 全量切 hypercar/Apple 规范：直行=3（原 DiPlay 方言=11）。
         assertEquals(1, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.LEFT_TURN))
         assertEquals(2, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.RIGHT_TURN))
-        assertEquals(11, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.STRAIGHT))
+        assertEquals(3, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.STRAIGHT))
+        assertEquals(4, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.U_TURN_LEFT))
+        assertEquals(6, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.ROUNDABOUT_ENTER))
+        assertEquals(7, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.ROUNDABOUT_EXIT))
+        assertEquals(11, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.CAR_SELF))
         assertEquals(12, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.ARRIVE_DEST))
-        assertEquals(0, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.CAR_SELF))
+        assertEquals(49, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.LEFT_FRONT))
+        assertEquals(50, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.RIGHT_FRONT))
+        assertEquals(47, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.LEFT_BACK))
+        assertEquals(48, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.RIGHT_BACK))
+        // Apple 规范无「隧道转向」枚举，猜方向不如留空。
+        assertEquals(0, CarLifeNaviGuide.appleManeuverType(CarLifeNaviGuide.ENTER_TUNNEL))
+    }
+
+    @Test
+    fun `旧 DiPlay 方言映射完整保留供回退`() {
+        // 回退对照：若某台 DiPlay 直行画错，一行换回 appleManeuverTypeDiPlay 即可。
+        assertEquals(11, CarLifeNaviGuide.appleManeuverTypeDiPlay(CarLifeNaviGuide.STRAIGHT))
+        assertEquals(13, CarLifeNaviGuide.appleManeuverTypeDiPlay(CarLifeNaviGuide.LEFT_FRONT))
+        assertEquals(14, CarLifeNaviGuide.appleManeuverTypeDiPlay(CarLifeNaviGuide.RIGHT_FRONT))
+        assertEquals(1, CarLifeNaviGuide.appleManeuverTypeDiPlay(CarLifeNaviGuide.LEFT_TURN))
+        assertEquals(2, CarLifeNaviGuide.appleManeuverTypeDiPlay(CarLifeNaviGuide.RIGHT_TURN))
+        assertEquals(12, CarLifeNaviGuide.appleManeuverTypeDiPlay(CarLifeNaviGuide.ARRIVE_DEST))
     }
 
     @Test
@@ -133,7 +156,7 @@ class CarLifeNaviGuideTest {
         val maneuver = Iap2Csm.parseParams(frames[0].second).associateBy { it.id }
         assertEquals(42, u16(maneuver[0x00]!!.value))
         assertEquals(0, u16(maneuver[0x01]!!.value))
-        assertEquals(11, maneuver[0x03]!!.value[0].toInt() and 0xFF)
+        assertEquals(3, maneuver[0x03]!!.value[0].toInt() and 0xFF) // Apple 规范直行=3
         assertEquals(2, maneuver[0x07]!!.value[0].toInt() and 0xFF) // 右行实测值
         assertEquals("测试路B", maneuver[0x04]!!.value.decodeToString().trimEnd('\u0000'))
         assertEquals(2, u16(Iap2Csm.parseParams(frames[1].second).first { it.id == 0x01 }.value))
@@ -379,6 +402,65 @@ class CarLifeNaviGuideTest {
         assertTrue(Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.BT).isEmpty())
         // 但下一拍心跳仍可取到同一帧（不走去重），这样才能持续刷新 DiPlay 计时器
         assertNotNull(Iap2RouteGuidance.nextHeartbeatFor(Iap2RouteGuidance.Link.BT))
+    }
+
+    @Test
+    fun `车机声明文本上限时按组件裁剪且中文不切半字`() {
+        Iap2RouteGuidance.reset()
+        // 组件 42 声明：当前道路 5 字节、下条路 5 字节、文案 12 字节。
+        val group =
+            Iap2Csm.u16(0, 42) +
+                Iap2Csm.u16(2, 5) +
+                Iap2Csm.u16(4, 5) +
+                Iap2Csm.u16(5, 12)
+        AccessoryDeclaration.onIdentification(
+            sendIds = null,
+            receiveIds = setOf(0x5201, 0x5202),
+            components = AccessoryDeclaration.parseComponents(Iap2Csm.param(30, group)),
+            source = "test",
+        )
+        Iap2RouteGuidance.onSubscribe(Iap2RouteGuidance.Link.TUNNEL)
+        // 每个中文字 3 字节：5 字节上限只能放 1 个字（3 字节，放第 2 个会变 6 超限）。
+        Iap2RouteGuidance.publish(
+            CarLifeNaviNextTurn(
+                action = CarLifeNaviGuide.ACTION_UPDATE,
+                nextTurn = CarLifeNaviGuide.LEFT_TURN,
+                rawNextTurn = 7,
+                roadName = "中山北路",
+                remainDistance = 100,
+            ),
+        )
+        val frames = Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.TUNNEL)
+        val update = Iap2Csm.parseParams(frames.last().second).associateBy { it.id }
+        val road = update[0x04]!!.value.decodeToString().trimEnd('\u0000')
+        assertEquals("中", road) // 5 字节装不下 2 个中文字，整字截断
+        val maneuver = Iap2Csm.parseParams(frames[0].second).associateBy { it.id }
+        val desc = maneuver[0x02]!!.value.decodeToString().trimEnd('\u0000')
+        assertEquals("左转中山", desc) // 12 字节 = 4 个中文字，整字截断
+        Iap2RouteGuidance.reset()
+        AccessoryDeclaration.reset()
+    }
+
+    @Test
+    fun `未声明文本上限时保持旧行为路名按64字节`() {
+        Iap2RouteGuidance.reset()
+        AccessoryDeclaration.reset()
+        val longRoad = "路".repeat(40) // 120 字节
+        Iap2RouteGuidance.onSubscribe(Iap2RouteGuidance.Link.TUNNEL)
+        Iap2RouteGuidance.publish(
+            CarLifeNaviNextTurn(
+                action = CarLifeNaviGuide.ACTION_UPDATE,
+                nextTurn = CarLifeNaviGuide.STRAIGHT,
+                rawNextTurn = 1,
+                roadName = longRoad,
+                remainDistance = 100,
+            ),
+        )
+        val frames = Iap2RouteGuidance.nextFramesFor(Iap2RouteGuidance.Link.TUNNEL)
+        val update = Iap2Csm.parseParams(frames.last().second).associateBy { it.id }
+        val road = update[0x04]!!.value.decodeToString().trimEnd('\u0000')
+        assertEquals(21, road.length) // 64 字节 / 3 = 21 个中文字（63 字节）
+        Iap2RouteGuidance.reset()
     }
 
     private fun u16(bytes: ByteArray): Int = ((bytes[0].toInt() and 0xFF) shl 8) or (bytes[1].toInt() and 0xFF)
