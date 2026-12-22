@@ -1075,9 +1075,11 @@ class MainActivity : AppCompatActivity() {
             // 新连接轮次开闸：与 hypercar 的 attempt gate 对齐，每轮最多自动拉起一次画面源
             // （系统车联管理页仍受「近 2 分钟成功投屏」限制，首次使用绝不弹）。
             CarLinkCoordinator.beginRound()
-            CarLinkCoordinator.maybeAutoLaunch(applicationContext) { line ->
-                runOnUiThread { log(line) }
-            }
+            CarLinkCoordinator.maybeAutoLaunch(
+                applicationContext,
+                log = { line -> runOnUiThread { log(line) } },
+                sourceLive = { CarLifeHijack.hasLiveSource() },
+            )
             ConnectionRouter.start(this)
         }
     }
@@ -1797,10 +1799,12 @@ class MainActivity : AppCompatActivity() {
                     CarLifeHijack.prewarm(applicationContext) { line ->
                         runOnUiThread { log(line) }
                     }
-                    // 守候已跑起来，再尝试拉起画面源（拉起失败不影响守候）
-                    CarLinkCoordinator.maybeAutoLaunch(applicationContext) { line ->
-                        runOnUiThread { log(line) }
-                    }
+                    // 守候已跑起来，再尝试拉起画面源（已劫持成功则跳过，避免重启引擎断链）
+                    CarLinkCoordinator.maybeAutoLaunch(
+                        applicationContext,
+                        log = { line -> runOnUiThread { log(line) } },
+                        sourceLive = { CarLifeHijack.hasLiveSource() },
+                    )
                 },
                 800L,
             )

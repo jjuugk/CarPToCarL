@@ -14,7 +14,9 @@ package io.github.shaonialife.carptocar.carlife
  *   [RECENT_PROJECTION_WINDOW_MS] 内成功投过屏的重连才弹，首次使用绝不弹设置页
  *   （hypercar 纪律，避免一开 App 就弹无关设置页）。
  *
- * 共同闸门：识别到**可拉起**的方式（不是"装了引擎"）、[claim] 保证每轮只拉一次。
+ * 共同闸门：识别到**可拉起**的方式（不是"装了引擎"）、[claim] 保证每轮只拉一次、
+ * `sourceLive` 为 true（连上引擎且帧率 >10fps，画面源已被真正接管）时**一律不拉**——系统车联页会重启引擎、
+ * 关掉正在监听的 7240，把已劫持的链路打断（hypercar 文档同样警告不要重开系统页）。
  * 新轮次由 [beginRound] 开闸（每次真正断开/重连时调用）。
  */
 internal class CarLinkLaunchGate {
@@ -60,15 +62,20 @@ internal class CarLinkLaunchGate {
      *     首次使用也必须拉，否则根本没有画面源；
      *   - 系统管理页（荣耀/三星/vivo 的车联设置）：只有近 2 分钟成功投过屏的
      *     重连才弹，首次使用绝不弹设置页（hypercar 纪律）。
+     * @param sourceLive 画面源当前是否已被真正接管（7240 连上且实测帧率 >10fps）。
+     *   true 时一律不拉——再开连接页会重启引擎，反而切断已有链路；
+     *   只连上但低帧率（欢迎页/心跳帧）不算接管，仍允许拉起恢复。
      */
     fun shouldAutoLaunch(
         now: Long,
         launchable: Boolean,
         isSystemManagerPage: Boolean,
+        sourceLive: Boolean = false,
     ): Boolean {
         if (!enabled) return false
         if (!launchable) return false
         if (claimed) return false
+        if (sourceLive) return false
         if (!isSystemManagerPage) return true
         if (lastProjectionAt <= 0L) return false
         return now - lastProjectionAt in 0L..RECENT_PROJECTION_WINDOW_MS

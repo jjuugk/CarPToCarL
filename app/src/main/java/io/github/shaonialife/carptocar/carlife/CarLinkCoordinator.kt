@@ -98,11 +98,16 @@ internal object CarLinkCoordinator {
     /**
      * App 启动/prewarm 时调用：按闸门判断要不要自动拉起车联入口。
      *
+     * @param sourceLive 实时查询「画面源是否已被真正接管」（连上引擎且实测帧率 >10fps）。
+     *   已接管时一律不拉——系统车联页会重启引擎、关掉 7240，把已有链路打断；
+     *   低帧率（欢迎页/心跳帧）不算接管，仍允许拉起恢复。提交 intent 前再查一次，
+     *   避免识别/判断期间链路刚好接上。
      * @return 是否真的提交了拉起 intent（成功提交 ≠ 7240 已开，那由守候结果说话）。
      */
     fun maybeAutoLaunch(
         context: Context,
         log: (String) -> Unit,
+        sourceLive: () -> Boolean = { false },
     ): Boolean {
         val detected = detection ?: refreshDetection(context)
         val now = SystemClock.elapsedRealtime()
@@ -114,12 +119,20 @@ internal object CarLinkCoordinator {
                 PhoneCarLink.Source.VIVO_JOVI,
                 PhoneCarLink.Source.SAMSUNG,
             )
-        if (!gate.shouldAutoLaunch(now, launchable != null, systemPage)) {
+        if (sourceLive()) {
+            log("CARLINK: 不自动拉起——画面源已接管（7240 连上且帧率 >10fps），再开连接页会重启引擎断链")
+            return false
+        }
+        if (!gate.shouldAutoLaunch(now, launchable != null, systemPage, sourceLive = false)) {
             log("CARLINK: 不自动拉起（${gate.snapshot(now)}；识别=${detected.recommended?.label ?: "无"}）")
             return false
         }
         val source = launchable ?: return false
         if (!gate.claim()) return false
+        if (sourceLive()) {
+            log("CARLINK: 放弃拉起——判断期间画面源已接管（连上且帧率 >10fps），保持现有链路")
+            return false
+        }
         val ok = PhoneCarLink.launch(context, source)
         log(
             "CARLINK: 重连自动拉起 ${source.label} → ${if (ok) "intent 已提交" else "拉起失败"}" +

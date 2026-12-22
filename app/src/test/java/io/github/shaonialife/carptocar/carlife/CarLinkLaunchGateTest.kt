@@ -47,6 +47,22 @@ class CarLinkLaunchGateTest {
     }
 
     @Test
+    fun 画面源已被劫持时系统页不再拉起() {
+        val gate = gate()
+        gate.noteProjection(1_000L)
+        assertFalse(gate.shouldAutoLaunch(31_000L, launchable = true, isSystemManagerPage = true, sourceLive = true))
+        // 链路掉回未接管状态后，同一轮仍可拉起
+        assertTrue(gate.shouldAutoLaunch(31_000L, launchable = true, isSystemManagerPage = true, sourceLive = false))
+    }
+
+    @Test
+    fun 画面源已被劫持时画面源入口也不拉起() {
+        val gate = gate()
+        assertFalse(gate.shouldAutoLaunch(1_000L, launchable = true, isSystemManagerPage = false, sourceLive = true))
+        assertTrue(gate.shouldAutoLaunch(1_000L, launchable = true, isSystemManagerPage = false, sourceLive = false))
+    }
+
+    @Test
     fun 开关关闭时两类都不拉起() {
         val gate = gate().apply { enabled = false }
         assertFalse(gate.shouldAutoLaunch(2_000L, launchable = true, isSystemManagerPage = false))

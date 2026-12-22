@@ -658,6 +658,36 @@ object CarLifeHijack {
     @Volatile
     private var lastSourceFrameAt = 0L
 
+    /** 1 秒滚动窗口的帧数与起点，供自动拉起闸门判断「真实画面是否在流」。 */
+    @Volatile
+    private var fpsWindowStart = 0L
+
+    @Volatile
+    private var fpsWindowFrames = 0
+
+    /**
+     * 最近 1~2 秒的源侧实测帧率；0 = 没帧或已经停摆。
+     *
+     * 与 [isStreaming] 的区别：后者只看「曾经收到过帧」，欢迎页那种恒定 ~10KB 静止帧
+     * 也会置位；这里按真实帧数算速率，能区分「真画面在流」和「引擎只送欢迎页/心跳帧」。
+     */
+    val recentSourceFps: Float
+        get() {
+            val start = fpsWindowStart
+            val frames = fpsWindowFrames
+            val age = android.os.SystemClock.uptimeMillis() - start
+            if (start <= 0L || frames <= 0 || age <= 0L || age > 2_000L) return 0f
+            return frames * 1_000f / age
+        }
+
+    /**
+     * 画面源是否已被真正接管：连上引擎 **且** 实测帧率超过 [minFps]。
+     *
+     * 自动拉起画面源门禁用它：低帧率（欢迎页/心跳帧）不算接管，仍允许拉起连接页恢复；
+     * 真画面在流时绝不拉起——重开系统车联页会重启引擎、切断 7240 上的活链路。
+     */
+    fun hasLiveSource(minFps: Float = 10f): Boolean = isActive && recentSourceFps > minFps
+
     /** 本次停摆的起点（0 = 当前没在停摆）。用于「只记一次 + 恢复时报时长」。 */
     @Volatile
     private var stallSince = 0L
@@ -995,6 +1025,8 @@ object CarLifeHijack {
         )
         hasVideo = false
         lastSourceFrameAt = 0L
+        fpsWindowStart = 0L
+        fpsWindowFrames = 0
         stallSince = 0L
         requestedFps =
             context
@@ -1205,6 +1237,8 @@ object CarLifeHijack {
         logSink = null
         hasVideo = false
         lastSourceFrameAt = 0L
+        fpsWindowStart = 0L
+        fpsWindowFrames = 0
         stallSince = 0L
         synchronized(gopLock) {
             gop.clear()
@@ -1573,6 +1607,11 @@ object CarLifeHijack {
             // 停摆检测的打卡点（来电时引擎会整段不出帧，只能靠这里判断「是源没画面」还是链路断）
             val now = android.os.SystemClock.uptimeMillis()
             lastSourceFrameAt = now
+            if (fpsWindowStart <= 0L || now - fpsWindowStart >= 1_000L) {
+                fpsWindowStart = now
+                fpsWindowFrames = 0
+            }
+            fpsWindowFrames++
             frameSeq++
             val stalledSince = stallSince
             if (stalledSince > 0) {
