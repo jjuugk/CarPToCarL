@@ -1041,11 +1041,19 @@ object SessionController {
         // 去重键修复只在 8.9.1 新通道启用。老通道（开关关）保持上游原版的
         // title|artist 键，逐字节不变——8.6.8 的歌词来自 0x10035，其 title 本就
         // 是真实歌名，不需要这层修复。
-        val key =
+        val baseKey =
             if (CarLifeLyricChannelOption.enabled891) {
                 nowPlayingDedupeKey(np)
             } else {
                 "${np.title}|${np.artist}"
+            }
+        // [OPPO] OPPO 车机上按暂停/继续后仪表不会跟着变，需在去重键追加播放状态补推一次；
+        // 非 OPPO 设备保持官方 title|artist 键逐字节不变。
+        val key =
+            if (io.github.shaonialife.carptocar.carlife.OppoCompat.isOppo(appContext)) {
+                "$baseKey|${np.status}"
+            } else {
+                baseKey
             }
         val previous = lastPushedNowPlaying.getAndSet(key to lyric)
         if (previous != null && key == previous.first) {
