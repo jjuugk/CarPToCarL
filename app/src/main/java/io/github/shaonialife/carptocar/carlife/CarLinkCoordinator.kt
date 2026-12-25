@@ -11,14 +11,20 @@ import android.os.SystemClock
  *
  * ## 唯一判据：开始连接时有没有画面源
  *
- * 自动拉起开关**默认开**——用户明确：拉起是**画面源**（让手机车联引擎 listen 7240），
- * 与车机连接方式无关。每轮开始时：没有画面源就拉起，有就不拉。
+ * 自动拉起开关**默认开**，且与「画面源接管（CarLife 劫持）」开关相互独立——
+ * 用户明确：拉起是**画面源**（让手机车联引擎 listen 7240），与车机连接方式无关。
+ * 每轮开始时：没有画面源就拉起，有就不拉；关闭自动拉起后不再自动拉起车联，
+ * 但首页的「拉起车联画面源」按钮仍可手动拉起（[launchManually] 不走本闸门）。
  * 不再区分系统页/画面源入口，也不再看「近 2 分钟投过屏」——窗口一过就变成
  * 「没画面却不拉引擎」（2026-12-22 荣耀 Magic7 Pro 实测）。
  * 每轮连接只拉一次；拉起失败只记日志，不影响守候线程继续跑。
  */
 internal object CarLinkCoordinator {
-    private const val PREFS = "car_link_launch_v1"
+    /**
+     * prefs 用 v2：v1 的 auto_launch 曾与「画面源接管」开关共用（关接管会顺手写成 false），
+     * 升级后想让独立出来的「自动拉起」开关按默认开生效，故丢弃旧值。
+     */
+    private const val PREFS = "car_link_launch_v2"
     private const val KEY_AUTO_LAUNCH = "auto_launch"
 
     /** 自动拉起总开关（默认开——画面源基础设施）。 */

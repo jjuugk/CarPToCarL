@@ -26,7 +26,7 @@ internal class CarLinkLaunchGate {
     /** 当前轮次序号（用于日志/重置）。 */
     private var round = 0L
 
-    /** 总开关（默认开——拉起是画面源，不是车机连接方式；设置页可关）。 */
+    /** 自动拉起总开关（默认开——拉起是画面源，不是车机连接方式；首页卡片独立开关可关）。 */
     @Volatile
     var enabled: Boolean = true
 

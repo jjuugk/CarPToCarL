@@ -1794,24 +1794,26 @@ class MainActivity : AppCompatActivity() {
         // 2026-12-22：拉起车联入口是**画面源**（让手机引擎 listen 7240），与车机连接方式无关，
         // 默认开。守候启动后按闸门判断要不要自动拉起：CarWith/Car+ 首次也拉；
         // 荣耀/三星/vivo 系统页只在近 2 分钟成功投屏过的重连才拉。
-        if (CarLifeHijack.isEnabled(this)) {
-            mainHandler.postDelayed(
-                {
+        // 2026-12-25：自动拉起独立成开关（默认开、可关），与画面源接管开关解耦——
+        // 关掉自动拉起后不会自动拉车联，但首页按钮仍可手动拉起。
+        mainHandler.postDelayed(
+            {
+                if (CarLifeHijack.isEnabled(this)) {
                     CarLifeHijack.prewarm(applicationContext) { line ->
                         runOnUiThread { log(line) }
                     }
-                    // 守候已跑起来，再尝试拉起画面源（已劫持成功则跳过，避免重启引擎断链）
-                    CarLinkCoordinator.maybeAutoLaunch(
-                        applicationContext,
-                        log = { line -> runOnUiThread { log(line) } },
-                        sourceLive = { CarLifeHijack.hasLiveSource() },
-                    )
-                },
-                800L,
-            )
-        } else {
-            log("CARLIFE: 车联画面源已在首页卡片关闭——本轮不会有车机画面")
-        }
+                } else {
+                    log("CARLIFE: 车联画面源接管已在首页卡片关闭——本轮不会有车机画面")
+                }
+                // 守候已跑起来，再尝试拉起画面源（已劫持成功则跳过，避免重启引擎断链）
+                CarLinkCoordinator.maybeAutoLaunch(
+                    applicationContext,
+                    log = { line -> runOnUiThread { log(line) } },
+                    sourceLive = { CarLifeHijack.hasLiveSource() },
+                )
+            },
+            800L,
+        )
 
         // 版本号走运行时读取：BuildConfig.VERSION_NAME 会被 Kotlin 折叠成字面量，
         // 改版本号后增量编译不重编本类时，日志会印上一版的号（1.2.13 踩过一次）。
@@ -2279,11 +2281,14 @@ class MainActivity : AppCompatActivity() {
         CarLinkCoordinator.load(applicationContext)
 
         val hijackSwitch = findViewById<SwitchCompat>(R.id.switchCarLifeHijack)
+        val autoLaunchSwitch = findViewById<SwitchCompat>(R.id.switchCarLinkAutoLaunch)
+        val autoLaunchNote = findViewById<TextView>(R.id.carLinkAutoLaunchNote)
         val detectedText = findViewById<TextView>(R.id.carLinkDetected)
         val noteText = findViewById<TextView>(R.id.carLinkLaunchNote)
         val launchButton = findViewById<Button>(R.id.btnCarLinkLaunch)
 
         hijackSwitch.isChecked = CarLifeHijack.isEnabled(ctx)
+        autoLaunchSwitch.isChecked = CarLinkCoordinator.autoLaunchEnabled
 
         fun refreshDetected() {
             val detection = CarLinkCoordinator.refreshDetection(ctx)
@@ -2299,10 +2304,22 @@ class MainActivity : AppCompatActivity() {
                         "未识别到车联组件（${detection.manufacturer} ${detection.model}），请手动打开手机车联"
                 }
             launchButton.isEnabled = available.isNotEmpty()
+            val hijackOn = hijackSwitch.isChecked
+            val autoOn = autoLaunchSwitch.isChecked
+            autoLaunchNote.text =
+                if (autoOn) {
+                    "默认开；每轮连接没有画面源时自动拉起车联入口。"
+                } else {
+                    "已关闭：不再自动拉起车联，仅下方按钮可手动拉起。"
+                }
             noteText.text =
                 when {
-                    !hijackSwitch.isChecked ->
-                        "劫持已关：不接管手机 CarLife 码流，也不自动拉起。"
+                    !hijackOn && !autoOn ->
+                        "画面源接管与自动拉起均已关闭；仍可点下方按钮手动拉起。"
+                    !hijackOn ->
+                        "画面源接管已关闭：不接管手机 CarLife 码流；自动拉起仍随连接开启。"
+                    !autoOn ->
+                        "自动拉起已关闭：不再自动拉起车联，点下方按钮仍可手动拉起。"
                     SourceRouter.isActive -> "已生效：当前画面来自手机原生 CarLife（触控经 CarLife 通道回传）。"
                     available.isNotEmpty() ->
                         "默认开：接管手机原生 CarLife 码流直推车机；点下方按钮拉起画面源。"
@@ -2313,9 +2330,20 @@ class MainActivity : AppCompatActivity() {
 
         hijackSwitch.setOnCheckedChangeListener { _, checked ->
             CarLifeHijack.setEnabled(ctx, checked)
-            CarLinkCoordinator.setAutoLaunchEnabled(ctx, checked)
             refreshDetected()
             snack(if (checked) "车联画面源已开启（下次连接起效）" else "车联画面源已关闭")
+        }
+
+        autoLaunchSwitch.setOnCheckedChangeListener { _, checked ->
+            CarLinkCoordinator.setAutoLaunchEnabled(ctx, checked)
+            refreshDetected()
+            snack(
+                if (checked) {
+                    "已开启：连接时自动拉起车联"
+                } else {
+                    "已关闭：不再自动拉起车联（仍可点按钮手动拉起）"
+                },
+            )
         }
 
         launchButton.setOnClickListener {
