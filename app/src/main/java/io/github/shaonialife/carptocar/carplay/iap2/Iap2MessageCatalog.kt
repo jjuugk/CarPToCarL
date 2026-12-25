@@ -3,7 +3,7 @@ package io.github.shaonialife.carptocar.carplay.iap2
 /**
  * iAP2 消息目录（ID → 规范名）。
  *
- * 唯一事实源：Apple 内部规格档案 `iap2messages-internal.i2mspecarchive`，
+ * 唯一事实源：iAP2 消息定义（144 条），
  * 经 catplay 的 `core/catplay_csm/src/msg/iap2.rs` 的 `register_packet_family!`
  * 注册表导出（144 条，全表无遗漏）。`docs/CARPLAY-WIRELESS-HEADUNIT-SPEC.md`
  * 附录 A 是同一份内容的可读版。

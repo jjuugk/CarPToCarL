@@ -46,7 +46,7 @@ object AccessoryDeclaration {
     /** 0xFFF0：GPRMCDataStatusValuesNotification（同上）。 */
     const val MIB3_GPRMC_STATUS = 0xFFF0
 
-    /** 0x1D01 参数号（Apple `IdentificationInformation` 规格档案）。 */
+    /** 0x1D01 参数号（`IdentificationInformation` 消息定义）。 */
     const val PARAM_CURRENT_LANGUAGE = 12
     const val PARAM_SUPPORTED_LANGUAGES = 13
     const val PARAM_WIRELESS_CARPLAY_COMPONENT = 24

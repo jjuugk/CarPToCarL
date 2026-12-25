@@ -64,6 +64,86 @@ class Iap2SenderSessionTest {
     }
 
     /**
+     * OOB 蓝牙配对完整交换（0x00B0 → 0x00B1 → 0x00B2 → 0x00B3 → 0x00B4）。
+     *
+     * 车机在 0x1D01 声明支持 OOBBTPairing，并提供蓝牙传输组件（componentId=3，
+     * MAC=11:22:33:44:55:66）。发送端须按该 componentId 反查车机 MAC 从 provider
+     * 取已配对 linkKey，以 16B key + 6B 本机 MAC 组成 0x00B2，再依 0x00B3 结果收尾，
+     * 且不打断后续 MFi/WiFi/CarPlay bring-up。
+     */
+    @Test
+    fun oobBtPairingExchangesLinkKeyAndContinuesBringUp() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val accessory = MockAccessory(accessoryChannel, oobBtPairing = true)
+        val expectedKey = ByteArray(16) { (it * 11).toByte() }
+        val expectedMac = Iap2OobBtPairing.parseMacBytes("AA:BB:CC:DD:EE:FF")!!
+        val queriedMacs = java.util.concurrent.CopyOnWriteArrayList<String?>()
+
+        val accessoryThread = Thread({ accessory.run() }, "mock-accessory")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+
+        val endpoint =
+            Iap2SenderSession(
+                phoneChannel,
+                log = { line -> println("PHONE $line") },
+                bluetoothMac = "AA:BB:CC:DD:EE:FF",
+                oobBtPairingKeyProvider =
+                    Iap2OobBtPairing.LinkKeyProvider { mac ->
+                        queriedMacs += mac
+                        expectedKey
+                    },
+            ).run(timeoutMillis = 10_000L)
+
+        assertEquals("MockAP", endpoint.ssid)
+        assertEquals(listOf("11:22:33:44:55:66"), queriedMacs)
+        assertEquals(1, accessory.oobStopCount.get())
+        assertEquals(1, accessory.oobLinkKeyBodies.size)
+        val params = Iap2Csm.parseParams(accessory.oobLinkKeyBodies.first())
+        assertEquals(2, params.size)
+        assertEquals(0, params[0].id)
+        org.junit.Assert.assertArrayEquals(expectedKey, params[0].value)
+        assertEquals(1, params[1].id)
+        org.junit.Assert.assertArrayEquals(expectedMac, params[1].value)
+
+        phoneChannel.close()
+        accessoryChannel.close()
+    }
+
+    /**
+     * 无 root / 未配对导致拿不到 linkKey 时，只发 0x00B0 + 0x00B4 体面中止，
+     * 绝不发 0x00B2 伪造 key，也不打断正常 bring-up。
+     */
+    @Test
+    fun oobBtPairingStopsCleanlyWhenLinkKeyUnavailable() {
+        val pair = InMemoryStreamPair()
+        val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone")
+        val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory")
+        val accessory = MockAccessory(accessoryChannel, oobBtPairing = true, oobExpectLinkKey = false)
+
+        val accessoryThread = Thread({ accessory.run() }, "mock-accessory")
+        accessoryThread.isDaemon = true
+        accessoryThread.start()
+
+        val endpoint =
+            Iap2SenderSession(
+                phoneChannel,
+                log = { line -> println("PHONE $line") },
+                bluetoothMac = "AA:BB:CC:DD:EE:FF",
+                oobBtPairingKeyProvider = Iap2OobBtPairing.LinkKeyProvider { null },
+            ).run(timeoutMillis = 10_000L)
+
+        assertEquals("MockAP", endpoint.ssid)
+        assertEquals(1, accessory.oobStopCount.get())
+        assertTrue(accessory.oobLinkKeyBodies.isEmpty())
+
+        phoneChannel.close()
+        accessoryChannel.close()
+    }
+
+    /**
      * 0x4E09 自报的是 **iAP2 身份**，不是本机蓝牙名。
      *
      * 真 iPhone 与市售 CarPlay 盒子这一层都是 `iPhone`（MIB3 隧道 Frida 抓包的逐字节
@@ -596,7 +676,14 @@ class Iap2SenderSessionTest {
         private val cinemoIdentity: Boolean = false,
         /** 在 0xAA02 与 0xAA03 之间提前发送 0xAE00 与 0x6800，验证挑战循环不会丢弃订阅。 */
         private val subscriptionsBeforeAuthResponse: Boolean = false,
+        /** 0x1D01 声明支持 OOBBTPairing（0x00B0~0x00B4），按 iAP2 规格应答二次连接交换。 */
+        private val oobBtPairing: Boolean = false,
+        /** 声明 OOB 时是否期望收到 0x00B2（false = 本端无 link key，应直接 0x00B4 中止）。 */
+        private val oobExpectLinkKey: Boolean = true,
     ) {
+        /** 收到的 0x00B2 报文体（按到达顺序），供断言 linkKey 与 6B MAC。 */
+        val oobLinkKeyBodies = java.util.concurrent.CopyOnWriteArrayList<ByteArray>()
+        val oobStopCount = java.util.concurrent.atomic.AtomicInteger(0)
         private val parser = Iap2Csm.Parser()
         private val pending = ArrayDeque<Iap2Csm.Frame>()
 
@@ -628,13 +715,16 @@ class Iap2SenderSessionTest {
 
             expect(Iap2MessageIds.START_IDENTIFICATION)
             // 重认证时车机要把同一份识别信息再发一遍，先把 body 拼好复用
+            val oobSendIds = if (oobBtPairing) intArrayOf(0x00B1, 0x00B3) else intArrayOf()
+            val oobReceiveIds = if (oobBtPairing) intArrayOf(0x00B0, 0x00B2, 0x00B4) else intArrayOf()
             val identificationBody =
                 Iap2Csm.string(0, "MockCarPlay") +
                     Iap2Csm.string(1, "MU-1") +
                     Iap2Csm.string(2, if (cinemoIdentity) "Cinemo Mock Manufacturer" else "Mock Manufacturer") +
                     (
                         if (audiDeclarations) {
-                            Iap2Csm.u16List(6, intArrayOf(0x5703, 0xea03))
+                            Iap2Csm.u16List(6, intArrayOf(0x5703, 0xea03) + oobSendIds) +
+                                (if (oobBtPairing) Iap2Csm.u16List(7, oobReceiveIds) else ByteArray(0))
                         } else if (newProtocol) {
                             // 凯迪拉克 CT5（GM/Cinemo）实测清单：发 11 项含 0x4301、收 9 项，
                             // 两个清单都不含 0x57xx —— AP 信息只能在 0x4301 里
@@ -653,10 +743,14 @@ class Iap2SenderSessionTest {
                                     intArrayOf(0xaa06, 0x6800, 0x6802, 0x6803, 0x4c00, 0x4c02, 0x4c03, 0x4c05, 0x5000, 0x5002, 0x4301)
                                 },
                             ) +
+                                (if (oobBtPairing) Iap2Csm.u16List(6, oobSendIds) else ByteArray(0)) +
                                 Iap2Csm.u16List(
                                     7,
-                                    intArrayOf(0x6801, 0x4c01, 0x4c04, 0x5001, 0x4e09, 0x4e0a, 0x4e0b, 0x4e0c, 0x4300),
+                                    intArrayOf(0x6801, 0x4c01, 0x4c04, 0x5001, 0x4e09, 0x4e0a, 0x4e0b, 0x4e0c, 0x4300) +
+                                        oobReceiveIds,
                                 )
+                        } else if (oobBtPairing) {
+                            Iap2Csm.u16List(6, oobSendIds) + Iap2Csm.u16List(7, oobReceiveIds)
                         } else {
                             ByteArray(0)
                         }
@@ -666,9 +760,38 @@ class Iap2SenderSessionTest {
                         Iap2Csm.param(24, Iap2Csm.u8(0, 3) + Iap2Csm.string(1, "WirelessCarPlay"))
                     } else {
                         ByteArray(0)
+                    } +
+                    if (oobBtPairing) {
+                        // iAP2 规格：0x1D01 参 17 = BluetoothTransportComponent，
+                        // 子参 0=componentId(3)，子参 3=车机 6B BT MAC。
+                        Iap2Csm.group(
+                            17,
+                            Iap2Csm.u16(0, 3),
+                            Iap2Csm.string(1, "MockBTComponent"),
+                            Iap2Csm.u8(2, 1),
+                            Iap2Csm.param(3, byteArrayOf(0x11, 0x22, 0x33, 0x44, 0x55, 0x66)),
+                        )
+                    } else {
+                        ByteArray(0)
                     }
             send(Iap2MessageIds.IDENTIFICATION_INFORMATION, identificationBody)
             expect(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
+
+            if (oobBtPairing) {
+                expect(Iap2MessageIds.START_OOB_BT_PAIRING)
+                send(
+                    Iap2MessageIds.OOB_BT_PAIRING_ACCESSORY_INFORMATION,
+                    Iap2Csm.u16(0, 3),
+                    Iap2Csm.u32(1, 0x000A0CL),
+                )
+                if (oobExpectLinkKey) {
+                    val linkKeyFrame = expect(Iap2MessageIds.OOB_BT_PAIRING_LINK_KEY_INFORMATION)
+                    oobLinkKeyBodies += linkKeyFrame.body
+                    send(Iap2MessageIds.OOB_BT_PAIRING_COMPLETION_INFORMATION, Iap2Csm.u8(0, 0))
+                }
+                expect(Iap2MessageIds.STOP_OOB_BT_PAIRING)
+                oobStopCount.incrementAndGet()
+            }
 
             expect(Iap2MessageIds.MFI_REQUEST_CERTIFICATE)
             if (serialNumberFirst) {
@@ -887,13 +1010,13 @@ class Iap2SenderSessionTest {
          * 期间还会周期性催问——两者都会打乱「严格一问一答」的脚本。这里改成
          * 「跳过非目标消息」并记数，跳太多仍然判定失败（防止真的抓错帧）。
          */
-        private fun expect(messageId: Int) {
+        private fun expect(messageId: Int): Iap2Csm.Frame {
             println("MOCK expect 0x${messageId.toString(16)}")
             // 已经收到过、只是当时还没轮到它看的目标帧：直接拿走
             stashed.firstOrNull { it.messageId == messageId }?.let {
                 stashed.remove(it)
                 println("MOCK got 0x${it.messageId.toString(16)}（暂存区）")
-                return
+                return it
             }
             val deadlineAt = System.nanoTime() + 10_000_000_000L
             var skipped = 0
@@ -903,7 +1026,7 @@ class Iap2SenderSessionTest {
                         ?: error("mock timed out waiting 0x${messageId.toString(16)}")
                 if (frame.messageId == messageId) {
                     println("MOCK got 0x${frame.messageId.toString(16)}")
-                    return
+                    return frame
                 }
                 if (frame.messageId in UNDECLARED_FOR_CADILLAC) seenUndeclared += frame.messageId
                 // 0x5702/0x4300 可能先于 StartHID 应答到达（不再在 0x6800 上墙钟空等）：

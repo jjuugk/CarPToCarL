@@ -17,7 +17,7 @@ import org.junit.Test
 class Iap2MessageCatalogTest {
     @Test
     fun catalogueCoversTheFullSpecification() {
-        // Apple 规格档案注册表共 144 条（catplay register_packet_family! 导出）
+        // iAP2 消息注册表共 144 条（catplay register_packet_family! 导出）
         assertEquals(144, Iap2MessageCatalog.size)
     }
 

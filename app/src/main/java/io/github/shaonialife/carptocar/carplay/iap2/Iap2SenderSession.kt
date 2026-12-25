@@ -51,6 +51,13 @@ class Iap2SenderSession(
      * 在蓝牙 bring-up 后即发 0x5000，歌名需在**这条蓝牙链路**上应答。
      */
     private val nowPlayingProvider: (() -> CarPlayNowPlaying?)? = null,
+    /**
+     * 0x00B0 OOB 蓝牙配对的已配对 BT link key 提供者。null = 按设备条件自动决定：
+     * 只在预置 su 的 root 设备上尝试只读提取 Bluedroid LinkKey，无 root 不发伪造 key。
+     * 单测可显式注入假 provider 验证完整 0x00B0→0x00B4 交换。
+     */
+    private val oobBtPairingKeyProvider: Iap2OobBtPairing.LinkKeyProvider? =
+        Iap2OobBtPairing.defaultProvider(),
 ) {
     /** 从 0x5703 + 0x4301 解析出的接收端信息。 */
     data class CarPlayEndpoint(
@@ -290,6 +297,9 @@ class Iap2SenderSession(
 
         /** 重问 0x1D00 后等 0x1D01 应答的窗口。 */
         const val WIRELESS_ID_RETRY_REPLY_WAIT_MS = 3_000L
+
+        /** OOB 蓝牙配对（0x00B0→0x00B1 / 0x00B2→0x00B3）单步应答窗口。 */
+        const val OOB_BT_PAIRING_REPLY_TIMEOUT_MILLIS = 3_000L
 
         /**
          * 0x1D01 里「传输组件」所在的参数号（0x11/0x12/0x18）。
@@ -694,6 +704,12 @@ class Iap2SenderSession(
         }
         send(Iap2MessageIds.IDENTIFICATION_ACCEPTED)
         log("iap2 tx=0x1d02 identification-accepted")
+
+        // ---- OOB 蓝牙配对（0x00B0~0x00B4，仅车机声明支持时）----
+        // 无线 CarPlay 二次连接时，车机可能切换蓝牙传输组件、需要 iPhone 下发已配对
+        // BT link key。严格按 0x1D01 声明门控：未声明的车机一帧不多发，保证现有真车
+        // 逐字节不变；声明了但本端读不到真实 key 时发 0x00B4 体面中止，绝不伪造。
+        runOobBtPairingIfDeclared(identification.body, deadline)
 
         // ---- MFi（跳过校验：0xAA05 自报成功）----
         val identityText = identityText(identification)
@@ -1215,6 +1231,91 @@ class Iap2SenderSession(
     }
 
     /**
+     * 0x00B0~0x00B4 带外蓝牙配对：无线 CarPlay 二次连接时交换已配对的 BT link key。
+     *
+     * 只按车机 `0x1D01` 声明触发（[Iap2OobBtPairing.shouldOffer]），未声明的车机
+     * 直接返回、一帧不多发。协议时序与 iOS 27.2.1 `accessoryd`
+     * 的 `_iap2_oobBtPairing_*Handler` 一致：
+     *  0x00B0 → 0x00B1（组件ID + deviceClass）→ 0x00B2（16B linkKey + 6B 手机MAC）
+     *  → 0x00B3（resultCode）→ 0x00B4 收尾。
+     *
+     * 任何一步失败（超时、报文体无效、无 root 读不到 Bluedroid LinkKey）都只记录并
+     * 发 0x00B4 结束，**不抛异常、不拆链路、不阻断识别/MFi/WiFi/CarPlay 主流程**。
+     * 尤其不伪造 16B link key：那会把错误密钥写进车机配对表，破坏系统级蓝牙回连。
+     */
+    private fun runOobBtPairingIfDeclared(
+        identificationBody: ByteArray,
+        deadline: Long,
+    ) {
+        val snap = AccessoryDeclaration.snapshot()
+        if (!Iap2OobBtPairing.shouldOffer(snap.receiveIds, snap.sendIds)) return
+        log("iap2 0x00b0 车机声明支持 OOBBTPairing——启动二次连接 BT link key 交换")
+        send(Iap2MessageIds.START_OOB_BT_PAIRING)
+
+        val infoDeadline =
+            minOf(deadline, System.nanoTime() + OOB_BT_PAIRING_REPLY_TIMEOUT_MILLIS * 1_000_000L)
+        val infoFrame = expectOrNull(Iap2MessageIds.OOB_BT_PAIRING_ACCESSORY_INFORMATION, infoDeadline)
+        if (infoFrame == null) {
+            log(
+                "iap2 0x00b0 OOB 配对：车机未在 ${OOB_BT_PAIRING_REPLY_TIMEOUT_MILLIS}ms 内回 0x00b1" +
+                    "——发 0x00b4 收尾，继续主流程",
+            )
+            send(Iap2MessageIds.STOP_OOB_BT_PAIRING)
+            return
+        }
+        val info = Iap2OobBtPairing.parseAccessoryInformation(infoFrame.body)
+        if (info == null) {
+            log(
+                "iap2 rx=0x00b1 报文体无效（bytes=${infoFrame.body.size} body=${hexOf(infoFrame.body)}）" +
+                    "——发 0x00b4 收尾",
+            )
+            send(Iap2MessageIds.STOP_OOB_BT_PAIRING)
+            return
+        }
+        val accessoryMac = Iap2OobBtPairing.parseAccessoryBtAddress(identificationBody, info.bluetoothTransportComponentId)
+        log(
+            "iap2 rx=0x00b1 OOB accessory-info componentId=${info.bluetoothTransportComponentId}" +
+                " deviceClass=0x%06x".format(info.deviceClass) +
+                " accessoryMac=${accessoryMac ?: "未声明"}",
+        )
+
+        val linkKey = oobBtPairingKeyProvider?.linkKeyFor(accessoryMac)
+        val localMac = Iap2OobBtPairing.parseMacBytes(bluetoothMac)
+        val keyBody =
+            if (linkKey != null && localMac != null) {
+                Iap2OobBtPairing.encodeLinkKeyInformation(linkKey, localMac)
+            } else {
+                null
+            }
+        if (keyBody == null) {
+            log(
+                "iap2 0x00b2 OOB 配对：本端无法取得车机 $accessoryMac 的已配对 BT link key" +
+                    "（无 root 权限或未配对；本机 MAC=$bluetoothMac）——发 0x00b4 中止，" +
+                    "绝不发伪造 key 破坏车机配对表",
+            )
+            send(Iap2MessageIds.STOP_OOB_BT_PAIRING)
+            return
+        }
+        send(Iap2MessageIds.OOB_BT_PAIRING_LINK_KEY_INFORMATION, keyBody)
+
+        val completionDeadline =
+            minOf(deadline, System.nanoTime() + OOB_BT_PAIRING_REPLY_TIMEOUT_MILLIS * 1_000_000L)
+        val completionFrame =
+            expectOrNull(Iap2MessageIds.OOB_BT_PAIRING_COMPLETION_INFORMATION, completionDeadline)
+        val resultCode = completionFrame?.let { Iap2OobBtPairing.parseCompletionInformation(it.body) }
+        if (resultCode == null) {
+            log("iap2 0x00b3 OOB 配对：车机未回报完成状态（或报文体无效）——发 0x00b4 收尾，不阻断主流程")
+        } else {
+            log(
+                "iap2 rx=0x00b3 OOB 配对结果=$resultCode" +
+                    "（${Iap2OobBtPairing.describeResult(resultCode)}）",
+            )
+        }
+        send(Iap2MessageIds.STOP_OOB_BT_PAIRING)
+        log("iap2 tx=0x00b4 OOB 蓝牙配对流程结束")
+    }
+
+    /**
      * 车机在**蓝牙链路**上发起的 `Start…Updates` 订阅，就地回一条对应状态。
      *
      * 此前这四条应答只存在于 WiFi 隧道的 MIB3 形态，蓝牙 bring-up 阶段收到同样订阅
@@ -1287,6 +1388,7 @@ class Iap2SenderSession(
         // 逐条打日志会把文件日志撑爆（文件超 2MB 直接删，等于丢掉真正有用的上下文）。
         var lastLoggedId = -1
         var repeatCount = 0
+        var lateOobStops = 0
         while (true) {
             // 等待态用短超时：`recvFrame` 阻塞期间没法催问，只能靠「空转一次就检查一次」。
             val frame = recvFrame(if (awaitingStartSession) NUDGE_TICK_MILLIS else 30_000L)
@@ -1305,6 +1407,20 @@ class Iap2SenderSession(
             // 0x6800 StartHID：保活阶段晚到时同样就地应答 0x6801，确保不依赖 Phase 1 空等。
             if (frame.messageId == Iap2MessageIds.START_HID) {
                 respondToStartHid(frame, "保活阶段")
+                continue
+            }
+            // 保活阶段迟到的 0x00B1/0x00B3：主流程的 OOB 交换早已收尾，回 0x00B4 让车机别再等。
+            if (frame.messageId == Iap2MessageIds.OOB_BT_PAIRING_ACCESSORY_INFORMATION ||
+                frame.messageId == Iap2MessageIds.OOB_BT_PAIRING_COMPLETION_INFORMATION
+            ) {
+                log(
+                    "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
+                        "保活阶段迟到的 OOB 配对帧 body=${hexOf(frame.body)}",
+                )
+                if (lateOobStops < 3) {
+                    lateOobStops++
+                    send(Iap2MessageIds.STOP_OOB_BT_PAIRING)
+                }
                 continue
             }
             // 0x5000 NowPlaying 订阅：蓝牙链路（测试台）在这里订阅，回一次 0x5001。

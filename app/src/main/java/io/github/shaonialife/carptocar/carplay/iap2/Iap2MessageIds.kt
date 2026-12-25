@@ -73,8 +73,23 @@ object Iap2MessageIds {
     // ---- 车机（配件）侧的其余启用模块，见 docs/mib3-firmware-3874.md 第 5 节 ----
     // 命名只求「日志里看得懂是哪一族的帧」，具体子类型用原始 ID 一并打印。
 
-    /** 带外蓝牙配对：无线 CarPlay 第二次连接时交换 BT link key（MIB3 已启用该模块）。 */
+    /**
+     * 带外蓝牙配对（0x00B0~0x00B4）：无线 CarPlay 二次连接时交换 BT link key（MIB3 已启用）。
+     *
+     * 方向与 TLV 按 iAP2 消息定义，与 iOS 27.2.1 `accessoryd` 的
+     * `_iap2_oobBtPairing_*Handler` 一一对应：
+     *  手机 → 车机 0x00B0 StartOOBBTPairing（空体）
+     *  车机 → 手机 0x00B1 OOBBTPairingAccessoryInformation（参0 u16 蓝牙传输组件ID，参1 u32 deviceClass）
+     *  手机 → 车机 0x00B2 OOBBTPairingLinkKeyInformation（参0 16B linkKey，参1 6B 手机MAC）
+     *  车机 → 手机 0x00B3 OOBBTPairingCompletionInformation（参0 u8 resultCode，0=成功）
+     *  手机 → 车机 0x00B4 StopOOBBTPairing（空体）
+     */
     const val OOB_BT_PAIRING_BASE = 0x00B0
+    const val START_OOB_BT_PAIRING = 0x00B0
+    const val OOB_BT_PAIRING_ACCESSORY_INFORMATION = 0x00B1
+    const val OOB_BT_PAIRING_LINK_KEY_INFORMATION = 0x00B2
+    const val OOB_BT_PAIRING_COMPLETION_INFORMATION = 0x00B3
+    const val STOP_OOB_BT_PAIRING = 0x00B4
 
     /** 配件请求手机启动 CarPlay 应用（MIB3：launchMethod=1，无弹窗直接启动）。 */
     const val REQUEST_APP_LAUNCH = 0xEA02
@@ -119,6 +134,11 @@ object Iap2MessageIds {
             STOP_CALL_STATE_UPDATES -> "StopCallStateUpdates"
             START_LIST_UPDATES -> "StartListUpdates"
             STOP_LIST_UPDATES -> "StopListUpdates"
+            START_OOB_BT_PAIRING -> "StartOOBBTPairing"
+            OOB_BT_PAIRING_ACCESSORY_INFORMATION -> "OOBBTPairingAccessoryInformation"
+            OOB_BT_PAIRING_LINK_KEY_INFORMATION -> "OOBBTPairingLinkKeyInformation"
+            OOB_BT_PAIRING_COMPLETION_INFORMATION -> "OOBBTPairingCompletionInformation"
+            STOP_OOB_BT_PAIRING -> "StopOOBBTPairing"
             REQUEST_APP_LAUNCH -> "RequestAppLaunch"
             MFI_AUTH_SERIAL_NUMBER -> "AccessoryAuthenticationSerialNumber"
             START_LOCATION_INFORMATION -> "StartLocationInformation"
@@ -127,7 +147,7 @@ object Iap2MessageIds {
             LOCATION_GPRMC_STATUS -> "LocationGPRMCStatus"
             START_VEHICLE_STATUS_UPDATES -> "StartVehicleStatusUpdates"
             VEHICLE_STATUS_UPDATE -> "VehicleStatusUpdate"
-            // 其余 144 条规范消息交给同一张目录（Apple 规格档案生成）。
+            // 其余 144 条规范消息交给同一张目录（按 iAP2 消息定义整理）。
             // 这里**不再写泛化区间**（如 0xAE00..0xAE03）：泛化名会盖掉
             // 目录里的精确名（0xAE02 是 StopPowerUpdates，不是「PowerUpdates」）。
             else -> Iap2MessageCatalog.nameOf(messageId) ?: "0x%04X".format(messageId)
