@@ -17,6 +17,14 @@
 
 ---
 
+### 1.3.26 —— 2026-12-25（车联自动拉起独立开关 + 蓝牙交接延迟 + iAP2 补齐）
+
+- **车联自动拉起独立开关**：首页「车联画面源」卡片新增「自动拉起车联」开关（默认开），与「画面源接管」开关解耦。关闭后连接时不再自动拉起车联入口，但点击「拉起车联画面源」按钮仍可手动拉起；接管开关只决定是否启动本地 CarLife 守候，关闭自动拉起不影响常驻劫持。偏好存储升到 `car_link_launch_v2`，丢弃旧版与接管开关共用时写入的 false，升级后按默认开生效。
+- **延迟关闭蓝牙（默认开，CarLife 稳定性测试开关）**：`BtHandoffDelayOption` / `BtHandoffDelayPolicy` 新增设置项「延迟关闭蓝牙 · CarLife 链接稳定性测试」。首帧 RECORD 200 后先看本会话 CarLife 送达帧数：>10 帧立刻按原版发 `disableBluetooth`，否则最多延迟 4 秒（100ms 轮询，超阈值提前放行，会话取消/换代即退出）。仅影响 CarLife 交接时序，可关回原版。
+- **iAP2 OOB 蓝牙配对二次连接交换**：按 iAP2 定义补齐 `0x00B0~0x00B4` 五条消息的 TLV 编解码与方向；仅在 `0x1D01` 声明支持 `OOBBTPairing` 时触发，未声明车机逐字节不变。从 `0x1D01` 蓝牙传输组件（参17）按 componentId 反查车机 BT MAC；支持注入 `LinkKeyProvider`，root 设备只读提取 Bluedroid LinkKey，无真实 key 时发 `0x00B4` 体面中止、绝不发伪造 key；保活阶段迟到 OOB 帧回 `0x00B4` 收尾，失败不打断主 bring-up。
+- **iAP2 链路补齐 SYN 版本分叉解析与可选按序重组/EAK**：支持 version≥2 的 LSP 扩展头与显式 sessionCount、会话项 `unrel` 标志、参数合法性夹取与 noAck 识别；新增默认关闭的 `strictReordering` 严格按序重组/主动 EAK 路径，默认行为保持原有可靠有序承载策略不变（已通车型默认报文逐字节不动）。
+- **本次发布验证**：JDK 17 / Gradle 8.10.2 下 `assembleRelease`、`testReleaseUnitTest`（1369 项 0 失败）、`lintVitalRelease` 与合规守卫均通过；`versionCode=10326`，签名 SHA-256 `8e5b727f…eef2bd` 与 1.3.25 一致，可直接覆盖升级。APK 3,551,359 字节，SHA-256 `4e62f402…d48f7a56`。连接、音频、CarLife 交接与 OOB 配对仍待实车回归。
+
 ### 1.3.25 —— 2026-12-22（车联画面源自动拉起 + 热点入网误判修复）
 
 - **首页「车联画面源」卡片**：识别系统车联入口（荣耀/三星/vivo 系统页、小米 CarWith、OPPO Car+）并校验 Activity 的 enabled/exported/权限，不退化成通用 launcher/chooser；提供手动拉起与本地 CarLife 劫持开关。

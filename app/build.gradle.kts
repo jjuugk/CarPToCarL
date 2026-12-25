@@ -21,7 +21,7 @@ plugins {
  * 下面那段 `require` 就是这条规则的执行者：撞号时**构建立刻失败**，而不是等到
  * 发完版才发现号码犯忌。
  */
-val appVersionName = "1.3.25"
+val appVersionName = "1.3.26"
 require(!appVersionName.replace(".", "").contains("4")) {
     // 前面留一段 ASCII 前缀：Gradle 控制台按 GBK 输出时中文会成乱码，前缀至少能被人认出来。
     "[version] $appVersionName contains digit 4 —— " +

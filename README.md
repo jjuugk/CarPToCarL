@@ -15,7 +15,7 @@ AA 视频排障：设置 →「视频兼容与诊断」可开启**硬件转码**
 
 | 项 | 值 |
 | --- | --- |
-| 当前发布版 | **1.3.18**（正式版）。逐版变更见 [CHANGELOG.md](CHANGELOG.md) |
+| 当前发布版 | **1.3.26**（正式版）。逐版变更见 [CHANGELOG.md](CHANGELOG.md) |
 | 包名 | `io.github.shaonialife.carptocar` |
 | 系统要求 | Android 12+（minSdk 31 / targetSdk 34） |
 | 画面来源 | 手机 **CarLife+**（荣耀机型为系统内置「荣耀车联」，逆向基线 8.8.5） |
@@ -97,15 +97,15 @@ AA（Android Auto / AAP）这条链路的实现**参考了下列公开项目**�
 
 ### 下载与安装
 
-> **[`CarPToCarL-1.3.25.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.3.25/CarPToCarL-1.3.25.apk)**
+> **[`CarPToCarL-1.3.26.apk`](https://github.com/jjuugk/CarPToCarL/releases/download/v1.3.26/CarPToCarL-1.3.26.apk)**
 > —— 主线固定直链（R8 裁剪）。刻意不用 `releases/latest`：那个指针按发布时间算，
 > `-switchpool` 分支包一发布就会把它抢走，主线的 `latest` 直链随之 404。
 
 | 项 | 值 |
 | --- | --- |
 | 全部版本 | [Releases 页面](https://github.com/jjuugk/CarPToCarL/releases) |
-| 安装 | 系统安装器直接装，或 `adb install -r CarPToCarL-1.3.25.apk`（**同签名覆盖装，保留应用数据**） |
-| 签名 | 作者个人调试证书（仓库不含发布密钥）→ 可直接覆盖 1.0.0 ~ 1.3.25；不要与其它来源的包混装 |
+| 安装 | 系统安装器直接装，或 `adb install -r CarPToCarL-1.3.26.apk`（**同签名覆盖装，保留应用数据**） |
+| 签名 | 作者个人调试证书（仓库不含发布密钥）→ 可直接覆盖 1.0.0 ~ 1.3.26；不要与其它来源的包混装 |
 | 首次启动 | 弹出免责声明，需手动同意 |
 
 ### 前置条件
