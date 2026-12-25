@@ -1,6 +1,7 @@
 package io.github.shaonialife.carptocar.carplay.iap2
 
 import java.io.ByteArrayOutputStream
+import java.util.TreeMap
 
 /** 手机端回显 SYN|ACK 时声明的发送窗口（真机 iPhone / AADisplay 同值 0x7F）。 */
 private const val PHONE_DECLARED_MAX_OUTGOING = 0x7F
@@ -19,8 +20,8 @@ private const val PHONE_DECLARED_MAX_OUTGOING = 0x7F
  * ack=已按序收到的最新序号，sessionId=10。对端 marker 会被帧头扫描自然丢弃。
  *
  * 协议语义参照 reference/xcertplay transport/Iap2LinkEngine.kt（独立重写）。
- * 简化项（RFCOMM 为可靠有序流）：不做乱序缓冲与主动 EAK，保留重复帧检测、
- * 发送窗口与重传计时。
+ * 默认按可靠有序承载工作（保留重复帧检测、发送窗口与重传计时及 EAK 补传）；
+ * 需要容忍乱序时可通过 [strictReordering] 开启按序重组与主动 EAK。
  */
 class Iap2LinkEngine(
     private val maxOutgoing: Int = 4,
@@ -38,6 +39,14 @@ class Iap2LinkEngine(
     /** Wi-Fi 隧道允许用业务帧捎带 ACK；只有对端协商 noAck 时才跳过 ACK 账本。 */
     private val reliableTransport: Boolean = false,
     private val declaredWindow: Int = PHONE_DECLARED_MAX_OUTGOING,
+    /**
+     * 是否启用入站按序重组与主动 EAK（默认关闭）。
+     *
+     * 原有「接受任意前进量」的宽容序列策略是为了兼容各家把 ACK/SYN 计入序号的账法差异，
+     * 不能一刀切改成严格按序。只有抓包确认承载出现乱序、或对端在 SYN 会话表声明了
+     * `unrel=1` 时才打开此开关；打开后参数校验、重组窗口与 EAK 补发一并生效。
+     */
+    private val strictReordering: Boolean = false,
 ) {
     enum class State { IDLE, NEGOTIATING, NORMAL, DEAD }
 
@@ -45,6 +54,8 @@ class Iap2LinkEngine(
         val id: Int,
         val kind: Int,
         val version: Int,
+        /** 会话项类型字节的 bit7：该会话是否跑在不可靠承载上。 */
+        val unrel: Boolean = false,
     )
 
     data class SynchronizationPayload(
@@ -79,25 +90,53 @@ class Iap2LinkEngine(
 
         companion object {
             fun decode(bytes: ByteArray): SynchronizationPayload? {
-                if (bytes.size < 10 || u8(bytes[0]) != SYNCHRONIZATION_VERSION) return null
-                val sessions = ArrayList<SessionDescriptor>()
-                var offset = 10
-                while (offset + 3 <= bytes.size) {
-                    sessions +=
-                        SessionDescriptor(
-                            u8(bytes[offset]),
-                            u8(bytes[offset + 1]),
-                            u8(bytes[offset + 2]),
-                        )
+                if (bytes.size < LSP_MIN_BYTES) return null
+                val version = u8(bytes[0])
+                if (version > MAX_PLAUSIBLE_LINK_VERSION) return null
+                // 四个重传/确认参数全 0 是 noAck 链路的标志，不能参与合法性夹取，
+                // 否则会把原本不确认的可靠传输改成需要确认的窗口链路。
+                val rawNoAck =
+                    readU16(bytes, 4) == 0 &&
+                        readU16(bytes, 6) == 0 &&
+                        u8(bytes[8]) == 0 &&
+                        u8(bytes[9]) == 0
+                var offset = LSP_MIN_BYTES
+                val sessionCount =
+                    when {
+                        version == 0 -> 0
+                        version == SYNCHRONIZATION_VERSION -> (bytes.size - offset) / 3
+                        else -> {
+                            // version>=2 在定长头之后插入 extCount + 扩展字节 + 显式 sessionCount
+                            val extCount = minOf(u8(bytes[offset]), MAX_SYN_EXTENSIONS)
+                            offset += 2 + extCount
+                            if (bytes.size < offset) return null
+                            minOf(u8(bytes[offset - 1]), MAX_SYN_SESSIONS)
+                        }
+                    }
+                val sessions = ArrayList<SessionDescriptor>(minOf(sessionCount, MAX_SYN_SESSIONS))
+                val seenIds = HashSet<Int>()
+                for (index in 0 until minOf(sessionCount, MAX_SYN_SESSIONS)) {
+                    if (offset + 3 > bytes.size) break
+                    val id = u8(bytes[offset])
+                    val kindField = u8(bytes[offset + 1])
+                    val kind = kindField and 0x7F
+                    val sessionVersion = u8(bytes[offset + 2])
                     offset += 3
+                    if (id == 0 || kind >= 4 || !seenIds.add(id)) continue
+                    sessions += SessionDescriptor(id, kind, sessionVersion, (kindField and 0x80) != 0)
                 }
+                // 参数合法性夹取：越界值按对端允许的区间降级回显，而不是直接拆链
+                val maxOut = u8(bytes[1]).let { if (rawNoAck) it else it.coerceIn(1, 127) }
+                val maxRetrans = u8(bytes[8]).let { if (rawNoAck) it else it.coerceIn(1, 30) }
+                val maxCumAck = u8(bytes[9]).let { if (rawNoAck) it else it.coerceIn(0, maxOut) }
+                val cumAckMillis = readU16(bytes, 6).let { if (rawNoAck || it == 0) it else maxOf(it, 10) }
                 return SynchronizationPayload(
-                    maxOutgoing = u8(bytes[1]),
+                    maxOutgoing = maxOut,
                     maxLength = readU16(bytes, 2),
                     retransmissionTimeoutMillis = readU16(bytes, 4),
-                    acknowledgementTimeoutMillis = readU16(bytes, 6),
-                    maxRetransmissions = u8(bytes[8]),
-                    maxAcknowledgements = u8(bytes[9]),
+                    acknowledgementTimeoutMillis = cumAckMillis,
+                    maxRetransmissions = maxRetrans,
+                    maxAcknowledgements = maxCumAck,
                     sessions = sessions,
                 )
             }
@@ -279,6 +318,9 @@ class Iap2LinkEngine(
     /** 诊断：每个出向链路帧的摘要（仅链路层帧，用于对照真车协商时序）。 */
     var onFrameSent: ((control: Int, sequence: Int, ack: Int, sessionId: Int, size: Int) -> Unit)? = null
 
+    /** 诊断：严格按序模式下收到乱序帧时回调（序号, 当前重组缓存深度）。 */
+    var onOutOfOrderFrame: ((sequence: Int, buffered: Int) -> Unit)? = null
+
     /**
      * 对端握手族（`FF 55` 前缀）报文。
      *
@@ -309,10 +351,9 @@ class Iap2LinkEngine(
     /**
      * 是否在「对端明显拒绝链路」时立即终止（默认开）。
      *
-     * 判据不是猜控制字节，而是**两件事**（见 [reportHandshakeAnswer] /
-     * [rejectUnsupportedLinkVersion]）：① 对端 LSP 的 LinkVersion 与本端不同；
-     * ② 反复收到非 DETECT 的握手应答、且一条 LSP 都没采纳（参数协商根本没开始）。
-     * 关掉后只记日志、行为与改动前一致（继续等到上层预算耗尽）。
+     * 判据不是猜控制字节，而是反复收到非 DETECT 的握手应答、且一条 LSP 都没采纳
+     * （参数协商根本没开始，见 [reportHandshakeAnswer]）。关掉后只记日志、
+     * 行为与改动前一致（继续等到上层预算耗尽）。
      */
     var failFastOnHandshakeRejection: Boolean = true
 
@@ -328,10 +369,30 @@ class Iap2LinkEngine(
     private val output = ArrayDeque<ByteArray>()
     private val receive = ReceiveBuffer()
 
+    /** 严格按序模式下的入站重组窗口（按 u8 序号索引）；默认关闭时始终为空。 */
+    private val inboundReorder = TreeMap<Int, InboundFrame>()
+    private var lastEakSequence: Int? = null
+
+    private class InboundFrame(
+        val payload: ByteArray,
+        val onDeliver: (ByteArray) -> Unit,
+    )
+
+    private val deliverControlEvent: (ByteArray) -> Unit = { bytes ->
+        if (pendingEvents.size >= 256) {
+            die("event queue overflow")
+        } else {
+            pendingEvents += Event.Control(bytes)
+        }
+    }
+
+    private val ignoreInboundPayload: (ByteArray) -> Unit = {}
+
     private var markerDeadline: Long? = null
     private var syncDeadline: Long? = null
     private var retransmitDeadline: Long? = null
     private var pendingAcknowledgement = false
+    private var pendingEakAcknowledgement = false
 
     /** 上一次回显 SYN 时对端的 SYN 序号与我方序号（重传同一 SYN 时原样重放）。 */
     private var lastEchoPeerSequence: Int? = null
@@ -469,6 +530,9 @@ class Iap2LinkEngine(
         syncDeadline = null
         retransmitDeadline = null
         pendingAcknowledgement = false
+        pendingEakAcknowledgement = false
+        inboundReorder.clear()
+        lastEakSequence = null
         output.clear()
         unacknowledged.clear()
         sendBacklog.clear()
@@ -734,9 +798,6 @@ class Iap2LinkEngine(
         }
         if (control and CONTROL_SYNCHRONIZE != 0) {
             val sync = SynchronizationPayload.decode(payload ?: ByteArray(0))
-            // 解不出来不一定是垃圾帧：也可能是对端用**别的 LinkVersion** 发的 LSP。
-            // 那种情况旧实现静默丢弃、继续 500ms 重发本表，直到预算耗尽。
-            if (sync == null) rejectUnsupportedLinkVersion(payload)
             // echoFirst 模式下即使本引擎已 NORMAL 也继续处理对端 SYN 重发：对端引擎
             // （DiPlay openTunnel）只从 TCP 读，若其 SYN 到达时我方隧道尚未建立，
             // 首次回显会走错通道；其 500ms 的 SYN 重发让我们在隧道就绪后补上回显
@@ -826,13 +887,11 @@ class Iap2LinkEngine(
             if (sessionId == controlSessionId() || (sessionId == SESSION_CONTROL && sessionId != negotiatedFileId)) {
                 // 收到对端的数据即代表对端认为链路可用；ACK 帧若丢失/被跳过，这里兜底进入 NORMAL
                 completeNegotiationIfPending(nowMillis)
-                handleData(sequence, payload!!)
+                handleData(sequence, payload!!, deliverControlEvent)
             } else if (sessionId == SESSION_EA && sessionId != negotiatedFileId) {
                 // EA（ExternalAccessory）会话数据：已移除 EA 业务消费，但 iAP2 序号是整条链路
                 // 共享的，必须推进 lastReceivedInOrder 再按链路策略确认，避免后续帧 ack 停滞。
-                if (acceptInboundSequence(sequence)) {
-                    sendAcknowledgement()
-                }
+                handleData(sequence, payload!!, ignoreInboundPayload)
             } else if (sessionId == negotiatedFileId ||
                 (onFileTransferData != null && (sessionId == SESSION_FILE_TRANSFER || sessionId == artworkSessionId))
             ) {
@@ -842,10 +901,7 @@ class Iap2LinkEngine(
                 // 并在回调前登记 ACK：若回调在 START 上立即发块，数据帧会自动捎带最新 ack。
                 // 蓝牙侧即使不消费文件，也要确认已协商文件会话的帧，不能让发送窗口卡在该序号。
                 completeNegotiationIfPending(nowMillis)
-                if (acceptInboundSequence(sequence)) {
-                    sendAcknowledgement()
-                    onFileTransferData?.invoke(payload!!)
-                }
+                handleData(sequence, payload!!, onFileTransferData ?: ignoreInboundPayload)
             } else {
                 reportUnknownSessionData(sessionId, payload!!.size)
             }
@@ -901,29 +957,6 @@ class Iap2LinkEngine(
         die(
             "peer rejected link：收到非 DETECT 的握手应答 ×$peerHandshakeRejections" +
                 "（车机侧 sendLackOfBackwardCompatibility），raw=${handshake.hex()}",
-        )
-    }
-
-    /**
-     * 对端 LSP 的 LinkVersion 与本端不同 → 立即定性。
-     *
-     * LSP 首字节就是 7 个链路参数里的第一项 `LinkVersion`（车机建议值 1）。
-     * [SynchronizationPayload.decode] 只认本端版本，别的版本返回 null——旧实现就此
-     * 把这条 SYN 静默丢掉。这里读出对端版本：这是**确定性证据**（不是猜控制字节），
-     * 所以不等第二次、直接终止，把 60 秒静默变成 1 秒定位。
-     *
-     * 版本字节离谱（> [MAX_PLAUSIBLE_LINK_VERSION]）时不判——那更可能是载荷不是 LSP，
-     * 交给上层当未知帧，别拿它拆链。
-     */
-    private fun rejectUnsupportedLinkVersion(payload: ByteArray?) {
-        if (payload == null || payload.size < LSP_MIN_BYTES) return
-        val version = u8(payload[0])
-        if (version == SYNCHRONIZATION_VERSION) return
-        if (version > MAX_PLAUSIBLE_LINK_VERSION) return
-        if (!failFastOnHandshakeRejection) return
-        die(
-            "peer rejected link：LSP LinkVersion=$version，本端只支持 $SYNCHRONIZATION_VERSION" +
-                "（车机侧 sendLackOfBackwardCompatibility）",
         )
     }
 
@@ -1022,17 +1055,34 @@ class Iap2LinkEngine(
         // 两种都兼容——先找 seq 正好等于 ack 的未确认包，找不到再取 ack 之后最近的那个。
         // （**不要**在这里按 ACK 语义清未确认清单：ack 若正指着缺口起点，一清就把要重传的
         //  包删掉了，等于什么都没做。窗口推进交给同一帧里的 ACK 位走 handleAcknowledgement。）
-        val target =
-            unacknowledged.firstOrNull { it.sequence == acknowledgement }
-                ?: unacknowledged.minByOrNull { sequenceDistance(it.sequence, acknowledgement) }
-                ?: return
-        target.retransmissions += 1
-        if (exhausted(target, maxRetransmissions)) {
-            if (!abandonIfDisposable(target)) die("packet ${target.sequence} not acknowledged")
-            return
+        // 默认路径只补最靠前 1 帧，避免可靠承载上被一次 EAK 打成洪水；严格按序模式
+        // 下按整个缺口窗口补发，每帧仍受 maxRetransmissions 与单次上限约束。
+        val targets: List<Packet> =
+            if (strictReordering) {
+                val window = (peerSynchronization?.maxOutgoing ?: maxOutgoing) + ACK_SLACK
+                unacknowledged
+                    .filter { sequenceDistance(it.sequence, acknowledgement) in 0..window }
+                    .sortedBy { sequenceDistance(it.sequence, acknowledgement) }
+                    .take(minOf(window, 4))
+            } else {
+                listOfNotNull(
+                    unacknowledged.firstOrNull { it.sequence == acknowledgement }
+                        ?: unacknowledged.minByOrNull { sequenceDistance(it.sequence, acknowledgement) },
+                )
+            }
+        if (targets.isEmpty()) return
+        for (target in targets) {
+            target.retransmissions += 1
+            if (exhausted(target, maxRetransmissions)) {
+                if (!abandonIfDisposable(target)) {
+                    die("packet ${target.sequence} not acknowledged")
+                    return
+                }
+                continue
+            }
+            target.deadlineMillis = nowMillis + retransmissionDelayMillis()
+            writeDataPacket(target)
         }
-        target.deadlineMillis = nowMillis + retransmissionDelayMillis()
-        writeDataPacket(target)
         retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
     }
 
@@ -1062,18 +1112,51 @@ class Iap2LinkEngine(
         return true
     }
 
+    /** 严格按序模式下发现收包缺口时主动发 EAK，把缺口起点告诉对端。 */
+    private fun sendExtendedAcknowledgement() {
+        if (lastEakSequence == lastReceivedInOrder) return
+        if (state == State.NORMAL && noAck) return
+        pendingEakAcknowledgement = true
+    }
+
     private fun handleData(
         sequence: Int,
         payload: ByteArray,
+        onDeliver: (ByteArray) -> Unit,
     ) {
-        if (!acceptInboundSequence(sequence)) return
-        if (pendingEvents.size >= 256) {
-            die("event queue overflow")
+        if (!strictReordering) {
+            if (!acceptInboundSequence(sequence)) return
+            sendAcknowledgement()
+            deliverInbound(InboundFrame(payload, onDeliver))
             return
         }
-        pendingEvents += Event.Control(payload)
+        val distance = sequenceDistance(sequence, lastReceivedInOrder)
+        val peerWindow = peerSynchronization?.maxOutgoing ?: maxOutgoing
+        if (distance == 0 || distance > peerWindow + ACK_SLACK) {
+            sendAcknowledgement()
+            return
+        }
+        if (distance > 1) {
+            inboundReorder[sequence] = InboundFrame(payload, onDeliver)
+            sendExtendedAcknowledgement()
+            onOutOfOrderFrame?.invoke(sequence, inboundReorder.size)
+            return
+        }
+        lastReceivedInOrder = sequence
+        val ready = ArrayList<InboundFrame>(4)
+        ready += InboundFrame(payload, onDeliver)
+        while (true) {
+            val next = (lastReceivedInOrder + 1) and 0xFF
+            val buffered = inboundReorder.remove(next) ?: break
+            lastReceivedInOrder = next
+            ready += buffered
+        }
+        if (lastEakSequence != null && lastEakSequence != lastReceivedInOrder) lastEakSequence = null
         sendAcknowledgement()
+        ready.forEach(::deliverInbound)
     }
+
+    private fun deliverInbound(frame: InboundFrame) = frame.onDeliver(frame.payload)
 
     // ---- 发送 ----
 
@@ -1279,23 +1362,34 @@ class Iap2LinkEngine(
     }
 
     private fun flushPendingAcknowledgement() {
-        if (!pendingAcknowledgement) return
+        if (!pendingAcknowledgement && !pendingEakAcknowledgement) return
         if (state == State.NORMAL && noAck) {
             pendingAcknowledgement = false
+            pendingEakAcknowledgement = false
             return
         }
-        writePacket(null, sentSequence, CONTROL_ACKNOWLEDGEMENT, 0)
+        val control =
+            CONTROL_ACKNOWLEDGEMENT or
+                (CONTROL_EXTENDED_ACKNOWLEDGEMENT.takeIf { pendingEakAcknowledgement } ?: 0)
+        pendingAcknowledgement = false
+        pendingEakAcknowledgement = false
+        writePacket(null, sentSequence, control, 0)
+        if (control and CONTROL_EXTENDED_ACKNOWLEDGEMENT != 0) lastEakSequence = lastReceivedInOrder
     }
 
-    private fun writeDataPacket(packet: Packet) =
+    private fun writeDataPacket(packet: Packet) {
+        val eak = pendingEakAcknowledgement
+        pendingEakAcknowledgement = false
+        if (eak) lastEakSequence = lastReceivedInOrder
         writePacket(
             packet.payload,
             packet.sequence,
-            CONTROL_ACKNOWLEDGEMENT,
+            CONTROL_ACKNOWLEDGEMENT or (CONTROL_EXTENDED_ACKNOWLEDGEMENT.takeIf { eak } ?: 0),
             packet.sessionId ?: controlSessionId(),
             packet.payloadOffset,
             packet.payloadEnd,
         )
+    }
 
     private fun writePacket(
         payload: ByteArray?,
@@ -1440,9 +1534,11 @@ class Iap2LinkEngine(
          * 可当作「就是 LSP 版本号」的最大值。
          *
          * 超过它更可能是载荷根本不是 LSP（版本字节是随机内容），那种情况只记日志、
-         * 不拿它拆链。1..15 这一段覆盖所有已知的 LinkVersion 取值（现实里只有 1）。
+         * 不拿它拆链。0..15 覆盖已知链路版本分叉（0 无会话表、1 为 3B 会话表、>=2 带扩展字段）。
          */
         private const val MAX_PLAUSIBLE_LINK_VERSION = 0x0F
+        private const val MAX_SYN_SESSIONS = 5
+        private const val MAX_SYN_EXTENSIONS = 5
         private const val CONTROL_SYNCHRONIZE = 0x80
         private const val CONTROL_ACKNOWLEDGEMENT = 0x40
         private const val CONTROL_EXTENDED_ACKNOWLEDGEMENT = 0x20

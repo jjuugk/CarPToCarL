@@ -649,23 +649,18 @@ class Iap2LinkEngineTest {
     }
 
     /**
-     * 对端 LSP 的 LinkVersion 与本端不同 → 立即终止（确定性证据，不等第二次）。
-     *
-     * LSP 首字节就是 7 个链路参数里的 `LinkVersion`；`SynchronizationPayload.decode`
-     * 只认 1，别的版本会返回 null——旧实现静默丢弃后继续 500ms 重发本表，直到预算耗尽。
+     * 超出合理范围的 LSP 版本字节不作为「对端拒绝链路」的证据——那更可能是载荷并非 LSP，
+     * 交回上层按未知帧处理，不能凭一个字节把本来可用的链路拆掉。
      */
     @Test
-    fun unsupportedLspLinkVersionKillsNegotiationImmediately() {
+    fun implausibleLspLinkVersionDoesNotKillNegotiation() {
         val phone = Iap2LinkEngine()
-        phone.start(0)
-        phone.takeOutput()
+        phone.enterNegotiating()
 
-        phone.feed(synFrameWithLinkVersion(2), 1)
+        phone.feed(synFrameWithLinkVersion(0x10), 1)
 
-        assertEquals(Iap2LinkEngine.State.DEAD, phone.state)
-        // 注意：deadReason 会取走 Dead 事件，只能取一次
-        val reason = deadReason(phone)
-        assertTrue("原因必须点名 LinkVersion，实际=$reason", reason.contains("LinkVersion=2"))
+        assertEquals(Iap2LinkEngine.State.NEGOTIATING, phone.state)
+        assertEquals(null, phone.peerSynchronization)
     }
 
     /** 已经采纳过 LSP（参数协商已开始/已 NORMAL）后，FF55 的怪包只记日志，不许拆链。 */
