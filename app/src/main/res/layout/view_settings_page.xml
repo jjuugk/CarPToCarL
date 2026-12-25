@@ -1202,6 +1202,54 @@
                         android:focusable="false" />
                 </LinearLayout>
 
+                <!-- 延迟关闭蓝牙 · CarLife 链接稳定性测试（默认开）：RECORD 后延迟交接，CarLife >10 帧立刻按原版 -->
+                <LinearLayout
+                    android:id="@+id/rowBtHandoffDelay"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="延迟关闭蓝牙（CarLife 稳定性测试）"
+                            android:textColor="@color/m3_on_surface"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btHandoffDelayNote"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="延迟关闭蓝牙 · CarLife 链接稳定性测试（默认开）：开启后 RECORD 成功先等 4 秒再交接蓝牙到 Wi-Fi；若本会话 CarLife 已送达 > 10 帧则立刻按原版交接。关闭则恢复原行为（RECORD 后立即交接）。下次连接起效。"
+                            android:textColor="@color/m3_on_var"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        xmlns:app="http://schemas.android.com/apk/res-auto"
+                        android:id="@+id/switchBtHandoffDelay"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track"
+                        android:clickable="false"
+                        android:focusable="false" />
+                </LinearLayout>
+
                 <View
                     android:id="@+id/divAudioFirstTop"
                     android:layout_width="match_parent"

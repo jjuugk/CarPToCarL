@@ -39,6 +39,7 @@ import io.github.shaonialife.carptocar.amap.AmapNaviSource
 import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
+import io.github.shaonialife.carptocar.bt.BtHandoffDelayOption
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
@@ -2646,6 +2647,25 @@ class MainActivity : AppCompatActivity() {
             refreshBtAudioHold()
             snack("建链期不断开蓝牙音频：${BtAudioHoldOption.label}（下次连接起效）")
             log("BT-GUARD: 「建链期不断开音频配置文件」切到 ${BtAudioHoldOption.label}（下次连接起效）")
+        }
+
+        // 延迟关闭蓝牙 · CarLife 链接稳定性测试（默认开）：RECORD 后延迟交接，
+        // 但本会话 CarLife 已送达 > 10 帧时立刻按原版处理。
+        val btHandoffDelayRow = findViewById<android.view.View>(R.id.rowBtHandoffDelay)
+        val btHandoffDelaySwitch = findViewById<SwitchCompat>(R.id.switchBtHandoffDelay)
+        val btHandoffDelayNote = findViewById<TextView>(R.id.btHandoffDelayNote)
+
+        fun refreshBtHandoffDelay() {
+            btHandoffDelaySwitch.isChecked = BtHandoffDelayOption.enabled
+            btHandoffDelayNote.text = BtHandoffDelayOption.note
+        }
+
+        refreshBtHandoffDelay()
+        btHandoffDelayRow.setOnClickListener {
+            BtHandoffDelayOption.save(ctx, !BtHandoffDelayOption.enabled)
+            refreshBtHandoffDelay()
+            snack("延迟关闭蓝牙 · CarLife 链接稳定性测试：${BtHandoffDelayOption.label}（下次连接起效）")
+            log("BT-HANDOFF: 「延迟关闭蓝牙 · CarLife 链接稳定性测试」切到 ${BtHandoffDelayOption.label}（下次连接起效）")
         }
 
         // 音频优先 · 只发一次 RECORD（默认开，入口藏在开发者设置里）。

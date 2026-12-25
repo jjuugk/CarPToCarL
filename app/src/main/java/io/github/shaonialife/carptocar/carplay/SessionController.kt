@@ -11,6 +11,8 @@ import io.github.shaonialife.carptocar.audio.PhoneMicCapture
 import io.github.shaonialife.carptocar.bt.AudioGuardGate
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
+import io.github.shaonialife.carptocar.bt.BtHandoffDelayOption
+import io.github.shaonialife.carptocar.bt.BtHandoffDelayPolicy
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.AmcarMicWriter
@@ -7723,11 +7725,44 @@ object SessionController {
                             // 0x4301 的定长 IP 字段带 NUL，mDNS 给的是干净地址，取旧值
                             // 会让视频端口/keepAlive 用脏地址 → 一律解析失败）。
                             val activeSetup = setup
+                            // 交接延迟测试的帧数基准：在注册回调前取，避免 RECORD 200 早已到达时
+                            // 回调原子补发、而 videoSessionFrameBase 尚未赋值的时序竞态。
+                            val handoffFrameBase = CarLifeHijack.framesDelivered
                             client.onFirstRecordAccepted {
                                 // RECORD 200 OK 后按 Table 23-26 通知接收端交接蓝牙控制通道到 Wi-Fi，
                                 // 同时以被动优先窗口等待主动发起 Wi-Fi iAP2 的车机（超时再补发 DETECT，不与车机抢跑）。
                                 if (activeSetup.bluetoothIds.isNotEmpty() && !client.cancelled) {
                                     Bg.run("wifi-iap-handoff") {
+                                        if (!ownsAttempt(attempt) || currentClient !== client || client.cancelled) {
+                                            return@run
+                                        }
+                                        val delivered =
+                                            (CarLifeHijack.framesDelivered - handoffFrameBase).coerceAtLeast(0L)
+                                        val waitMs = BtHandoffDelayPolicy.delayMs(BtHandoffDelayOption.enabled, delivered)
+                                        if (waitMs > 0) {
+                                            val deadline = android.os.SystemClock.uptimeMillis() + waitMs
+                                            appendLog(
+                                                "BT-HANDOFF: 延迟关闭蓝牙测试——本会话 CarLife 已送达 $delivered 帧" +
+                                                    "（≤ ${BtHandoffDelayPolicy.FRAME_FAST_PATH}），" +
+                                                    "等 ${waitMs}ms 或送达 > ${BtHandoffDelayPolicy.FRAME_FAST_PATH} 帧后按原版交接",
+                                            )
+                                            while (true) {
+                                                if (!ownsAttempt(attempt) || currentClient !== client || client.cancelled) {
+                                                    return@run
+                                                }
+                                                val nowDelivered =
+                                                    (CarLifeHijack.framesDelivered - handoffFrameBase).coerceAtLeast(0L)
+                                                if (nowDelivered > BtHandoffDelayPolicy.FRAME_FAST_PATH) {
+                                                    appendLog(
+                                                        "BT-HANDOFF: CarLife 已送达 $nowDelivered 帧" +
+                                                            "（> ${BtHandoffDelayPolicy.FRAME_FAST_PATH}）——提前按原版交接",
+                                                    )
+                                                    break
+                                                }
+                                                if (android.os.SystemClock.uptimeMillis() >= deadline) break
+                                                sleepQuietly(100)
+                                            }
+                                        }
                                         if (!ownsAttempt(attempt) || currentClient !== client || client.cancelled) {
                                             return@run
                                         }
