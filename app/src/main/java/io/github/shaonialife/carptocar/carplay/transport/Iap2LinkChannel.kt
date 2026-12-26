@@ -81,6 +81,30 @@ class Iap2LinkChannel(
     /** 我方最后发出的控制帧序号（配合 [peerAcknowledgedSequence] 判「最后一帧被读走没」）。 */
     fun lastSentSequence(): Int = synchronized(lock) { engine.lastSentSequence }
 
+    /** 收到的对端 DETECT marker 个数（B233 轮询期间判链路存活）。 */
+    val peerMarkerCount: Int
+        get() = synchronized(lock) { engine.receivedMarkerCount }
+
+    /** 对收到的 DETECT 单次回显 marker。 */
+    fun echoMarker(): Boolean =
+        synchronized(lock) {
+            if (terminated) return false
+            if (!engine.respondToDetect()) return false
+            drainOutputLocked()
+            true
+        }
+
+    /** 挂起旧帧重传（B233 0x4300 静默窗口），返回被放弃重传资格的帧数。 */
+    fun suspendRetransmission(): Int = synchronized(lock) { engine.suspendRetransmission() }
+
+    /** 恢复旧帧重传（收到 0x4301 后）。 */
+    fun resumeRetransmission() {
+        synchronized(lock) { engine.resumeRetransmission() }
+    }
+
+    /** 是否还有未被 ACK 的已发帧（B233 发 0x4300 前的 ACK 排空轮询用）。 */
+    fun hasUnacknowledged(): Boolean = synchronized(lock) { engine.hasUnacknowledged() }
+
     init {
         engine.onPeerSynchronizationAdopted = { sync ->
             log(
