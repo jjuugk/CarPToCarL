@@ -18,6 +18,7 @@ import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.AmcarMicWriter
 import io.github.shaonialife.carptocar.carlife.CarGpsFix
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
+import io.github.shaonialife.carptocar.buick.B233Identity
 import io.github.shaonialife.carptocar.carlife.CarLifeHijack
 import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.carlife.CarLifeMediaInfo
@@ -2573,6 +2574,22 @@ object SessionController {
                 reconnectGate.reset("已建立会话由对端结束")
                 phaseHint = "车机已断开本次会话，等待车机重连邀请…"
                 appendLog("SESSION: 已建立会话由对端结束（$reason）——转入被动等待车机邀请或蓝牙回连")
+            if (B233Identity.sessionConfirmed && sessionWanted && !connectCancelled) {
+                // 被动等待的同时做有限次「可用性轻推」（避开 15s 被动避让窗口后每 10s 一次、最多 3 次）：
+                // 车机只是切窗口/倒车或偶发关会话时，帮它尽快把 0x4301 发回来。
+                Bg.run("session-end-carplay-nudge") {
+                    for (i in 1..3) {
+                        sleepQuietly(if (i == 1) 16_000L else 10_000L)
+                        if (connectCancelled || !sessionWanted) return@run
+                        val stillIdle = synchronized(sessionLifecycleLock) { currentClient == null }
+                        if (!stillIdle) return@run
+                        val nudged =
+                            bluetoothServer?.nudgeCarPlayAvailability("远端会话结束后自动唤醒") == true ||
+                                bluetoothClient?.nudgeCarPlayAvailability("远端会话结束后自动唤醒") == true
+                        appendLog("SESSION: 远端断开后自动唤醒 CarPlay（第 $i/3 次，nudged=$nudged）")
+                    }
+                }
+            }
             } else {
                 scheduleConnectRetry(reason)
             }
@@ -3519,6 +3536,26 @@ object SessionController {
             // 08:59:40 IDLE → 08:59:42 进程启动）。只在当前协议是 AA 时生效，
             // CarPlay 路径的判定结果逐字节不变。
             (LinkRouter.current == LinkProtocol.AA && isAaSessionLive())
+
+    /**
+     * 手机当前是否仍连着已知车机热点（供 [io.github.shaonialife.carptocar.bt.CarIdleGuard] 判活）。
+     *
+     * 车机切窗/倒车引发链路重启时，蓝牙 ACL 可能先断而热点还在或正在自恢复；只要当前
+     * Wi-Fi SSID 属于本车（内存端点/绑定 SSID/历史成功记忆），就不该按「车机远离」收摊进程。
+     */
+    fun isOnKnownCarWifi(): Boolean {
+        val ctx = appContext ?: return false
+        val ssid = frameworkWifiStatus().second ?: return false
+        if (ssid == boundCarSsid || ssid == lastGoodEndpoint?.ssid) return true
+        return NetworkMemory.candidates(ctx).any { it.endpoint.ssid == ssid }
+    }
+
+    /**
+     * 用户是否仍希望保持这场会话（未手动断开、未处于纯空闲监听、连接未取消）。
+     * 用于空闲收摊豁免：会话还在自动重连时，30 秒蓝牙静默绝不等价于「人走远了」。
+     */
+    fun isAutoConnectWanted(): Boolean =
+        sessionWanted && !idleListening && !connectCancelled
 
     /** AA 会话是否 RUNNING（由 `AapLinkManager` 维护，只在协议选中 AA 时才有意义）。 */
     private fun isAaSessionLive(): Boolean =
@@ -7700,12 +7737,12 @@ object SessionController {
                                 requireAttempt(attempt)
                             }
                         }
-                        if (setup == null && pairedKeys != null) {
+                        if (setup == null && pairedKeys != null && client.lastSetupStatusLine?.contains("403") == true) {
                             // 反向兜底（2026-10-24 WinPlay 实测）：接收端能完成
-                            // pair-setup/pair-verify，却对带 et 的 SETUP 回 403——
+                            // pair-setup/pair-verify，却对带 et 的 SETUP 回 **403**——
                             // 典型是只支持 AirPlay 1 明文会话的自制/PC 端接收端。
-                            // 丢掉配对密钥、重连后按 et=NONE 再试一次（仅一次）。
-                            client.retryWithoutEncryption("配对已完成但 SETUP 被 403 拒绝")
+                            // 只有真实 403 才降级明文；500 时降级 et=NONE 同样会被拒，只会白拆控制连接。
+                            client.retryWithoutEncryption("配对已完成但 SETUP 返回 ${client.lastSetupStatusLine}")
                             if (client.reconnect(5_000)) {
                                 sessionKey = null
                                 setup = client.runSetup()
@@ -7715,6 +7752,53 @@ object SessionController {
                                 }
                             } else {
                                 appendLog("AIRPLAY: 明文降级重连失败——接收端可能已关闭该连接")
+                            }
+                        }
+                        // SETUP 500 / 503（车机上一轮 AirTunes 会话未清干净或 HMI 切换中）：换全新
+                        // AirPlayClient 重新 pair-verify → /auth-setup → SETUP（close()+reconnect 会把
+                        // cipher 清成明文，所以必须换新 client 重跑配对），退避 4/6/8s 最多 3 次。
+                        if (setup == null && pairedKeys != null) {
+                            val setupRetryDelays = longArrayOf(4_000L, 6_000L, 8_000L)
+                            for ((idx, delayMs) in setupRetryDelays.withIndex()) {
+                                if (connectCancelled || !ownsAttempt(attempt) || !sessionWanted) break
+                                appendLog(
+                                    "AIRPLAY: 初始 SETUP 未通过（${client.lastSetupStatusLine ?: "无响应"}）——" +
+                                        "${delayMs / 1_000}s 后换全新加密连接重试（第 ${idx + 1}/${setupRetryDelays.size} 次）",
+                                )
+                                try {
+                                    Thread.sleep(delayMs)
+                                } catch (_: InterruptedException) {
+                                    break
+                                }
+                                requireAttempt(attempt)
+                                if (connectCancelled || !ownsAttempt(attempt) || !sessionWanted) break
+                                val oldClient = client
+                                val freshClient = newClient()
+                                synchronized(sessionLifecycleLock) {
+                                    requireAttempt(attempt)
+                                    oldClient.cancelled = true
+                                    client = freshClient
+                                    currentClient = freshClient
+                                }
+                                oldClient.close()
+                                val freshKeys =
+                                    client.runPairing(
+                                        windowMillis = 30_000L,
+                                        preferVerifyFirst = true,
+                                        onFastVerifyRejected = { PairingMemory.clearPaired(context, pairingReceiverKey) },
+                                    )
+                                requireAttempt(attempt)
+                                if (freshKeys == null) continue
+                                client.runAuthSetup()
+                                requireAttempt(attempt)
+                                val retriedSetup = client.runSetup()
+                                requireAttempt(attempt)
+                                if (retriedSetup != null) {
+                                    sessionKey = freshKeys.sharedSecret
+                                    setup = retriedSetup
+                                    appendLog("AIRPLAY: ✓ 全新加密连接 SETUP 在第 ${idx + 1} 次重试成功")
+                                    break
+                                }
                             }
                         }
                         if (setup != null) {
@@ -7792,6 +7876,13 @@ object SessionController {
                             val steeringPhones = setup.hidDescriptors.filterValues { SteeringPhoneButtons.supports(it) }
                                 .mapValues { SteeringPhoneButtons() }
                             val heldBackKeys = mutableSetOf<String>()
+                            // 事件通道独立重连成功后重武装 HID 输入模式（车机可能已复位输入模式）。
+                            client.onEventChannelReconnected = {
+                                hidDeclaredUuids.forEach { uuid ->
+                                    runCatching { client.sendHidSetInputMode(uuid, 0) }
+                                }
+                                appendLog("EVENT: 事件通道已重连——重发 hidSetInputMode（${hidDeclaredUuids.size} 个设备）")
+                            }
                             val eventChannelOk =
                                 client.connectEventChannel(sessionKey, setup) { command ->
                                     if (!ownsAttempt(attempt) || currentClient !== client) return@connectEventChannel
@@ -8343,6 +8434,24 @@ object SessionController {
                                     // CarLife 劫持链路用自己的坐标映射（车机视图 → 手机视频），
                                     // 这里只需把车机通告的视图尺寸交给它
                                     CarLifeHijack.setViewSize(setup.displayWidth, setup.displayHeight)
+                                    // B233 触摸 HID 逻辑上限（如 3082×814）与画布（1972×520）不一致时按描述符缩放。
+                                    // 其它车型传 0 保持原有触摸坐标映射逐像素不变。
+                                    if (B233Identity.sessionConfirmed) {
+                                        val touchHidMax =
+                                            setup.hidDescriptors.values.firstNotNullOfOrNull { desc ->
+                                                if (TouchReports.formatFromDescriptor(desc) != null) {
+                                                    TouchReports.logicalMaxFromDescriptor(desc)
+                                                } else {
+                                                    null
+                                                }
+                                            }
+                                        CarLifeHijack.setTouchHidDomain(
+                                            touchHidMax?.first ?: 0,
+                                            touchHidMax?.second ?: 0,
+                                        )
+                                    } else {
+                                        CarLifeHijack.setTouchHidDomain(0, 0)
+                                    }
                                     // 同时把车机真实分辨率转给 CarLife 引擎（98311 width/height），
                                     // 让引擎按车机画布编码——取代此前写死的 1920×1080 白申请。
                                     // 只转「车机真正通告过」的画布：displayFromCar=false 是手机
@@ -8499,6 +8608,9 @@ object SessionController {
                                             fitToDisplay =
                                                 if (cluster && clusterCanvas != null) {
                                                     { clusterCanvas }
+                                                } else if (!cluster && B233Identity.sessionConfirmed && senderCanvas != null) {
+                                                    // B233：码流比例与车机画布不一致时按画布算等比居中视口，避免整屏拉宽。
+                                                    { senderCanvas }
                                                 } else {
                                                     null
                                                 },
@@ -8531,14 +8643,25 @@ object SessionController {
                                                         Bg.run("video-session-ended") {
                                                             synchronized(sessionLifecycleLock) {
                                                                 if (currentClient === client &&
-                                                                    videoSender === created &&
-                                                                    resourceStreams?.screenPaused != true
+                                                                    videoSender === created
                                                                 ) {
-                                                                    endClientSession(
-                                                                        client,
-                                                                        "视频通道终止",
-                                                                        attributeAudio = true,
-                                                                    )
+                                                                    if (B233Identity.sessionConfirmed &&
+                                                                        client.controlSessionAlive &&
+                                                                        !client.cancelled
+                                                                    ) {
+                                                                        // B233 切窗口/倒车时视频 TCP 口可能短暂关闭：只要控制会话
+                                                                        // 还活着，就只重建屏幕流，不拆整轮 CarPlay。
+                                                                        appendLog(
+                                                                            "VIDEO: 视频数据通道断开但控制会话仍存活——原地恢复屏幕流",
+                                                                        )
+                                                                        resourceStreams?.recoverScreenStream("视频数据通道断开")
+                                                                    } else if (resourceStreams?.screenPaused != true) {
+                                                                        endClientSession(
+                                                                            client,
+                                                                            "视频通道终止",
+                                                                            attributeAudio = true,
+                                                                        )
+                                                                    }
                                                                 }
                                                             }
                                                         }
@@ -8565,7 +8688,7 @@ object SessionController {
                                     // 会话起步时按落盘设置武装「车机占屏策略」：没有 Activity
                                     // （开机自启、被冻结后自动恢复）也必须生效，所以读在这里而不是界面里。
                                     CarPlayResourceStreams.keepScreenStreamOnTake =
-                                        DisplayPrefs.keepScreenStreamOnTake(context)
+                                        DisplayPrefs.keepScreenStreamOnTake(context) || B233Identity.sessionConfirmed
                                     appendLog(
                                         "MODE: 车机占屏策略=" +
                                             if (CarPlayResourceStreams.keepScreenStreamOnTake) {
