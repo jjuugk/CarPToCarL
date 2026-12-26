@@ -28,7 +28,7 @@ class ReconnectGateTest {
         val second = gate.reserve("解冻恢复")
         assertNotNull(second)
         assertEquals(1, second!!.attempt)
-        assertEquals(10_000L, second.delayMillis)
+        assertEquals(8_000L, second.delayMillis)
     }
 
     @Test
@@ -43,16 +43,17 @@ class ReconnectGateTest {
     }
 
     @Test
-    fun `三次失败后封顶且新会话能重置`() {
+    fun `默认八档退避用完后封顶且新会话能重置`() {
         val logs = mutableListOf<String>()
         val gate = ReconnectGate(log = { logs += it })
-        repeat(3) { i ->
+        assertEquals(8, gate.maxAttempts)
+        repeat(gate.maxAttempts) { i ->
             val r = gate.reserve("第 $i 次")!!
             gate.noteStarted(r)
             gate.finish()
         }
         assertTrue(gate.exhausted)
-        assertNull(gate.reserve("第四次"))
+        assertNull(gate.reserve("超出预算"))
         assertTrue(logs.last().contains("停止自动重试"))
 
         gate.reset("用户重新点启动连接")

@@ -1176,6 +1176,10 @@ class AirPlayClient(
             // 事件通道随控制通道一起收：旧事件读线程不能再向新会话派发车机命令
             runCatching { eventCommandSocket?.close() }
             eventCommandSocket = null
+            synchronized(eventReconnectLock) {
+                eventReconnectGeneration++
+                lastEventSetup = null
+            }
             iapLink?.close()
             runCatching { iapTunnel?.socket?.close() }
             iapTunnel = null
@@ -1191,13 +1195,63 @@ class AirPlayClient(
         event: Boolean,
         reason: String,
     ) {
+        if (event) {
+            // 事件通道与控制通道是两条独立 TCP。车机切原生窗口/倒车影像时事件桥可能单独
+            // 断开重建——在这里直接 closeTransport 会把控制 socket、iAP2 隧道与整条会话一起关掉。
+            // 只收事件 socket 并后台重连，控制会话、屏幕流与隧道全部保留。
+            synchronized(transportLock) {
+                if (cancelled || eventCommandSocket !== owner) return
+                log("AIRPLAY: 事件通道结束 - $reason（保留控制会话与投屏，后台重连事件通道）")
+                runCatching { eventCommandSocket?.close() }
+                eventCommandSocket = null
+                eventCommandCipher = null
+            }
+            scheduleEventChannelReconnect()
+            return
+        }
         synchronized(transportLock) {
-            if (cancelled || if (event) eventCommandSocket !== owner else socket !== owner) return
-            log("AIRPLAY: 远端${if (event) "事件" else "控制"}通道结束 - $reason")
+            if (cancelled || socket !== owner) return
+            log("AIRPLAY: 远端控制通道结束 - $reason")
             if (sessionEstablished) cancelled = true
             closeTransport(local = false)
         }
         onTransportClosed?.invoke(this, reason)
+    }
+
+    private fun scheduleEventChannelReconnect() {
+        val gen =
+            synchronized(eventReconnectLock) {
+                ++eventReconnectGeneration
+            }
+        Thread({
+            val delays = longArrayOf(1_000L, 2_000L, 3_000L, 3_000L, 4_000L, 5_000L, 6_000L, 8_000L)
+            for ((index, delay) in delays.withIndex()) {
+                try {
+                    Thread.sleep(delay)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (gen != eventReconnectGeneration || cancelled || !controlSessionAlive) return@Thread
+                synchronized(transportLock) {
+                    if (cancelled || !controlSessionAlive || eventCommandSocket != null) return@Thread
+                }
+                val key = lastEventSessionKey
+                val setup = lastEventSetup ?: return@Thread
+                val handler = lastEventCommandHandler ?: return@Thread
+                log("EVENT: 尝试重连事件通道（第 ${index + 1}/${delays.size} 次，不动控制会话）…")
+                val ok = runCatching { openEventChannel(key, setup, handler, isReconnect = true) }.getOrDefault(false)
+                if (gen != eventReconnectGeneration || cancelled || !controlSessionAlive) return@Thread
+                if (ok) {
+                    log("EVENT: ✓ 事件通道重连成功（第 ${index + 1} 次）——原 CarPlay 会话继续保持")
+                    runCatching { onEventChannelReconnected?.invoke() }
+                    return@Thread
+                }
+            }
+            log("EVENT: 事件通道重连 ${delays.size} 次仍未成功——控制会话与投屏继续保持，等下一次事件恢复")
+        }, "airplay-event-reconnect").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     /**
@@ -1240,6 +1294,20 @@ class AirPlayClient(
 
     @Volatile
     private var eventCommandSocket: Socket? = null
+
+    /** 事件通道独立重连：车机切窗口/倒车重建事件桥时不拆控制通道与投屏会话。 */
+    private val eventReconnectLock = Any()
+
+    @Volatile
+    private var eventReconnectGeneration = 0
+
+    private var lastEventSessionKey: ByteArray? = null
+    private var lastEventSetup: SetupInfo? = null
+    private var lastEventCommandHandler: ((Map<*, *>) -> Unit)? = null
+
+    /** 事件通道重连成功后回调（上层用来重发 hidSetInputMode，避免触摸静默失效）。 */
+    @Volatile
+    var onEventChannelReconnected: (() -> Unit)? = null
 
     /** null = 明文事件通道（et=NONE 的老车机会话，catplay `EventsServer::unencrypted`）。 */
     @Volatile
@@ -1290,8 +1358,13 @@ class AirPlayClient(
         socket: Socket,
         cipher: ControlCipher?,
     ) {
-        eventCommandSocket = socket
-        eventCommandCipher = cipher
+        synchronized(transportLock) {
+            if (eventCommandSocket !== socket) {
+                runCatching { eventCommandSocket?.close() }
+            }
+            eventCommandSocket = socket
+            eventCommandCipher = cipher
+        }
     }
 
     /** 在事件通道上发 POST /command（通道加密时加密）。通道未就绪时返回 false。 */
@@ -1595,8 +1668,14 @@ class AirPlayClient(
      * enabledFeatures=[]（视频管线未启用），随后的屏幕流 SETUP 被 400。
      * 清单对照 catplay（真车验证的发送端，含 viewAreas/uiContext 等视频必需项）。
      */
+    /** 最近一次初始 SETUP 的状态行（如 `RTSP/1.0 500 Internal Server Error`）；IO 异常时为 `IO: ...`。 */
+    @Volatile
+    var lastSetupStatusLine: String? = null
+        private set
+
     fun runSetup(): SetupInfo? {
         if (cancelled) return null
+        lastSetupStatusLine = null
         // 计时端口：catplay 真车实现始终绑定真实 UDP timing server 通告给车机
         // （媒体时钟同步源）；timingPort=0 曾是我们的屏幕流 400 头号嫌疑。
         if (!timingServer.start()) {
@@ -1624,9 +1703,11 @@ class AirPlayClient(
                     contentType = "application/x-apple-binary-plist",
                 )
             } catch (error: IOException) {
+                lastSetupStatusLine = "IO: ${error.message ?: error.javaClass.simpleName}"
                 log("AIRPLAY: SETUP 失败 - ${error.message}")
                 return null
             }
+        lastSetupStatusLine = statusLine
         if (!statusLine.contains("200")) {
             log("AIRPLAY: SETUP 应答 [$statusLine]（自报 deviceID=$deviceId）")
             // 接收端拒绝时**必须**把响应头与正文打出来：403 的成因（设备过滤 /
@@ -3096,8 +3177,8 @@ class AirPlayClient(
         /** 车机音量 ≤ 这个值（dB）视为静音位（AirPlay 里 -144 约等于全静音）。 */
         private const val MUTE_THRESHOLD_DB = -100f
 
-        /** 检测到静音位时抬到的音量（dB，0=最大；-25 属于中等偏小，不至于炸响）。 */
-        private const val SAFE_VOLUME_DB = -25.0f
+        /** 检测到静音位时抬到的音量（dB，0=单位增益不额外压增益）。 */
+        private const val SAFE_VOLUME_DB = 0.0f
 
         /** 解析 `volume: -12.345678` 这类文本参数。 */
         private val VOLUME_REGEX = Regex("volume:\\s*(-?[0-9.]+)")
@@ -3503,7 +3584,7 @@ class AirPlayClient(
                     request(
                         "GET_PARAMETER",
                         url,
-                        "volume".toByteArray(Charsets.US_ASCII),
+                        "volume\r\n".toByteArray(Charsets.US_ASCII),
                         timeoutMillis = 4_000,
                         contentType = "text/parameters",
                     )
@@ -3524,7 +3605,8 @@ class AirPlayClient(
         // 原来的实现直接 return，等于整个会话从没设置过接收端音量——若车机 AirPlay
         // 增益停在静音位，症状就是「数据在流、喇叭无声」，而我们连日志都拿不到。
         try {
-            val payload = String.format(java.util.Locale.US, "volume: %.6f", SAFE_VOLUME_DB)
+            // text/parameters 每行以 CRLF 收尾，避免部分车机判 456 Header Field Not Valid
+            val payload = String.format(java.util.Locale.US, "volume: %.6f\r\n", SAFE_VOLUME_DB)
             val (status, body) =
                 request(
                     "SET_PARAMETER",
@@ -4411,6 +4493,21 @@ class AirPlayClient(
         setup: SetupInfo,
         onCommand: (Map<*, *>) -> Unit = {},
     ): Boolean {
+        lastEventSessionKey = sessionKey
+        lastEventSetup = setup
+        lastEventCommandHandler = onCommand
+        synchronized(eventReconnectLock) {
+            eventReconnectGeneration++
+        }
+        return openEventChannel(sessionKey, setup, onCommand, isReconnect = false)
+    }
+
+    private fun openEventChannel(
+        sessionKey: ByteArray?,
+        setup: SetupInfo,
+        onCommand: (Map<*, *>) -> Unit,
+        isReconnect: Boolean,
+    ): Boolean {
         if (setup.eventPort == 0) {
             log("EVENT: SETUP 未提供 eventPort，跳过")
             return false
@@ -4625,8 +4722,10 @@ class AirPlayClient(
             // 端口**拒绝**（不是超时）是车机那半边没在监听的硬证据：交给「车机端 CarPlay
             // 是否已退出」的判定，与「本轮要不到 0x4301」同时成立即可判死（CarPlayUplinkHealth）。
             val reason = error.message.orEmpty()
-            if (reason.contains("ECONNREFUSED", ignoreCase = true) ||
-                reason.contains("Connection refused", ignoreCase = true)
+            // 会话中途后台重连事件口的拒绝不计入「车机 CarPlay 已退出」健康判据。
+            if (!isReconnect &&
+                (reason.contains("ECONNREFUSED", ignoreCase = true) ||
+                    reason.contains("Connection refused", ignoreCase = true))
             ) {
                 CarPlayUplinkHealth.notePortRefused()
             }

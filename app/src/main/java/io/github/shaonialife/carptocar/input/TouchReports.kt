@@ -75,6 +75,85 @@ object TouchReports {
         return if (fingerCollections <= 1) Format.SINGLE_ABSOLUTE else Format.MULTI_SLOT
     }
 
+    /**
+     * 从触摸 HID 描述符读取 X/Y 的 Logical Maximum（逻辑坐标上限，例如别克 B233 的 3082×814）。
+     *
+     * 为什么需要：部分车机（通用 Cinemo B233，画布 1972×520）的触摸 HID 上报域**不是**
+     * 屏幕像素域——描述符声明 Generic Desktop X(0x30)/Y(0x31) Logical Maximum = 3082/814，
+     * 实点最右报 ~3000。若按像素原样透传再 `coerceIn(0, viewW-1)`，触点会大片落到右边缘/下边缘。
+     *
+     * 解析规则（HID 1.11 标准短前缀）：
+     *  - 跟踪全局 Usage Page（type=1 tag=0）、Logical Maximum（type=1 tag=2）；
+     *  - 跟踪本地 Usage 列表（type=2 tag=0），每个 Main item（type=0）结算后清空；
+     *  - 只收 Usage Page = 0x01（Generic Desktop）下 usage 0x30/0x31 所在 Input/Output/Feature 项的 Logical Maximum。
+     *
+     * 找不到完整 X/Y 或非正值返回 null（调用方回退到原逻辑）。
+     */
+    fun logicalMaxFromDescriptor(descriptor: ByteArray): Pair<Int, Int>? {
+        var page = 0
+        var logicalMax = 0
+        var usages = mutableListOf<Int>()
+        var usageMin = -1
+        var maxX: Int? = null
+        var maxY: Int? = null
+        var index = 0
+        while (index < descriptor.size) {
+            val prefix = descriptor[index].toInt() and 0xFF
+            // 长前缀项（0xFE size tag ...）：长度在后续两字节，没有标准短 tag 语义，直接跳过
+            if (prefix == 0xFE) {
+                if (index + 2 >= descriptor.size) break
+                val longSize = descriptor[index + 1].toInt() and 0xFF
+                index += 3 + longSize
+                continue
+            }
+            val sizeCode = prefix and 0x03
+            val dataBytes =
+                when (sizeCode) {
+                    0 -> 0
+                    1 -> 1
+                    2 -> 2
+                    else -> 4
+                }
+            if (index + 1 + dataBytes > descriptor.size) break
+            val type = (prefix shr 2) and 0x03
+            val tag = (prefix shr 4) and 0x0F
+            var value = 0L
+            for (offset in 0 until dataBytes) {
+                value = value or ((descriptor[index + 1 + offset].toLong() and 0xFF) shl (8 * offset))
+            }
+            index += 1 + dataBytes
+            when (type) {
+                // Global
+                1 -> when (tag) {
+                    0x0 -> page = value.toInt()
+                    0x2 -> logicalMax = value.toInt()
+                }
+                // Local
+                2 -> when (tag) {
+                    0x0 -> usages.add(value.toInt())
+                    0x1 -> usageMin = value.toInt()
+                }
+                // Main：Collection(0xA)/End Collection(0xC) 也会消费掉本地项，一并清空
+                0 -> {
+                    if (tag != 0xA && tag != 0xC && page == 0x01) {
+                        val axisUsages = if (usages.isNotEmpty()) usages else listOf(usageMin)
+                        for (u in axisUsages) {
+                            when (u) {
+                                0x30 -> if (logicalMax > 0) maxX = logicalMax
+                                0x31 -> if (logicalMax > 0) maxY = logicalMax
+                            }
+                        }
+                    }
+                    usages = mutableListOf()
+                    usageMin = -1
+                }
+            }
+        }
+        val x = maxX ?: return null
+        val y = maxY ?: return null
+        return if (x > 0 && y > 0) x to y else null
+    }
+
     private fun countOccurrences(
         haystack: ByteArray,
         needle: ByteArray,

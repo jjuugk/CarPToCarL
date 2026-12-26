@@ -31,6 +31,8 @@ object CarIdlePolicy {
      */
     const val STREAMING_RECHECK_MILLIS = 10_000L
     const val UI_RECHECK_MILLIS = 30_000L
+    const val CAR_WIFI_RECHECK_MILLIS = 20_000L
+    const val RECOVERING_RECHECK_MILLIS = 15_000L
 
     enum class Verdict {
         /** 该关了：没链路、没画面、用户也没在看界面。 */
@@ -42,6 +44,12 @@ object CarIdlePolicy {
         /** 蓝牙断了但画面还在送（镜像走 WiFi）——不杀，用户正在用。 */
         STREAMING,
 
+        /** 蓝牙断了但手机仍连着车机热点——车机没走远（如车机热点重启后自恢复），不杀。 */
+        CAR_WIFI,
+
+        /** 用户仍要这场会话、自动重连仍在推进——30 秒窗口不够，不能退进程截断恢复。 */
+        RECOVERING,
+
         /** 用户正开着界面在看（前台可见）——停在会话这一层，不关进程。 */
         UI_VISIBLE,
     }
@@ -50,15 +58,21 @@ object CarIdlePolicy {
      * @param aclConnected 目标车机的 ACL 链路当前是否连着（由广播维护，跨进程存活）
      * @param streaming 画面是否真的在往车机送
      * @param uiVisible 界面此刻是否在前台（用户正看着手机时不该把进程掐掉）
+     * @param carWifiConnected 手机此刻是否仍连着已知车机热点（链路重启后蓝牙可能先断而热点自恢复）
+     * @param recovering 会话意图仍在且未进入空闲监听/手动取消（自动重连中）
      */
     fun onIdleTimeout(
         aclConnected: Boolean,
         streaming: Boolean,
         uiVisible: Boolean,
+        carWifiConnected: Boolean = false,
+        recovering: Boolean = false,
     ): Verdict =
         when {
             aclConnected -> Verdict.STILL_CONNECTED
             streaming -> Verdict.STREAMING
+            carWifiConnected -> Verdict.CAR_WIFI
+            recovering -> Verdict.RECOVERING
             uiVisible -> Verdict.UI_VISIBLE
             else -> Verdict.CLOSE
         }
@@ -74,6 +88,8 @@ object CarIdlePolicy {
     fun recheckDelayMillis(verdict: Verdict): Long? =
         when (verdict) {
             Verdict.STREAMING -> STREAMING_RECHECK_MILLIS
+            Verdict.CAR_WIFI -> CAR_WIFI_RECHECK_MILLIS
+            Verdict.RECOVERING -> RECOVERING_RECHECK_MILLIS
             Verdict.UI_VISIBLE -> UI_RECHECK_MILLIS
             Verdict.STILL_CONNECTED, Verdict.CLOSE -> null
         }

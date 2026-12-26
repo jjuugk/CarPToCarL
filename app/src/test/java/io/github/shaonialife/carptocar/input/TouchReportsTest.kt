@@ -288,6 +288,42 @@ class TouchReportsTest {
     }
 
     @Test
+    fun buickLogicalMaxParsedFromDescriptor() {
+        // 别克 B233 实车 62B 触摸描述符：X Logical Max = 0x0c0a = 3082，Y = 0x032e = 814
+        val buick =
+            byteArrayOf(
+                0x05, 0x0d, 0x09, 0x04, 0xa1.toByte(), 0x01, 0x05, 0x0d, 0x09, 0x22,
+                0xa1.toByte(), 0x02, 0x05, 0x0d, 0x09, 0x33, 0x15, 0x00, 0x25, 0x01,
+                0x75, 0x01, 0x95.toByte(), 0x01, 0x81.toByte(), 0x02, 0x75, 0x07, 0x95.toByte(),
+                0x01, 0x81.toByte(), 0x01, 0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26,
+                0x0a, 0x0c, 0x75, 0x10, 0x95.toByte(), 0x01, 0x81.toByte(), 0x02, 0x09,
+                0x31, 0x15, 0x00, 0x26, 0x2e, 0x03, 0x75, 0x10, 0x95.toByte(), 0x01,
+                0x81.toByte(), 0x02, 0xc0.toByte(), 0xc0.toByte(),
+            )
+        assertEquals(62, buick.size)
+        assertEquals(3082 to 814, TouchReports.logicalMaxFromDescriptor(buick))
+        assertEquals(TouchReports.Format.SINGLE_ABSOLUTE, TouchReports.formatFromDescriptor(buick))
+    }
+
+    @Test
+    fun audiAndDiplayLogicalMaxParsed() {
+        assertEquals(1412 to 654, TouchReports.logicalMaxFromDescriptor(audiTouchDescriptor))
+        assertEquals(1412 to 654, TouchReports.logicalMaxFromDescriptor(diplayTouchDescriptor))
+    }
+
+    @Test
+    fun nonTouchDescriptorHasNoLogicalMax() {
+        // 媒体键 Consumer 描述符没有 Generic Desktop 0x30/0x31，应返回 null
+        val consumer =
+            byteArrayOf(
+                0x05, 0x0c, 0x09, 0x01, 0xa1.toByte(), 0x01, 0x15, 0x00, 0x25, 0x01,
+                0x75, 0x01, 0x95.toByte(), 0x05, 0x09, 0xb0.toByte(), 0x09, 0xb1.toByte(),
+                0x81.toByte(), 0x02, 0xc0.toByte(),
+            )
+        assertNull(TouchReports.logicalMaxFromDescriptor(consumer))
+    }
+
+    @Test
     fun lengthFallbackWhenDescriptorMissing() {
         // 描述符不可得：5B → 单指；12B → 多槽；其它 → 不解析
         assertEquals(1, TouchReports.parse(byteArrayOf(0x01, 0x00, 0x02, 0x00, 0x01), null)!!.size)

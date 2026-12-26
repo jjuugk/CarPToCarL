@@ -84,7 +84,12 @@ class ReconnectGate(
     fun clearAttempt(): Unit = synchronized(lock) { attempt = 0 }
 
     companion object {
-        /** 3s 覆盖「刚被拆可重进」，10s 覆盖「车机重启 AirPlay 服务」，30s 覆盖「端口关掉再开」。 */
-        val DEFAULT_BACKOFF_MILLIS = longArrayOf(3_000L, 10_000L, 30_000L)
+        /**
+         * 8 档有界退避（总跨度约 4 分钟，单次间隔封顶 60s）：
+         * 3s 覆盖「刚被拆可重进」，8~30s 覆盖「车机 AirPlay 服务重启」，45~60s 覆盖「车机热点/CarPlay 栈自恢复」。
+         * 拉长间隔而不加密频率，既给车机自愈留出时间，又避免 70 秒内用完预算后永久停手。
+         */
+        val DEFAULT_BACKOFF_MILLIS =
+            longArrayOf(3_000L, 8_000L, 15_000L, 30_000L, 45_000L, 60_000L, 60_000L, 60_000L)
     }
 }

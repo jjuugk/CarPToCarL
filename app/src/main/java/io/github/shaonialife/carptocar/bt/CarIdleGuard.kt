@@ -110,6 +110,8 @@ object CarIdleGuard {
                 aclConnected = CarApproachPrefs.aclConnected(context),
                 streaming = SessionController.isStreaming(),
                 uiVisible = AppUiPresence.isVisible,
+                carWifiConnected = SessionController.isOnKnownCarWifi(),
+                recovering = SessionController.isAutoConnectWanted(),
             )
         if (verdict != CarIdlePolicy.Verdict.CLOSE) {
             // 2026-11-30：不能「一次判定定终身」。旧实现判到 STREAMING 就直接 return，
@@ -124,6 +126,16 @@ object CarIdleGuard {
                         DebugFileLog.append(
                             context,
                             "IDLE: 车机蓝牙已断开，但画面仍在推送——暂不退出进程，${delay}ms 后复查",
+                        )
+                    CarIdlePolicy.Verdict.CAR_WIFI ->
+                        DebugFileLog.append(
+                            context,
+                            "IDLE: 车机蓝牙暂断但手机仍在车机热点上（车机未远离/热点恢复中）——暂不退出进程，${delay}ms 后复查",
+                        )
+                    CarIdlePolicy.Verdict.RECOVERING ->
+                        DebugFileLog.append(
+                            context,
+                            "IDLE: 车机蓝牙暂断但自动连接意图仍在恢复中——暂不退出进程，${delay}ms 后复查",
                         )
                     CarIdlePolicy.Verdict.UI_VISIBLE ->
                         DebugFileLog.append(

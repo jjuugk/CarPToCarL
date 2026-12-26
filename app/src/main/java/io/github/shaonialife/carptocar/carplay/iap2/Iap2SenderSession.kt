@@ -1,8 +1,10 @@
 package io.github.shaonialife.carptocar.carplay.iap2
 
+import io.github.shaonialife.carptocar.buick.B233Identity
 import io.github.shaonialife.carptocar.carplay.ProtocolGeneration
 import io.github.shaonialife.carptocar.carplay.transport.Iap2LinkChannel
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
+import io.github.shaonialife.carptocar.util.DeviceIdentity
 import io.github.shaonialife.carptocar.util.SessionTrace
 import java.io.IOException
 import java.security.SecureRandom
@@ -172,6 +174,24 @@ class Iap2SenderSession(
      * 合成一个字段会让以后调报文体阶梯时误伤链路预算（2026-11-14）。
      */
     private var cinemoStack = false
+
+    /** 本轮车机是否判定为别克 B233（E5 平台），走专用建链。 */
+    private var buickB233 = false
+
+    /**
+     * 本轮身份是否为别克 E5（model 含 b233）。
+     *
+     * 比 [buickB233] 窄：问候对齐（0x4E0D 照发 / 顺序 / 设备名 / zh-CN / 2s HID 等待 /
+     * 握手期 0x5001 抑制）的成功实测均来自 B233；E2LB 走 [buickB233] 的报文体/MFi 规则，
+     * 但不改动其问候顺序。
+     */
+    private var buickE5 = false
+
+    /** 握手是否已完成（0x4301 已到）：未完成前抑制主动补推 0x5001。 */
+    private var buickPhase1Done = false
+
+    /** 握手期 0x5001 抑制日志每轮只打一条。 */
+    private var buickPushSuppressedLogged = false
 
     /**
      * 车机在 0x1D01「可收清单」里是否声明了 0x4300。
@@ -488,6 +508,50 @@ class Iap2SenderSession(
         /** 0x4301 原始体日志上限（Audi 实测 261B，完整记录；异常大的只截前段）。 */
         const val START_SESSION_RAW_LOG_BYTES = 1_024
 
+        // ---- 别克 E5（B233）专用 ----
+
+        /** B233 的 MFi 挑战长度：精确 32 字节，长度不符车机直接断链。 */
+        const val BUICK_MFI_CHALLENGE_BYTES = 32
+
+        /** B233 的 MFi 应答窗口（实测应答在亚秒级，给 5 秒容错）。 */
+        const val BUICK_MFI_WINDOW_MS = 5_000L
+
+        /** 合法蓝牙 MAC 形态（B233 会用 group1 里的 MAC 与 RFCOMM 对端比对）。 */
+        val LOCAL_MAC_PATTERN = Regex("(?i)^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+
+        /** 占位 MAC：构造出来必然是假标识，宁可报错也不发。 */
+        val PLACEHOLDER_MACS = listOf("02:00:00:00:00:00", "00:00:00:00:00:00")
+
+        /** B233 等 0x4301 的总窗口（判负提前闸见 awaitBuickStartSession）。 */
+        const val BUICK_START_SESSION_WAIT_NANOS = 30_000_000_000L
+
+        /** B233 等 0x4301 时的轮询/重发间隔。 */
+        const val BUICK_AVAILABILITY_POLL_MILLIS = 750L
+
+        /** B233 问候后等 0x6800 StartHID 的窗口（成功实测时序组成部分）。 */
+        const val BUICK_HID_WAIT_NANOS = 2_000_000_000L
+
+        /** 连续多少次轮询对端控制帧零增长即判定会话层未消费，提前结束本轮。 */
+        const val BUICK_SILENT_POLL_ABORT = 4
+
+        /**
+         * B233 收到 0x4300 后的早期判负窗口：实测成功全部在 1.5s 内回 0x4301，
+         * 超过 6s 仍无 0x4301 基本不会成功，提前结束本轮从安静期重开。
+         */
+        const val BUICK_EARLY_DOOM_MILLIS = 6_000L
+
+        /** 发 0x4300 前的固定 settle：让问候组在途帧先落地。 */
+        const val BUICK_PRE_AVAILABILITY_SETTLE_MS = 300L
+
+        /** 固定 settle 后的 ACK 排空上限（问候组走完 ACK 立即放行）。 */
+        const val BUICK_ACK_DRAIN_EXTRA_MS = 700L
+
+        /** ACK 排空检查粒度。 */
+        const val BUICK_ACK_DRAIN_POLL_MS = 50L
+
+        /** 发 0x4300 之后的硬静默：期间发其它控制帧会让车机放弃本轮握手。 */
+        const val BUICK_POST_AVAILABILITY_SETTLE_MS = 1_500L
+
         /**
          * `0x4300` 走「等确认」时允许的重传次数（不含首发）。
          *
@@ -651,7 +715,17 @@ class Iap2SenderSession(
      * （见 [AvailabilityRetryBudget]），与实测行为（0x4300 正常 ACK、走标准无线 CarPlay）
      * 完全不符。
      */
-    fun run(timeoutMillis: Long = 60_000L): CarPlayEndpoint {
+    fun run(timeoutMillis: Long = 60_000L): CarPlayEndpoint =
+        try {
+            runInternal(timeoutMillis)
+        } catch (error: Throwable) {
+            // 建链未成功时清掉 B233 标志，避免后续未建链的 AirPlay/视图逻辑误用 B233 专属策略。
+            B233Identity.sessionConfirmed = false
+            throw error
+        }
+
+    private fun runInternal(timeoutMillis: Long): CarPlayEndpoint {
+        B233Identity.sessionConfirmed = false
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
         if (!channel.awaitReady(remainingMillis(deadline))) {
             throw IOException("iAP2 链路协商超时")
@@ -716,6 +790,20 @@ class Iap2SenderSession(
         // 0x4300 报文体形态的按车机试错记忆（见 AvailabilityBodyMemory 文档：
         // 别克 E2LB 收到新版嵌套体后控制会话直接停摆）。无 Context（单测）时固定新版。
         receiverIdentity = identityText
+        // 别克 B233 识别必须在 MFi 之前：MFi 只收 32B 单档，后续 0x5702/0x4300/静默窗口都依赖此判定。
+        // 单测 mock 身份不含三重标记，不会误触。
+        buickB233 = B233Identity.confirmsB233(identityText)
+        buickE5 = buickB233 && identityText.lowercase().contains("b233")
+        B233Identity.sessionConfirmed = buickB233
+        buickPhase1Done = false
+        buickPushSuppressedLogged = false
+        AccessoryDeclaration.buickE5WirelessExempt = buickE5
+        if (buickB233) {
+            log(
+                "iap2 识别为别克 B233（$identityText）——走专用建链：MFi 严格 32B、不发 0x5702、" +
+                    "0x4300 用双 group、0x4300 前后静默窗口",
+            )
+        }
         // 通用系（General Motors / Cinemo 组件栈）：0x4300 优先试「双标识体」。
         cinemoStack = isCinemoStack(identification.body, identityText)
         preferDualAvailability = cinemoStack
@@ -724,7 +812,10 @@ class Iap2SenderSession(
         // 只有真机（有 Context，可持久化）才启用阶梯；单测/纯 JVM 固定新版嵌套体，
         // 协议时序与改动前完全一致（也让用例之间不会通过进程内记忆互相污染）。
         availabilityVariant =
-            if (context == null) {
+            if (buickB233) {
+                // B233 不走试错阶梯：0x4300 固定双 group（sendBuickAvailability）。
+                null
+            } else if (context == null) {
                 null
             } else {
                 AvailabilityBodyMemory.nextVariant(
@@ -757,7 +848,8 @@ class Iap2SenderSession(
         // 通用系 Cinemo（BUICK_8948/E2LB）恰好在发送清单里列了 0xAA06，而我们一直直接要证书，
         // 车机那条「发序列号」的分支从头到尾没被触发过（2026-11-07 12:45 日志）。
         val wantsAuthSerial =
-            wifiGen == ReceiverProfile.WifiGen.NEW &&
+            !buickB233 &&
+                wifiGen == ReceiverProfile.WifiGen.NEW &&
                 accessoryDeclaresSend(Iap2MessageIds.MFI_AUTH_SERIAL_NUMBER) == true
         if (wantsAuthSerial) {
             send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, Iap2Csm.param(0, ByteArray(0)))
@@ -794,7 +886,12 @@ class Iap2SenderSession(
         //    32B→20B 的会话全部卡死，20B→（记忆命中）的会话全部秒通。
         //  - 测试台 DiPlay（Carlinkit AuthV3 EC 身份）：**只接受精确 32B**，长度不符直接断链。
         // 全部无应答也不中止——我们不校验签名（0xAA05 自报），由 0x5702 是否应答判定放行。
-        runMfiChallenge(deadline, prefer20First = legacyCar, receiverKey = identityText)
+        runMfiChallenge(
+            deadline,
+            prefer20First = legacyCar,
+            receiverKey = identityText,
+            buickStrict = buickB233,
+        )
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
         log("iap2 tx=0xaa05 authentication-succeeded（自报）")
 
@@ -808,6 +905,9 @@ class Iap2SenderSession(
         // ---- 订阅与 HID：0x6800 纯事件驱动应答 ----
         // 晚到的 0x6800 在 expectOrNull 与 pumpIncomingForever 中均会就地应答 0x6801，
         // 不再在问候后按固定墙钟空等（避免拖慢 0x5702/0x4300 并与 Wi-Fi ctrl-int 产生竞态）。
+        // 别克 E5（B233）例外：成功实测问候后固定有约 2s 的 StartHID 等待再发 0x4300，
+        // 属于握手时序的一部分，仅 model=b233 恢复这段等待。
+        if (buickE5) awaitOptionalHid(deadline)
 
         // ---- WiFi 配置交换（两代协议）----
         // 旧协议（0x5702 → 0x5703）：手机请求，车机回 AP 明文——Audi MIB3 走这条。
@@ -830,9 +930,13 @@ class Iap2SenderSession(
         // 于是「0x4300 把它打停」永远被判成「还在回帧」（2026-11-10 BUICK_3138 实证）。
         var dataFramesBeforeAvailability = 0
         var availabilitySent = false
-        val legacyWifiExchange = wifiGen != ReceiverProfile.WifiGen.NEW
+        val legacyWifiExchange = !buickB233 && wifiGen != ReceiverProfile.WifiGen.NEW
         val wifiFromExchange: WifiConfiguration? =
-            if (!legacyWifiExchange) {
+            if (buickB233) {
+                // B233 未声明可收 0x5702，AP 信息只从 0x4301 取。
+                log("iap2 别克 B233 跳过 0x5702（车机未声明可收）——AP 信息只从 0x4301 取")
+                null
+            } else if (!legacyWifiExchange) {
                 log(
                     "iap2 画像判 wifiGen=NEW（未声明 0x57xx、AP 信息由 0x4301 自带；收 0x5702=" +
                         "${declaresReceiveWifi ?: "未知"} 发 0x5703=${declaresSendWifi ?: "未知"}）" +
@@ -922,8 +1026,29 @@ class Iap2SenderSession(
             dataFramesBeforeAvailability = channel.peerDataFrameCount
             // 催问的静默基线另用全部控制帧：它衡量的是「RFCOMM 上还有没有东西回来」。
             lastNudgePeerFrames = channel.peerFrameCount
+            if (buickB233) {
+                // 发前 settle + 未 ACK 排空 + 挂起旧帧重传：避免 RTO 重传跨进 0x4300 后的静默窗口。
+                sleepQuietly(BUICK_PRE_AVAILABILITY_SETTLE_MS)
+                val drainDeadline = System.nanoTime() + BUICK_ACK_DRAIN_EXTRA_MS * 1_000_000L
+                while (channel.hasUnacknowledged() && System.nanoTime() < drainDeadline) {
+                    if (!channel.isAlive) throw IOException("别克 B233：发 0x4300 之前链路已断开")
+                    sleepQuietly(BUICK_ACK_DRAIN_POLL_MS)
+                }
+                if (!channel.isAlive) throw IOException("别克 B233：发 0x4300 之前链路已断开")
+                val suspended = channel.suspendRetransmission()
+                if (suspended > 0) {
+                    log("iap2 别克 B233：0x4300 静默窗口开启——挂起 $suspended 个未 ACK 旧帧的重传")
+                }
+            }
             noteAvailabilitySendBegan()
             sendAvailability()
+            if (buickB233) {
+                // 发后 1.5s 硬静默：不轮询、不重传、不就地应答。
+                sleepQuietly(BUICK_POST_AVAILABILITY_SETTLE_MS)
+                if (!channel.isAlive) {
+                    throw IOException("别克 B233：0x4300 之后链路被车机断开（不接受该报文形态）")
+                }
+            }
         } else {
             log("iap2 0x4300 已在 0x5702 之后提前发出——此处不重发（0x4301 若早到已在暂存区）")
         }
@@ -933,7 +1058,11 @@ class Iap2SenderSession(
         // 有能力的车机清单漏列 0x4301 是可能的；参24 都没有的车机等多久都不会发
         // （2026-11-15 宝马 iD8.5 九轮实证：全部 `0x4301=不发`，等 0x4301 用时 0.0s）。
         val startSessionWindow =
-            if (wifiFromExchange == null) START_SESSION_WAIT_NEW_PROTOCOL_NANOS else START_SESSION_WAIT_NANOS
+            when {
+                buickB233 -> BUICK_START_SESSION_WAIT_NANOS
+                wifiFromExchange == null -> START_SESSION_WAIT_NEW_PROTOCOL_NANOS
+                else -> START_SESSION_WAIT_NANOS
+            }
         val undeclaredStartSession = declaresStartSession == false
         val wirelessCarPlayDeclared = AccessoryDeclaration.components().wirelessCarPlayDeclared
         val giveUndeclaredAChance =
@@ -942,7 +1071,22 @@ class Iap2SenderSession(
                 wifiFromExchange == null &&
                 wirelessCarPlayDeclared
         var startSession: Iap2Csm.Frame? = null
-        if (undeclaredStartSession && !giveUndeclaredAChance) {
+        if (buickB233) {
+            // B233 专用等待：750ms 切片轮询，不用 expectOrNull（避免窗口内就地应答 0x6800）。
+            startSession = awaitBuickStartSession(deadline, startSessionWindow, dataFramesBeforeAvailability)
+            if (startSession == null) {
+                noteAvailabilitySilence(dataFramesBeforeAvailability, startSessionWindow)
+                throw IOException(
+                    "别克 B233：发出 0x4300 后 ${startSessionWindow / 1_000_000}ms 内未收到 0x4301" +
+                        "（对端 marker 增长=${channel.peerMarkerCount}、" +
+                        "对端帧数=${channel.peerFrameCount - dataFramesBeforeAvailability}、" +
+                        "链路存活=${channel.isAlive}）——车机不接受该报文形态或 CarPlay 组件未拉起",
+                )
+            }
+            channel.resumeRetransmission()
+            buickPhase1Done = true
+            log("iap2 别克 B233：收到 0x4301——静默窗口结束，恢复 LINK 重传")
+        } else if (undeclaredStartSession && !giveUndeclaredAChance) {
             log(
                 "iap2 车机未声明会发 0x4301——跳过等待（参24 无线CarPlay组件=" +
                     (if (wirelessCarPlayDeclared) "已声明" else "未声明") +
@@ -1497,7 +1641,9 @@ class Iap2SenderSession(
         // 严格模式（AccessoryDeclaration.noteSend）已覆盖同一判据；这里保留首道闸，
         // 是因为它决定 `sent` 计数与「跳过了哪条」的日志措辞——出口那道只会记 WARN。
         val sendWirelessUpdate =
-            !modernBootstrap || accessoryDeclaresReceive(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE) != false
+            buickE5 ||
+                !modernBootstrap ||
+                accessoryDeclaresReceive(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE) != false
         if (sendWirelessUpdate) {
             send(Iap2MessageIds.WIRELESS_CARPLAY_UPDATE, Iap2Csm.u8(0, 1))
             sent += Iap2MessageIds.WIRELESS_CARPLAY_UPDATE
@@ -1508,7 +1654,7 @@ class Iap2SenderSession(
         // 按声明规范化（zh-CN → zh、en_US → en）；无声明/非法声明时保留原兜底
         // （新代 zh、旧代 zh-CN，奥迪侧已按这个串跑通，不动）。
         val fallbackLanguage = if (wifiGen == ReceiverProfile.WifiGen.NEW) "zh" else "zh-CN"
-        val language = AccessoryDeclaration.deviceLanguage(fallbackLanguage)
+        val language = if (buickE5) "zh-CN" else AccessoryDeclaration.deviceLanguage(fallbackLanguage)
         log(
             "iap2 0x4E0A 语言=$language（车机声明=" +
                 (AccessoryDeclaration.components().currentLanguage ?: "未提供") +
@@ -1525,12 +1671,21 @@ class Iap2SenderSession(
                 Iap2Csm.u16(1, timezoneMinutes and 0xFFFF) +
                 Iap2Csm.u8(2, 0)
         val languageUpdate = Iap2Csm.string(0, language)
-        val nameUpdate = Iap2Csm.string(0, deviceName)
+        val greetingName = if (buickE5 && context != null) DeviceIdentity.deviceName(context) else deviceName
+        val nameUpdate = Iap2Csm.string(0, greetingName)
         // 顺序不是随便排的：真 iPhone / 参考实现的 modernBootstrap 是
         // UUID → 时间 → 语言 → 名称（先给身份，再给环境，最后给名字）。
         // 我们此前一直是 语言 → 名称 → 时间 → UUID，车机若按位置推进状态机就会走岔。
         val ordered =
-            if (wifiGen == ReceiverProfile.WifiGen.NEW) {
+            if (buickE5) {
+                // B233 成功形态：0x4E0D 已在上面单独发过一次，这里按 语言 → 名称 → 时间 → UUID。
+                listOf(
+                    Iap2MessageIds.DEVICE_LANGUAGE_UPDATE to languageUpdate,
+                    Iap2MessageIds.DEVICE_INFORMATION_UPDATE to nameUpdate,
+                    Iap2MessageIds.DEVICE_TIME_UPDATE to timeUpdate,
+                    Iap2MessageIds.DEVICE_UUID_UPDATE to uuidUpdate,
+                )
+            } else if (wifiGen == ReceiverProfile.WifiGen.NEW) {
                 listOf(
                     Iap2MessageIds.DEVICE_UUID_UPDATE to uuidUpdate,
                     Iap2MessageIds.DEVICE_TIME_UPDATE to timeUpdate,
@@ -1552,7 +1707,7 @@ class Iap2SenderSession(
         val tag = if (force) "（补发）" else ""
         log(
             "iap2 tx=" + sent.joinToString("/") { "0x%04x".format(it) } +
-                " 设备状态问候$tag（name=$deviceName mac=$bluetoothMac lang=$language）",
+                " 设备状态问候$tag（name=$greetingName mac=$bluetoothMac lang=$language）",
         )
     }
 
@@ -1699,7 +1854,8 @@ class Iap2SenderSession(
         // 0xAA06 那一步的状态要重置：expectOrNull 用它判断「完整证书是否已经在要」
         fullCertificateRequested = false
         val wantsAuthSerial =
-            wifiGen == ReceiverProfile.WifiGen.NEW &&
+            !buickB233 &&
+                wifiGen == ReceiverProfile.WifiGen.NEW &&
                 accessoryDeclaresSend(Iap2MessageIds.MFI_AUTH_SERIAL_NUMBER) == true
         if (wantsAuthSerial) {
             send(Iap2MessageIds.MFI_REQUEST_CERTIFICATE, Iap2Csm.param(0, ByteArray(0)))
@@ -1713,7 +1869,7 @@ class Iap2SenderSession(
         // 挑战可能要多档试（32/20/16B），窗口按整段给而不是单步 3 秒
         val challengeDeadline = minOf(deadline, System.nanoTime() + REAUTH_CHALLENGE_BUDGET_MILLIS * 1_000_000L)
         val legacyCar = LEGACY_RECEIVER_MARKERS.any { receiverIdentity.contains(it) }
-        runMfiChallenge(challengeDeadline, prefer20First = legacyCar, receiverKey = receiverIdentity)
+        runMfiChallenge(challengeDeadline, prefer20First = legacyCar, receiverKey = receiverIdentity, buickStrict = buickB233)
         send(Iap2MessageIds.MFI_AUTHENTICATION_SUCCEEDED)
         log("iap2 重认证完成（tx=0xaa05）——重发设备状态问候与 0x4300")
         sendDeviceStateGreetings()
@@ -1740,7 +1896,30 @@ class Iap2SenderSession(
      * 这一帧改走「等确认 + 有限重传」。见该方法的注释——这是唯一的热点交换入口，
      * 丢掉它整条链就停在「等 0x4301」上，而车机此时还活得好好的。
      */
+    /** B233 问候后等 0x6800 StartHID（最多 [BUICK_HID_WAIT_NANOS]）。 */
+    private fun awaitOptionalHid(deadline: Long) {
+        if (accessoryDeclaresSend(Iap2MessageIds.START_HID) == false) {
+            log("iap2 车机未声明会发 0x6800 StartHID——跳过 2s 等待")
+            return
+        }
+        val frame =
+            expectOrNull(
+                Iap2MessageIds.START_HID,
+                minOf(deadline, System.nanoTime() + BUICK_HID_WAIT_NANOS),
+            )
+        if (frame != null) {
+            respondToStartHid(frame, "B233 问候后等待")
+            return
+        }
+        if (!channel.isAlive) return
+        log("iap2 ${BUICK_HID_WAIT_NANOS / 1_000_000_000}s 内未收到 0x6800 StartHID（车机声明会发，可能等 0x4300 之后才开 HID）——继续")
+    }
+
     private fun sendAvailability() {
+        if (buickB233) {
+            sendBuickAvailability()
+            return
+        }
         when (availabilityVariant ?: AvailabilityBodyMemory.Variant.MODERN_NESTED) {
             AvailabilityBodyMemory.Variant.DUAL_GROUPS -> {
                 // 与 link_plus 的 modernBootstrap 完全一致：group0 = 有线标识（00008110+MAC+0000），
@@ -1892,6 +2071,14 @@ class Iap2SenderSession(
      * 线程安全（[sendFireAndForget] 内部经 [Iap2LinkChannel] 同步发送）。
      */
     fun pushNowPlaying() {
+        // B233 握手期（0x4301 未到）抑制主动补推 0x5001：成功实测握手期无媒体补推穿插。
+        if (buickE5 && !buickPhase1Done) {
+            if (!buickPushSuppressedLogged) {
+                buickPushSuppressedLogged = true
+                log("iap2 别克 B233 握手期（0x4301 未到）——抑制 0x5001 主动补推，会话建立后恢复")
+            }
+            return
+        }
         val np = nowPlayingProvider?.invoke() ?: return
         sendNowPlaying(np, "补推")
     }
@@ -2080,11 +2267,183 @@ class Iap2SenderSession(
      * 全部无应答时不抛异常直接返回——我们跳过签名校验，由后续 0x5702 是否获得应答
      * 判定对端是否放行（真车实测无应答后 0xaa05 仍可推进）。
      */
+    /**
+     * 别克 B233 的 0x4300：双 group——group(0) 放设备标识，group(1) 放本机真实蓝牙 MAC。
+     * 车机校验 group1 的 MAC 是否等于 RFCOMM 对端，占位 MAC 宁可抛错也不发。
+     */
+    private fun sendBuickAvailability() {
+        val mac = bluetoothMac.trim()
+        if (!LOCAL_MAC_PATTERN.matches(mac) || PLACEHOLDER_MACS.any { it.equals(mac, ignoreCase = true) }) {
+            throw IOException("别克 B233：本机蓝牙 MAC 非法（$mac），拒绝构造 0x4300")
+        }
+        val body =
+            Iap2Csm.group(
+                0,
+                Iap2Csm.u8(0, 1),
+                Iap2Csm.string(1, carPlayDeviceIdentifier()),
+            ) +
+                Iap2Csm.group(
+                    1,
+                    Iap2Csm.u8(0, 1),
+                    Iap2Csm.string(1, mac),
+                )
+        sendFireAndForget(Iap2MessageIds.CARPLAY_AVAILABILITY, body)
+    }
+
+    /**
+     * B233 的 CarPlay 设备标识：由本机蓝牙 MAC 派生（SHA-256 前 12 字节大写 hex），
+     * 同一台手机上保持稳定，不硬编码任何设备私有 ID。
+     */
+    private fun carPlayDeviceIdentifier(): String {
+        val digest =
+            java.security.MessageDigest
+                .getInstance("SHA-256")
+                .digest(("CarPToCarL-CarPlay:" + bluetoothMac.uppercase()).toByteArray())
+        return digest.take(12).joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+    }
+
+    /**
+     * B233 等 0x4301 的 750ms 切片轮询：不走 [expectOrNull]，非目标帧只暂存不应答，
+     * 避免在 0x4300 静默窗口内向车机发出任何额外控制帧。
+     *
+     * 三道判负闸：6s 早期判负；DETECT marker 增长则回显 DETECT 催协商；连续 4 次
+     * 控制帧零增长提前结束。
+     */
+    private fun awaitBuickStartSession(
+        deadline: Long,
+        windowNanos: Long,
+        dataFramesBefore: Int,
+    ): Iap2Csm.Frame? {
+        pendingFrames.firstOrNull { it.messageId == Iap2MessageIds.CARPLAY_START_SESSION }?.let {
+            pendingFrames.remove(it)
+            return it
+        }
+        val waitDeadline = minOf(deadline, System.nanoTime() + windowNanos)
+        val sentAtNanos = availabilityFirstSentAtNanos
+        var pollCount = 0
+        var markersAtLastPoll = channel.peerMarkerCount
+        var framesAtLastPoll = channel.peerFrameCount
+        var silentPolls = 0
+        var lastPollAtNanos = System.nanoTime()
+        val pollTickMs = BUICK_AVAILABILITY_POLL_MILLIS
+        while (true) {
+            if (System.nanoTime() - lastPollAtNanos >= pollTickMs * 1_000_000L) {
+                lastPollAtNanos = System.nanoTime()
+                if (channel.isAlive) {
+                    if (sentAtNanos > 0L && System.nanoTime() - sentAtNanos >= BUICK_EARLY_DOOM_MILLIS * 1_000_000L) {
+                        val elapsedMs = (System.nanoTime() - sentAtNanos) / 1_000_000L
+                        noteAvailabilitySilence(dataFramesBefore, elapsedMs * 1_000_000L)
+                        throw IOException(
+                            "别克 B233：0x4300 已发出 ${elapsedMs}ms 仍无 0x4301——" +
+                                "按实测提前判负（成功全部 ≤1.5s 回 0x4301），结束本轮从安静期重连；" +
+                                "请确认车机 CarPlay 页在前台或删配对重配；期间已重发 0x4300 $pollCount 次、" +
+                                "链路 DETECT 心跳 ${channel.peerMarkerCount} 个",
+                        )
+                    }
+                    val markers = channel.peerMarkerCount
+                    if (markers > markersAtLastPoll) {
+                        log(
+                            "iap2 别克 B233：车机只发链路 DETECT 心跳" +
+                                "（本轮 +${markers - markersAtLastPoll}，累计 $markers 个）——回显 DETECT 催回协商，暂不重发 0x4300",
+                        )
+                        markersAtLastPoll = markers
+                        runCatching { channel.echoMarker() }
+                    } else {
+                        pollCount++
+                        val frames = channel.peerFrameCount
+                        if (frames > framesAtLastPoll) {
+                            silentPolls = 0
+                            framesAtLastPoll = frames
+                        } else if (++silentPolls >= BUICK_SILENT_POLL_ABORT) {
+                            noteAvailabilitySilence(dataFramesBefore, windowNanos)
+                            throw IOException(
+                                "别克 B233：连续 ${silentPolls * BUICK_AVAILABILITY_POLL_MILLIS / 1_000}s " +
+                                    "对端控制帧零增长（链路活着但不消费 0x4300）——提前结束本轮",
+                            )
+                        }
+                        log("iap2 别克 B233：0x4301 未到，第 $pollCount 次重发 0x4300（${pollTickMs}ms 轮询）")
+                        runCatching { sendBuickAvailability() }
+                    }
+                }
+            }
+            val remainingNanos = waitDeadline - System.nanoTime()
+            if (remainingNanos <= 0) return null
+            val sliceMillis = minOf(pollTickMs, remainingNanos / 1_000_000L).coerceAtLeast(1L)
+            val frame = recvNewFrame(sliceMillis)
+            if (frame == null) {
+                if (!channel.isAlive) return null
+                continue
+            }
+            if (frame.messageId == Iap2MessageIds.CARPLAY_START_SESSION) return frame
+            log(
+                "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
+                    "(${Iap2MessageIds.nameOf(frame.messageId)})，B233 等待期非预期，暂存",
+            )
+            pendingFrames += frame
+            if (pendingFrames.size > maxPendingFrames) {
+                pendingFrames.removeFirst()
+                if (!pendingOverflowLogged) {
+                    pendingOverflowLogged = true
+                    log("iap2 非预期帧暂存区超过 $maxPendingFrames 条——丢弃最旧的")
+                }
+            }
+        }
+    }
+
+    /**
+     * B233 的 MFi 挑战：只发一次精确 32B，不换档、不查记忆；应答超时继续发 0xAA05
+     * 由 0x4301 判定放行（与通用路径一致）。
+     */
+    private fun runBuickMfiChallenge(deadline: Long) {
+        val challenge = ByteArray(BUICK_MFI_CHALLENGE_BYTES).also(random::nextBytes)
+        send(Iap2MessageIds.MFI_REQUEST_CHALLENGE, Iap2Csm.param(0, challenge))
+        log("iap2 tx=0xaa02 challenge=${BUICK_MFI_CHALLENGE_BYTES}B（别克 B233 严格档：只认 32B，不回落 20B/16B）")
+        val window = minOf(System.nanoTime() + BUICK_MFI_WINDOW_MS * 1_000_000L, deadline)
+        while (true) {
+            val remaining = (window - System.nanoTime()) / 1_000_000L
+            if (remaining <= 0) break
+            val frame = recvFrame(remaining) ?: continue
+            when (frame.messageId) {
+                Iap2MessageIds.MFI_RESPONSE -> {
+                    log("iap2 rx=0xaa03 signature bytes=${frame.body.size}（跳过校验）")
+                    return
+                }
+                Iap2MessageIds.MFI_AUTHENTICATION_FAILED -> throw IOException(
+                    "别克 B233 拒绝了 ${BUICK_MFI_CHALLENGE_BYTES}B MFi 挑战（0xAA04）——本轮按失败断开",
+                )
+                else ->
+                    log(
+                        "iap2 rx=0x${frame.messageId.toString(16).padStart(4, '0')} " +
+                            "(${Iap2MessageIds.nameOf(frame.messageId)})",
+                    )
+            }
+        }
+        if (!channel.isAlive) {
+            throw IOException("别克 B233 在 MFi 32B 挑战期间断开了链路（长度不符即为断链信号）")
+        }
+        log("iap2 MFi 32B 挑战在 ${BUICK_MFI_WINDOW_MS}ms 内无应答——继续发 0xaa05（由 0x4301 判定放行）")
+    }
+
+    /** 可中断的静默等待：中断时恢复中断位并返回，由后续 channel.isAlive 兜底。 */
+    private fun sleepQuietly(millis: Long) {
+        try {
+            Thread.sleep(millis)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
     private fun runMfiChallenge(
         deadline: Long,
         prefer20First: Boolean = false,
         receiverKey: String,
+        buickStrict: Boolean = false,
     ) {
+        // 别克 B233 是硬要求档：只认精确 32B，不符立即断链，不回落 20B/16B、不查记忆。
+        if (buickStrict) {
+            runBuickMfiChallenge(deadline)
+            return
+        }
         val baseLengths =
             if (prefer20First) {
                 listOf(MFI_ATTEMPTS[1].first, MFI_ATTEMPTS[0].first, MFI_ATTEMPTS[2].first)

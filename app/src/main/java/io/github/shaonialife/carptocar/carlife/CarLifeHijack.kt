@@ -468,6 +468,13 @@ object CarLifeHijack {
     private var gestureDomainW = 0
     private var gestureDomainH = 0
 
+    /** 车机触摸 HID 描述符声明的逻辑坐标上限（0 = 未提供/不启用），由 /info 解析后写入。 */
+    @Volatile
+    private var touchHidDomainW = 0
+
+    @Volatile
+    private var touchHidDomainH = 0
+
     /** 上一次因「映射域变化」打过日志的域值（-1 = 尚未打过），避免每笔手势刷屏。 */
     private var loggedDomainW = -1
     private var loggedDomainH = -1
@@ -1771,6 +1778,28 @@ object CarLifeHijack {
         recvWindowBytes = 0
     }
 
+    /**
+     * 写入触摸 HID 描述符的 Logical Maximum（来自 /info 的 hidDescriptors）。
+     * 找不到触摸描述符上限时传 (0, 0) 清空——避免上一轮其它车型的域残留到本轮。
+     */
+    fun setTouchHidDomain(
+        width: Int,
+        height: Int,
+    ) {
+        val w = if (width > 0 && height > 0) width else 0
+        val h = if (w > 0) height else 0
+        if (touchHidDomainW == w && touchHidDomainH == h) return
+        touchHidDomainW = w
+        touchHidDomainH = h
+        gestureDomainW = 0
+        gestureDomainH = 0
+        loggedDomainW = -1
+        loggedDomainH = -1
+        if (w > 0) {
+            logSink?.invoke("CARLIFE: 触摸 HID 描述符逻辑上限 ${w}x$h（视图 ${viewW}x$viewH）——超出画布时按逻辑域线性映射")
+        }
+    }
+
     /** 会话建立时由 SessionController 写入车机视图尺寸（触摸报文坐标系）。 */
     fun setViewSize(
         width: Int,
@@ -2117,6 +2146,28 @@ object CarLifeHijack {
      * 域发生变化打一行日志（每笔手势都打会刷屏，只在变化时打），上车验证看这行。
      */
     private fun lockGestureDomain() {
+        // 优先按 HID 描述符 Logical Maximum 映射（按描述符声明门控，不影响域=画布的车机）。
+        val hidW = touchHidDomainW
+        val hidH = touchHidDomainH
+        if (hidW > 0 && hidH > 0 && viewW > 0 && viewH > 0) {
+            val dw = TouchDomainMapping.domainFor(viewW, hidW, enabled = true)
+            val dh = TouchDomainMapping.domainFor(viewH, hidH, enabled = true)
+            if (dw != viewW || dh != viewH) {
+                gestureDomainW = if (dw == viewW) 0 else dw
+                gestureDomainH = if (dh == viewH) 0 else dh
+                if (gestureDomainW != loggedDomainW || gestureDomainH != loggedDomainH) {
+                    loggedDomainW = gestureDomainW
+                    loggedDomainH = gestureDomainH
+                    logSink?.invoke(
+                        "CARLIFE: 触摸按 HID 逻辑域映射——上报域 " +
+                            "${if (gestureDomainW > 0) gestureDomainW else viewW}x" +
+                            "${if (gestureDomainH > 0) gestureDomainH else viewH}" +
+                            " → 视图 ${viewW}x$viewH（HID 声明上限 ${hidW}x$hidH）",
+                    )
+                }
+                return
+            }
+        }
         if (!adaptiveTouchDomain) {
             gestureDomainW = 0
             gestureDomainH = 0

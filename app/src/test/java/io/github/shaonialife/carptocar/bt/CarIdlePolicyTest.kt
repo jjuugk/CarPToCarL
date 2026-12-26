@@ -82,4 +82,46 @@ class CarIdlePolicyTest {
         assertEquals(null, CarIdlePolicy.recheckDelayMillis(verdict(aclConnected = true)))
         assertEquals(null, CarIdlePolicy.recheckDelayMillis(verdict()))
     }
+
+    @Test
+    fun `蓝牙断开但仍在车机热点上时绝不退进程`() {
+        val v =
+            CarIdlePolicy.onIdleTimeout(
+                aclConnected = false,
+                streaming = false,
+                uiVisible = false,
+                carWifiConnected = true,
+                recovering = false,
+            )
+        assertEquals(CarIdlePolicy.Verdict.CAR_WIFI, v)
+        assertEquals(20_000L, CarIdlePolicy.recheckDelayMillis(v))
+    }
+
+    @Test
+    fun `蓝牙断开但自动重连意图仍在时不退进程`() {
+        val v =
+            CarIdlePolicy.onIdleTimeout(
+                aclConnected = false,
+                streaming = false,
+                uiVisible = false,
+                carWifiConnected = false,
+                recovering = true,
+            )
+        assertEquals(CarIdlePolicy.Verdict.RECOVERING, v)
+        assertEquals(15_000L, CarIdlePolicy.recheckDelayMillis(v))
+    }
+
+    @Test
+    fun `手动断开后无链路无热点无界面仍正常收摊`() {
+        val v =
+            CarIdlePolicy.onIdleTimeout(
+                aclConnected = false,
+                streaming = false,
+                uiVisible = false,
+                carWifiConnected = false,
+                recovering = false,
+            )
+        assertEquals(CarIdlePolicy.Verdict.CLOSE, v)
+        assertEquals(null, CarIdlePolicy.recheckDelayMillis(v))
+    }
 }
