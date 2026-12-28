@@ -17,6 +17,14 @@
 
 ---
 
+### 1.3.29 —— 2026-12-28（设备名真机化、蓝牙常连开关、奥迪 PPC 起步门控）
+
+- **协议自报设备名改为手机蓝牙名**：`DeviceIdentity.deviceNameOr(context, override)` 统一取手机蓝牙名；`Iap2SenderSession` 的 `0x4E09`、`BtSession`、`VirtualIap2Link`、`AirPlayClient.buildSessionSetupBody()` 的 `name` 均改为真机名；保留 `model="iPhone14,2"` / `osName="iPhone OS"` 以维持 iAP2/AirPlay 画像；体检文案与协议对照文档同步。
+- **新增「保持蓝牙连接」开关（默认关）**：参考 CarMode 策略，打开后 RECORD 成功不再发 `POST /command disableBluetooth`、不标记蓝牙交接；`BtHandoffDelayOption.delayMsOrNull()` 在常连时不再触发延迟断链。
+- **常连开关打开时只断媒体音频**：`BtProfiles.disconnectMediaAudio()` 仅断 A2DP / LE Audio，保留 HFP 通话与 RFCOMM；建链前、配对后、`BT-GUARD`、RECORD 后补断均按此策略执行，避免常连模式手机仍被媒体音频抢占。
+- **回退 1.3.27 全局响应方起步，改为奥迪 PPC 门控**：1.3.27 把两条真车蓝牙链路无条件切为响应方起步（问题 #29），本次回退为非 PPC 按原版主动起步、原版链路协商连续失败 ≥5 次才兜底切响应方；识别到奥迪 PPC（`hcp3_e3_1_2` / `TQ3C` / `exynosauto9` / `Audi_MMI_5247` / Harman Becker，取 `0x1D01` 或 `/info`）才直接响应方起步。新增 `AudiPpcSignature`、`Iap2ResponderGate` 与门控单测。
+- **本次发布验证**：JDK 17 / Gradle 8.10.2 下合规守卫、`testReleaseUnitTest`（1384 项 0 失败）、`lintVitalRelease`、`assembleRelease` / `assembleDebug` 均通过；`versionCode=10329`，签名 SHA-256 `8e5b727f…eef2bd` 与 1.3.28 一致，可直接覆盖升级。release APK 3,563,979 字节，SHA-256 `ac282970…851b8`；debug APK 7,974,521 字节，SHA-256 `57a78d00…a8413`。PPC 门控与常连开关实车回归待确认。
+
 ### 1.3.28 —— 2026-12-28（体检与入网检查补齐定位权限检测，解释 SSID 快路径降级）
 
 - **定位权限检测补齐**：实测「有定位权限能读真实 SSID → 3s 提前复用车机热点；没有 → 约 20s 慢路径」。Android 13+ 入网只要求 `NEARBY_WIFI_DEVICES`，不再要 `ACCESS_FINE_LOCATION`，导致读不到真实 SSID 时静默退到慢路径且界面无任何解释。
