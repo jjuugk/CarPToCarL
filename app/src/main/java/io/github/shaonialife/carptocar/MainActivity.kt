@@ -40,6 +40,7 @@ import io.github.shaonialife.carptocar.bt.AppUiPresence
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtHandoffDelayOption
+import io.github.shaonialife.carptocar.bt.BtKeepConnectedOption
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.CarApproachPrefs
 import io.github.shaonialife.carptocar.bt.CarApproachReceiver
@@ -2702,6 +2703,24 @@ class MainActivity : AppCompatActivity() {
             refreshBtHandoffDelay()
             snack("延迟关闭蓝牙 · CarLife 链接稳定性测试：${BtHandoffDelayOption.label}（下次连接起效）")
             log("BT-HANDOFF: 「延迟关闭蓝牙 · CarLife 链接稳定性测试」切到 ${BtHandoffDelayOption.label}（下次连接起效）")
+        }
+
+        // 保持蓝牙连接（默认关）：RECORD 后不发 disableBluetooth，蓝牙常连（参考 CarMode）。
+        val btKeepConnectedRow = findViewById<android.view.View>(R.id.rowBtKeepConnected)
+        val btKeepConnectedSwitch = findViewById<SwitchCompat>(R.id.switchBtKeepConnected)
+        val btKeepConnectedNote = findViewById<TextView>(R.id.btKeepConnectedNote)
+
+        fun refreshBtKeepConnected() {
+            btKeepConnectedSwitch.isChecked = BtKeepConnectedOption.enabled
+            btKeepConnectedNote.text = BtKeepConnectedOption.note
+        }
+
+        refreshBtKeepConnected()
+        btKeepConnectedRow.setOnClickListener {
+            BtKeepConnectedOption.save(ctx, !BtKeepConnectedOption.enabled)
+            refreshBtKeepConnected()
+            snack("保持蓝牙连接：${BtKeepConnectedOption.label}（下次连接起效）")
+            log("BT-HANDOFF: 「保持蓝牙连接」切到 ${BtKeepConnectedOption.label}（下次连接起效）")
         }
 
         // 音频优先 · 只发一次 RECORD（默认开，入口藏在开发者设置里）。

@@ -67,4 +67,16 @@ internal object BtHandoffDelayPolicy {
         deliveredFrames: Long,
     ): Long =
         if (!optionEnabled || deliveredFrames > FRAME_FAST_PATH) 0L else DELAY_MS
+
+    /**
+     * 结合「保持蓝牙连接」开关的交接判定。
+     *
+     * `@return null` = 跳过本次蓝牙 → Wi-Fi 交接（不发 `disableBluetooth`，也不置位
+     * `BtSessionGate.bluetoothHandedOff`）；`0L` = 立即按原版交接；`>0` = 等待窗口后再交接。
+     */
+    fun delayMsOrNull(
+        keepConnected: Boolean,
+        optionEnabled: Boolean,
+        deliveredFrames: Long,
+    ): Long? = if (keepConnected) null else delayMs(optionEnabled, deliveredFrames)
 }

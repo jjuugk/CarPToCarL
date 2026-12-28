@@ -13,6 +13,7 @@ import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtHandoffDelayOption
 import io.github.shaonialife.carptocar.bt.BtHandoffDelayPolicy
+import io.github.shaonialife.carptocar.bt.BtKeepConnectedOption
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carlife.AmcarMicWriter
@@ -7748,7 +7749,22 @@ object SessionController {
                                         }
                                         val delivered =
                                             (CarLifeHijack.framesDelivered - handoffFrameBase).coerceAtLeast(0L)
-                                        val waitMs = BtHandoffDelayPolicy.delayMs(BtHandoffDelayOption.enabled, delivered)
+                                        // 「保持蓝牙连接」优先于延迟交接：整个跳过 disableBluetooth 与
+                                        // markBluetoothHandedOff，经典蓝牙控制通道常连（参考 CarMode）。
+                                        val decision =
+                                            BtHandoffDelayPolicy.delayMsOrNull(
+                                                keepConnected = BtKeepConnectedOption.enabled,
+                                                optionEnabled = BtHandoffDelayOption.enabled,
+                                                deliveredFrames = delivered,
+                                            )
+                                        if (decision == null) {
+                                            appendLog(
+                                                "BT-HANDOFF: 「保持蓝牙连接」已开——跳过 disableBluetooth，" +
+                                                    "经典蓝牙控制通道常连，不做蓝牙→Wi-Fi 交接",
+                                            )
+                                            return@run
+                                        }
+                                        val waitMs = decision
                                         if (waitMs > 0) {
                                             val deadline = android.os.SystemClock.uptimeMillis() + waitMs
                                             appendLog(

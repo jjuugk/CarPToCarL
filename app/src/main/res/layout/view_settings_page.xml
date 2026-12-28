@@ -1250,6 +1250,54 @@
                         android:focusable="false" />
                 </LinearLayout>
 
+                <!-- 保持蓝牙连接（默认关）：RECORD 后不发 disableBluetooth，蓝牙常连（参考 CarMode） -->
+                <LinearLayout
+                    android:id="@+id/rowBtKeepConnected"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:background="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="保持蓝牙连接（不交接）"
+                            android:textColor="@color/m3_on_surface"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/btKeepConnectedNote"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="保持蓝牙连接（默认关）：开启后 RECORD 成功不发 disableBluetooth，不像 Apple 规范那样把 iAP2 控制通道从经典蓝牙交接到 Wi-Fi，蓝牙保持常连；优先于「延迟关闭蓝牙」。用于规避蓝牙 ACL 早断连累原厂车联宿主 App。下次连接起效。"
+                            android:textColor="@color/m3_on_var"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+
+                    <androidx.appcompat.widget.SwitchCompat
+                        xmlns:app="http://schemas.android.com/apk/res-auto"
+                        android:id="@+id/switchBtKeepConnected"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:thumb="@drawable/sw_thumb"
+                        app:track="@drawable/sw_track"
+                        android:clickable="false"
+                        android:focusable="false" />
+                </LinearLayout>
+
                 <View
                     android:id="@+id/divAudioFirstTop"
                     android:layout_width="match_parent"

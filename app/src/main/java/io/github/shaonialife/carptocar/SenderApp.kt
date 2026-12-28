@@ -16,6 +16,7 @@ import io.github.shaonialife.carptocar.aap.AapAppLog
 import io.github.shaonialife.carptocar.bt.BluetoothStateReceiver
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtHandoffDelayOption
+import io.github.shaonialife.carptocar.bt.BtKeepConnectedOption
 import io.github.shaonialife.carptocar.bt.CarApproachWake
 import io.github.shaonialife.carptocar.bt.CarCompanionWake
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
@@ -103,6 +104,7 @@ class SenderApp : Application() {
         //  - 音频优先 · 只发一次 RECORD（补发 RECORD 会被同毫秒拆链）
         BtAudioHoldOption.load(this)
         BtHandoffDelayOption.load(this)
+        BtKeepConnectedOption.load(this)
         AudioFirstOption.load(this)
         // 媒体卡片导航刷新的策略（间隔默认 3 秒 + 相同箭头图不换编号）：
         // 只在发帧时读当前值，改设置立即生效
