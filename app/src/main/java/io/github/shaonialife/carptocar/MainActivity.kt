@@ -683,6 +683,14 @@ class MainActivity : AppCompatActivity() {
         // 那一轮日志里必须留下全景（2026-11-11 别克：位置服务关着却没有任何记录）。
         // 只读，不影响下面的引导逻辑。
         ConnectionPreflight.log(this) { line -> log(line) }
+        // 定位权限 / 位置服务只影响「读真实 SSID → 提前复用车机热点」的快路径，
+        // 不阻塞连接；但要明确留一行，否则 15~20s 慢连在日志里看不出原因。
+        if (!ConnectionPreflight.canReadWifiSsid(this)) {
+            log(
+                "WIFI: 位置信息权限或位置服务未就绪——读不到真实 SSID，无法按 SSID 提前复用" +
+                    "车机热点，将走降级入网（约 15~20s）；可在体检页「一键获取」补齐",
+            )
+        }
         val missing = requiredConnectionPermissions()
         if (missing.isNotEmpty() && connectionPermissionDenied.get()) {
             log(

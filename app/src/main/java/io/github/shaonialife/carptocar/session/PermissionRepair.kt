@@ -45,8 +45,9 @@ object PermissionRepair {
     ) {
         /** 运行时权限：一次打包申请，系统按权限组弹框。 */
         PERMISSIONS(
-            "系统权限（附近设备 / 通知）",
-            "系统会依次弹「附近的设备」「通知」两个授权框，点「允许」",
+            "系统权限（附近设备 / 位置 / 通知）",
+            "系统会弹出「附近的设备」「位置信息」「通知」授权框，点「允许」；" +
+                "位置权限决定能否读到真实 SSID 并提前复用车机热点",
         ),
         BLUETOOTH_ON("手机蓝牙开关", "系统会问「要开启蓝牙吗」，点「允许」"),
         WIFI_ON("手机 WLAN 开关", "Android 10+ 不允许应用自己开关 WLAN，请在打开的页面里手动打开"),
@@ -92,6 +93,7 @@ object PermissionRepair {
         setOf(
             Requirement.BLUETOOTH_PERMISSION,
             Requirement.WIFI_PERMISSION,
+            Requirement.LOCATION_PERMISSION,
             Requirement.NOTIFICATIONS,
         )
 
@@ -144,7 +146,10 @@ object PermissionRepair {
                 if (!granted(context, Manifest.permission.POST_NOTIFICATIONS)) {
                     add(Manifest.permission.POST_NOTIFICATIONS)
                 }
-            } else if (!granted(context, Manifest.permission.ACCESS_FINE_LOCATION)) {
+            }
+            // 13+ 入网本身不强依赖定位权限，但读真实 SSID（提前复用车机热点）需要它；
+            // 体检项 LOCATION_PERMISSION 缺失时靠这里一次补齐，不单独多弹一个自家框。
+            if (!granted(context, Manifest.permission.ACCESS_FINE_LOCATION)) {
                 add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
         }

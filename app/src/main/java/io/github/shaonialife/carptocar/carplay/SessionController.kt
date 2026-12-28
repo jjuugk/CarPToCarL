@@ -4265,6 +4265,16 @@ object SessionController {
         wifi: Iap2SenderSession.WifiConfiguration,
         force: Boolean,
     ): WifiCarPlayConnector.JoinResult {
+        // 入网前同样核对一次读 SSID 的条件（与连接前体检共用判据）：缺定位权限/位置服务时
+        // findAssociatedNetwork 只会拿到 `<unknown ssid>`，按 SSID 提前复用不可用，
+        // 下面自然落进 specifier → 建议的慢路径；只打日志，不改任何入网决策。
+        val appCtx = appContext?.applicationContext
+        if (appCtx != null && !ConnectionPreflight.canReadWifiSsid(appCtx)) {
+            appendLog(
+                "WIFI: 入网检查——位置信息权限/位置服务未就绪，读不到真实 SSID，" +
+                    "按 SSID 提前复用不可用，走降级入网（约 15~20s）",
+            )
+        }
         // 复用判定（不再只看 `boundCarSsid` 这本账，见 tryReuseCarNetwork）：
         // 「已绑定且就绪」「已关联只差绑定」都算复用成功；「关联了但没地址」会先等一小会儿；
         // 只有「真的掉了」或「绑着的不是这条」才往下走完整入网。

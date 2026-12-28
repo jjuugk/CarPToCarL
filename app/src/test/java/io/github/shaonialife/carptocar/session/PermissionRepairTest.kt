@@ -29,17 +29,37 @@ class PermissionRepairTest {
     }
 
     @Test
-    fun `三项运行时权限合成同一次申请`() {
-        // 分开申请会连弹两个「附近的设备」+「通知」框，正是用户说的「一直要我点」
+    fun `四项运行时权限合成同一次申请`() {
+        // 分开申请会连弹多个系统框，正是用户说的「一直要我点」；
+        // 定位权限与上面三项一并打包，只多一个权限、不多一个自家弹窗
         val steps =
             PermissionRepair.stepsFor(
                 setOf(
                     Requirement.BLUETOOTH_PERMISSION,
                     Requirement.WIFI_PERMISSION,
+                    Requirement.LOCATION_PERMISSION,
                     Requirement.NOTIFICATIONS,
                 ),
             )
         assertEquals(listOf(Step.PERMISSIONS), steps)
+    }
+
+    @Test
+    fun `只缺位置服务开关时只跳设置页`() {
+        assertEquals(
+            listOf(Step.LOCATION),
+            PermissionRepair.stepsFor(setOf(Requirement.LOCATION_SERVICE)),
+        )
+    }
+
+    @Test
+    fun `定位权限与位置服务分别走权限申请和设置页`() {
+        assertEquals(
+            listOf(Step.PERMISSIONS, Step.LOCATION),
+            PermissionRepair.stepsFor(
+                setOf(Requirement.LOCATION_PERMISSION, Requirement.LOCATION_SERVICE),
+            ),
+        )
     }
 
     @Test
@@ -64,6 +84,7 @@ class PermissionRepairTest {
                     Requirement.BLUETOOTH_ENABLED,
                     Requirement.WIFI_PERMISSION,
                     Requirement.WIFI_ENABLED,
+                    Requirement.LOCATION_PERMISSION,
                     Requirement.LOCATION_SERVICE,
                     Requirement.NOTIFICATION_ACCESS,
                     Requirement.NOTIFICATIONS,

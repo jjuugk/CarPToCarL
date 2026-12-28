@@ -32,9 +32,9 @@ import io.github.shaonialife.carptocar.util.DeviceIdentity
  * [Severity.BLOCKING] / [Severity.WARNING] / [Severity.INFO] 三档——**只读体检绝不
  * 阻断连接**，缺项写清后果，由既有流程去引导，避免又多出几个自家弹窗。
  *
- * 13 项：蓝牙权限 / 蓝牙开关 / WLAN 权限 / WLAN 开关 / 本机地址 / 位置服务 /
- * 目标车机已配对 / 本机蓝牙名 / 通知权限 / 通知使用权（媒体会话）/ 悬浮窗（后台弹界面）/
- * 电池优化 / 后台存活未被限制。UI 与日志
+ * 14 项：蓝牙权限 / 蓝牙开关 / WLAN 权限 / WLAN 开关 / 本机地址 / 位置信息权限 /
+ * 位置服务 / 目标车机已配对 / 本机蓝牙名 / 通知权限 / 通知使用权（媒体会话）/
+ * 悬浮窗（后台弹界面）/ 电池优化 / 后台存活未被限制。UI 与日志
  * 取的是同一份 [Report]（[Report.headline] 给界面一行摘要，[Report.describe] 给日志与
  * 详情弹窗），因此界面上看到的那句话，导出的日志里一定有完全相同的一份。
  *
@@ -69,6 +69,16 @@ object ConnectionPreflight {
         WIFI_PERMISSION("「附近的 WLAN 设备」权限", Severity.BLOCKING),
         WIFI_ENABLED("手机 WLAN 开关", Severity.BLOCKING),
         IDENTITY("本机蓝牙地址", Severity.BLOCKING),
+
+        /**
+         * 「位置信息」运行时权限（2026-12-28 加）。
+         *
+         * Android 13+ 入网不强制要它（`NEARBY_WIFI_DEVICES` 已够发 specifier/建议），
+         * 但**读不到当前 WiFi 的真实 SSID**：`transportInfo.ssid` 报 `<unknown ssid>`，
+         * 于是 `adoptIfAlreadyConnected` 的秒级复用走不通，只能退到 specifier → 建议 →
+         * 兜底的慢路径（实测约 15~20s）。因此只算 WARNING：能连，只是慢，绝不因此拦连接。
+         */
+        LOCATION_PERMISSION("「位置信息」权限", Severity.WARNING),
         LOCATION_SERVICE("位置服务", Severity.WARNING),
         TARGET_PAIRED("目标车机已配对", Severity.WARNING),
         IDENTITY_NAME("本机蓝牙名", Severity.WARNING),
@@ -250,11 +260,8 @@ object ConnectionPreflight {
             runCatching {
                 app.getSystemService(WifiManager::class.java)?.isWifiEnabled == true
             }.getOrDefault(false)
-        val locationEnabled =
-            runCatching {
-                val manager = app.getSystemService(LocationManager::class.java)
-                manager != null && LocationManagerCompat.isLocationEnabled(manager)
-            }.getOrDefault(false)
+        val locationPermissionGranted = granted(app, Manifest.permission.ACCESS_FINE_LOCATION)
+        val locationEnabled = isLocationServiceEnabled(app)
 
         val target = TargetDevicePrefs.get(app)
         val targetPaired =
@@ -328,13 +335,27 @@ object ConnectionPreflight {
                 )
                 add(
                     Check(
+                        Requirement.LOCATION_PERMISSION,
+                        locationPermissionGranted,
+                        if (locationPermissionGranted) {
+                            null
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            "未授权——Android 13+ 读不到当前 WiFi 名（SSID），无法按 SSID 提前复用" +
+                                "车机热点，入网退到慢路径（约 15~20s）；不影响连接本身，可在体检页一键获取"
+                        } else {
+                            "未授权——12/12L 加入车机热点（应用专属网络）与读取 SSID 都需要它"
+                        },
+                    ),
+                )
+                add(
+                    Check(
                         Requirement.LOCATION_SERVICE,
                         locationEnabled,
                         if (locationEnabled) {
                             null
                         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             "已关闭——Android 13+ 读当前 WiFi 名（SSID）同样要它，" +
-                                "关着只能退到「按当前 WiFi 探测」，无法按 SSID 精确绑定车机热点"
+                                "关着只能退到「按当前 WiFi 探测」，无法按 SSID 精确绑定车机热点（约 15~20s）"
                         } else {
                             "已关闭——Android 12/12L 加入车机热点（应用专属网络）必须先开它"
                         },
@@ -416,6 +437,25 @@ object ConnectionPreflight {
         context: Context,
         permission: String,
     ): Boolean = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun isLocationServiceEnabled(app: Context): Boolean =
+        runCatching {
+            val manager = app.getSystemService(LocationManager::class.java)
+            manager != null && LocationManagerCompat.isLocationEnabled(manager)
+        }.getOrDefault(false)
+
+    /**
+     * 能否读到当前 WiFi 的真实 SSID（与 [Requirement.LOCATION_PERMISSION] /
+     * [Requirement.LOCATION_SERVICE] 共用同一判据）。
+     *
+     * 供连接前检查与入网前检查打一条明确的降级日志：两项任一缺失时
+     * `transportInfo.ssid` 报 `<unknown ssid>`，`adoptIfAlreadyConnected` 的秒级复用
+     * 走不通，只能退到慢路径；不阻断连接、不弹框。
+     */
+    fun canReadWifiSsid(context: Context): Boolean {
+        val app = context.applicationContext
+        return granted(app, Manifest.permission.ACCESS_FINE_LOCATION) && isLocationServiceEnabled(app)
+    }
 
     /**
      * 「后台存活未被限制」：`isBackgroundRestricted` + app standby bucket 两条系统事实。
