@@ -82,8 +82,8 @@
   adapter 反射 → shell（:83）。车机在 `0x4300` 无线组与 `0x4E0E` 校验它是否等于实际 RFCOMM
   对端，占位 `02:00:00:00:00:00` 会被静默丢弃。
 - `util/DeviceIdentity.ensureUsableBluetoothName()`（:244）：本机蓝牙名是「未知设备」等
-  占位串时改成可用名（`setName()`，普通权限）。注意 **iAP2 `0x4E09` 固定发 `iPhone`**，
-  两者不能混用。
+  占位串时改成可用名（`setName()`，普通权限）。2026-12-28 起 **iAP2 `0x4E09`、MIB3 突发与
+  AirPlay SETUP `name` 统一按这个手机蓝牙名自报**（`DeviceIdentity.deviceNameOr()`），不再写死 `iPhone`。
 
 ## 3. L2 网络与发现
 

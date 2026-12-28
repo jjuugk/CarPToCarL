@@ -379,8 +379,7 @@ object ConnectionPreflight {
                         if (nameReady) {
                             "→ ${DeviceIdentity.deviceName(app)}"
                         } else {
-                            "系统里是「${rawName.orEmpty()}」，车机蓝牙列表会显示成「未知设备」" +
-                                "（iAP2 0x4E09 仍固定发 iPhone，不影响识别）"
+                            "系统里是「${rawName.orEmpty()}」，车机蓝牙列表与 iAP2 0x4E09 会一起显示成「未知设备」"
                         },
                     ),
                 )

@@ -170,9 +170,8 @@ object DeviceIdentity {
     /**
      * 车机蓝牙列表里要显示的**蓝牙名**（占位串一律换掉）。
      *
-     * **不要把它塞进 iAP2 的 0x4E09**：那一层是真机身份，固定 `iPhone`
-     * （见 `Iap2SenderSession.IAP2_DEVICE_NAME`）。2026-11-07 别克 E2LB 现场
-     * 把两者混用，车机把我们归类成普通蓝牙设备。
+     * 这也是 iAP2 `0x4E09` 与 AirPlay SETUP `name` 的统一来源：2026-12-28 起
+     * 协议自报设备名改为按手机蓝牙名称走，不再写死 `iPhone`。
      *
      * 取名顺序：适配器名 → `Settings.Secure.bluetooth_name` → 营销名 → MODEL。
      */
@@ -180,6 +179,20 @@ object DeviceIdentity {
         displayName(adapterName(context))
             ?: displayName(storedBluetoothName(context))
             ?: fallbackDeviceName()
+
+    /**
+     * 协议自报设备名的统一入口（0x4E09 / MIB3 突发 / AirPlay SETUP name）。
+     *
+     * 优先用显式注入的名字（上层已解析好或纯 JVM 单测），其次取本机蓝牙名；
+     * 都不可用时退回应用名，不写死 `iPhone`。占位串会被 [displayName] 滤掉。
+     */
+    fun deviceNameOr(
+        context: Context?,
+        override: String? = null,
+    ): String =
+        displayName(override)
+            ?: context?.let { deviceName(it) }
+            ?: "CarPToCarL"
 
     /**
      * 把一个候选名净化成可用名：空白与各 ROM 的占位串（`未知设备` 等）返回 null。
@@ -260,11 +273,11 @@ object DeviceIdentity {
                 false
             }
         if (renamed) {
-            log("BT: 本机蓝牙名是占位「${current.orEmpty()}」——已改名为「$target」（只影响车机蓝牙列表；iAP2 0x4E09 固定发 iPhone）")
+            log("BT: 本机蓝牙名是占位「${current.orEmpty()}」——已改名为「$target」（车机蓝牙列表与 iAP2 0x4E09 同用此名）")
         } else {
             log(
                 "BT: 本机蓝牙名是占位「${current.orEmpty()}」——改名失败（ROM 拦了 setName），" +
-                    "车机列表里仍可能显示旧名；iAP2 0x4E09 不受影响（固定发 iPhone）",
+                    "车机列表与 iAP2 0x4E09 仍可能显示旧名；下次连接前可再试",
             )
         }
     }

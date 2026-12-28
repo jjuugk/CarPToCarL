@@ -2641,6 +2641,7 @@ class AirPlayClient(
                     artworkProvider = { id -> artworkSource?.invoke(id) },
                     controlChannelEnabled = { cipher != null },
                     deviceUuidProvider = { DeviceIdentity.deviceUuid(sessionDeviceId ?: setupDeviceId()) },
+                    deviceNameProvider = { context?.let { DeviceIdentity.deviceName(it) } },
                     holdLyricsDuringGaps =
                         (negotiatedInfo?.get("model") as? String).equals("MB_D-M-6", ignoreCase = true),
                 ).also {
@@ -5195,6 +5196,8 @@ class AirPlayClient(
         encrypted: Boolean = true,
         /** Wi-Fi 站端 MAC（Apple CarPlay 规范中与蓝牙 deviceID 区分；缺失时回退 deviceId）。 */
         macAddress: String = deviceId,
+        /** SETUP self-reported name：按手机蓝牙名称走（null = 从 context 解析）。 */
+        deviceName: String? = null,
     ): ByteArray {
         // 实验开关：裁掉无实现路径的扩展能力（默认关 → 原样返回 14 项同一列表）。
         val offeredFeatures = FeatureTrimOption.apply(CONTROLLER_FEATURES)
@@ -5209,7 +5212,7 @@ class AirPlayClient(
             linkedMapOf<String, Any?>(
                 "deviceID" to deviceId,
                 "macAddress" to macAddress,
-                "name" to "iPhone",
+                "name" to DeviceIdentity.deviceNameOr(context, deviceName),
                 "model" to "iPhone14,2",
                 "osName" to "iPhone OS",
                 "osBuildVersion" to "19A404",

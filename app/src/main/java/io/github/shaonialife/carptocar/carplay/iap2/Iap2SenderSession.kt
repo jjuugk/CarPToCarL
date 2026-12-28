@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.carplay.iap2
 import io.github.shaonialife.carptocar.carplay.ProtocolGeneration
 import io.github.shaonialife.carptocar.carplay.transport.Iap2LinkChannel
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
+import io.github.shaonialife.carptocar.util.DeviceIdentity
 import io.github.shaonialife.carptocar.util.SessionTrace
 import java.io.IOException
 import java.security.SecureRandom
@@ -58,6 +59,11 @@ class Iap2SenderSession(
      */
     private val oobBtPairingKeyProvider: Iap2OobBtPairing.LinkKeyProvider? =
         Iap2OobBtPairing.defaultProvider(),
+    /**
+     * 0x4E09 自报设备名覆盖值（纯 JVM 单测注入；生产侧一律按手机蓝牙名解析）。
+     * null = 取 [DeviceIdentity.deviceName]（经 [DeviceIdentity.deviceNameOr] 净化）。
+     */
+    private val deviceNameOverride: String? = null,
 ) {
     /** 从 0x5703 + 0x4301 解析出的接收端信息。 */
     data class CarPlayEndpoint(
@@ -85,16 +91,11 @@ class Iap2SenderSession(
     /**
      * iAP2 自报的设备名（0x4E09 DeviceInformationUpdate）。
      *
-     * **固定 `iPhone`，不跟手机本地蓝牙名走**：真机 Frida 抓包（MIB3 隧道
-     * `VirtualIap2Link` 的逐字节常量同样是 `iPhone`）与市售盒子一致，车机把它当
-     * 「设备自报身份」，部分固件（Cinemo / myCadillac 这类）还会拿它决定 UI 归类。
-     *
-     * 蓝牙名是**另一件事**：车机配对列表里显示的是它，由
-     * `DeviceIdentity.ensureUsableBluetoothName` 负责修占位串（「未知设备」）。
-     * 2026-11-07 上午为了修「未知设备」把 0x4E09 改成发蓝牙名（BKQ-AN10），
-     * 反而让自报身份偏离真机——这里拆开：身份归身份，展示归展示。
+     * 2026-12-28 起按手机蓝牙名称走（[DeviceIdentity.deviceNameOr]），与车机蓝牙
+     * 配对列表、MIB3 无线突发、AirPlay SETUP name 同源；占位串由 `displayName` 滤掉。
+     * 以前写死 `iPhone` 是为对齐真机抓包，现按用户要求改报真机蓝牙名。
      */
-    private val deviceName: String = IAP2_DEVICE_NAME
+    private val deviceName: String = DeviceIdentity.deviceNameOr(context, deviceNameOverride)
 
     private val parser = Iap2Csm.Parser()
 
@@ -357,15 +358,6 @@ class Iap2SenderSession(
             }
             return names
         }
-
-        /**
-         * 0x4E09 自报的设备名（iAP2 身份，**不是**蓝牙名）。
-         *
-         * 依据：MIB3 真机 Frida 抓包的逐字节常量、catplay/xcertplay 发送端、
-         * 市售 CarPlay 盒子固件在这一层都是 `iPhone`。改这里等于改「我是谁」，
-         * 只在有反例抓包时才能动（单测 [Iap2SenderSessionTest] 锁住）。
-         */
-        const val IAP2_DEVICE_NAME = "iPhone"
 
         /**
          * 从 0x4301 的无线组里解析 AP 信息（新协议车机的唯一凭据来源）。

@@ -124,6 +124,20 @@ class SessionSetupBodyTest {
     }
 
     @Test
+    fun setupBodyReportsPhoneBluetoothNameInsteadOfHardcodedIPhone() {
+        val root =
+            BinaryPlist.parse(
+                client().buildSessionSetupBody(
+                    "AA:BB:CC:00:00:07",
+                    35449,
+                    deviceName = "BKQ-AN10",
+                ),
+            ) as Map<*, *>
+        assertEquals("BKQ-AN10", root["name"])
+        assertNotEquals("iPhone", root["name"])
+    }
+
+    @Test
     fun extractEui64MacDecodesRealSlaacLinkLocalAndRejectsInvalidAddresses() {
         val valid = java.net.InetAddress.getByName("fe80::8a2:dfff:fec8:e61a").address
         assertEquals(

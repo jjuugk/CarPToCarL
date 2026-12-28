@@ -17,6 +17,7 @@ import io.github.shaonialife.carptocar.carplay.iap2.MfiLengthMemory
 import io.github.shaonialife.carptocar.carplay.iap2.NmeaLocation
 import io.github.shaonialife.carptocar.carplay.iap2.NowPlayingFireAndForgetOption
 import io.github.shaonialife.carptocar.input.ConsumerKeys
+import io.github.shaonialife.carptocar.util.DeviceIdentity
 import io.github.shaonialife.carptocar.util.SessionTrace
 import java.security.SecureRandom
 import java.util.TimeZone
@@ -88,6 +89,8 @@ class VirtualIap2Link(
     private val deviceUuidProvider: (() -> String?)? = null,
     /** 已确认的同首歌词在间奏时继续显示，由 /info 车型启用。 */
     private val holdLyricsDuringGaps: Boolean = false,
+    /** 0x4E09 自报设备名提供者：按手机蓝牙名称走（null = 从 mfiContext 解析，纯 JVM 单测回退应用名）。 */
+    private val deviceNameProvider: (() -> String?)? = null,
 ) {
     fun interface TunnelWriter {
         fun writeIapBytes(bytes: ByteArray): Boolean
@@ -1769,7 +1772,8 @@ class VirtualIap2Link(
         sendCsmLocked(WIRELESS_SESSION_ID, Iap2Csm.string(0, sessionId))
         sendCsmLocked(DEVICE_LANGUAGE, Iap2Csm.string(0, language))
         sendCsmLocked(DEVICE_TIME, mib3DeviceTimeParams())
-        sendCsmLocked(DEVICE_INFORMATION_UPDATE, Iap2Csm.string(0, "iPhone"))
+        val deviceName = DeviceIdentity.deviceNameOr(mfiContext, deviceNameProvider?.invoke())
+        sendCsmLocked(DEVICE_INFORMATION_UPDATE, Iap2Csm.string(0, deviceName))
         log(
             "IAPLINK: MIB3 突发已发（会话标识 $sessionId，语言=$language）" +
                 "——等待车机订阅；已停发 0xA100/0xFFFA/0xFFF0；" +

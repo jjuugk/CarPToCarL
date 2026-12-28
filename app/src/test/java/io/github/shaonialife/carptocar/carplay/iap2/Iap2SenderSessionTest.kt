@@ -144,19 +144,18 @@ class Iap2SenderSessionTest {
     }
 
     /**
-     * 0x4E09 自报的是 **iAP2 身份**，不是本机蓝牙名。
+     * 0x4E09 自报的设备名按手机蓝牙名称走（2026-12-28 起不再写死 iPhone）。
      *
-     * 真 iPhone 与市售 CarPlay 盒子这一层都是 `iPhone`（MIB3 隧道 Frida 抓包的逐字节
-     * 常量同款）。2026-11-07 别克 E2LB 现场为了修车机蓝牙列表的「未知设备」，把
-     * 0x4E09 改成发手机本地蓝牙名（BKQ-AN10）——修好了展示，却把自报身份弄偏了。
-     * 本用例锁住两者分离：蓝牙名归蓝牙名，0x4E09 固定 iPhone。
+     * 与车机蓝牙列表、MIB3 无线突发、AirPlay SETUP name 同源；
+     * 本用例锁住「注入的手机蓝牙名原样进入 0x4E09」。
      */
     @Test
-    fun deviceInformationUpdateAlwaysReportsIPhone() {
+    fun deviceInformationUpdateReportsPhoneBluetoothName() {
         val pair = InMemoryStreamPair()
         val phoneChannel = Iap2LinkChannel(pair.sideA, name = "phone")
         val accessoryChannel = Iap2LinkChannel(pair.sideB, name = "accessory")
         val accessory = MockAccessory(accessoryChannel)
+        val phoneBluetoothName = "BKQ-AN10"
 
         val accessoryThread = Thread({ accessory.run() }, "mock-accessory")
         accessoryThread.isDaemon = true
@@ -166,6 +165,7 @@ class Iap2SenderSessionTest {
             phoneChannel,
             log = { line -> println("PHONE $line") },
             bluetoothMac = "AA:BB:CC:DD:EE:FF",
+            deviceNameOverride = phoneBluetoothName,
         ).run(timeoutMillis = 10_000L)
 
         phoneChannel.close()
@@ -173,8 +173,8 @@ class Iap2SenderSessionTest {
 
         assertTrue("mock 没收到 0x4E09——脚本可能已错位", accessory.deviceNames.isNotEmpty())
         assertTrue(
-            "0x4E09 必须自报 iPhone，实际=${accessory.deviceNames}",
-            accessory.deviceNames.all { it == Iap2SenderSession.IAP2_DEVICE_NAME },
+            "0x4E09 必须自报手机蓝牙名「$phoneBluetoothName」，实际=${accessory.deviceNames}",
+            accessory.deviceNames.all { it == phoneBluetoothName },
         )
     }
 
@@ -690,8 +690,7 @@ class Iap2SenderSessionTest {
         /**
          * 收到的 0x4E09 自报设备名（解析出的可打印部分）。
          *
-         * 用来锁住「iAP2 身份固定 iPhone」这条：真机 / 盒子的 0x4E09 都是 `iPhone`，
-         * 发本地蓝牙名会让车机把发送端归类成普通蓝牙设备。
+         * 用来锁住「按手机蓝牙名称自报」这条（2026-12-28 起不再写死 `iPhone`）。
          */
         val deviceNames = java.util.concurrent.CopyOnWriteArrayList<String>()
 

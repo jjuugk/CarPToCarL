@@ -68,6 +68,7 @@ class VirtualIap2LinkTest {
         controlChannelEnabled: Boolean = true,
         deviceUuid: String? = null,
         holdLyricsDuringGaps: Boolean = false,
+        deviceName: String? = null,
     ) {
         val controlSent = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
         val allControl = java.util.Collections.synchronizedList(ArrayList<ByteArray>())
@@ -111,6 +112,7 @@ class VirtualIap2LinkTest {
                 nowPlayingOverride = { nowPlayingOverride },
                 controlChannelEnabled = { controlChannelEnabled },
                 deviceUuidProvider = deviceUuid?.let { fixed -> { fixed } },
+                deviceNameProvider = deviceName?.let { fixed -> { fixed } },
                 holdLyricsDuringGaps = holdLyricsDuringGaps,
             ).also { link ->
                 link.onArtworkCancelled = { id ->
@@ -387,7 +389,7 @@ class VirtualIap2LinkTest {
     fun postAuthDeviceStateUsesNulTerminatedUtf8AndNegotiatedAccessoryLanguage() {
         AccessoryDeclaration.reset()
         try {
-            val h = Harness()
+            val h = Harness(deviceName = "BKQ-AN10")
             h.link.armMib3()
             h.car.start(0)
             h.exchangeUntilNormal()
@@ -412,6 +414,9 @@ class VirtualIap2LinkTest {
                 val param0 = Iap2Csm.parseParams(raw.copyOfRange(6, raw.size)).first { it.id == 0 }.value
                 assertTrue("0x${msgId.toString(16)} UTF-8 参数必须以 NUL 结尾", param0.isNotEmpty() && param0.last() == 0.toByte())
             }
+            val nameRaw = h.lastRawFrameOf(0x4E09)!!
+            val nameParam0 = Iap2Csm.parseParams(nameRaw.copyOfRange(6, nameRaw.size)).first { it.id == 0 }.value
+            assertEquals("BKQ-AN10\u0000", String(nameParam0, Charsets.UTF_8))
             val langRaw = h.lastRawFrameOf(0x4E0A)!!
             val langBytes = Iap2Csm.parseParams(langRaw.copyOfRange(6, langRaw.size)).first { it.id == 0 }.value
             assertEquals(listOf('e'.code.toByte(), 'n'.code.toByte(), 0.toByte()), langBytes.toList())
