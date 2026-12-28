@@ -19,6 +19,7 @@ import io.github.shaonialife.carptocar.bt.BtHandoffDelayOption
 import io.github.shaonialife.carptocar.bt.BtKeepConnectedOption
 import io.github.shaonialife.carptocar.bt.CarApproachWake
 import io.github.shaonialife.carptocar.bt.CarCompanionWake
+import io.github.shaonialife.carptocar.bt.Iap2ResponderGate
 import io.github.shaonialife.carptocar.carlife.CarGpsOption
 import io.github.shaonialife.carptocar.carlife.CarLifeLyricChannelOption
 import io.github.shaonialife.carptocar.carlife.CarLifeSource
@@ -105,6 +106,8 @@ class SenderApp : Application() {
         BtAudioHoldOption.load(this)
         BtHandoffDelayOption.load(this)
         BtKeepConnectedOption.load(this)
+        // 蓝牙 iAP2 起步形态门控：默认原版发起方，仅确认奥迪 PPC 或原版连续失败 5 次才切响应方
+        Iap2ResponderGate.load(this)
         AudioFirstOption.load(this)
         // 媒体卡片导航刷新的策略（间隔默认 3 秒 + 相同箭头图不换编号）：
         // 只在发帧时读当前值，改设置立即生效

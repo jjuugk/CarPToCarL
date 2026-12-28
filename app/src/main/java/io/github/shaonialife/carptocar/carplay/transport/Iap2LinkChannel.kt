@@ -19,10 +19,9 @@ class Iap2LinkChannel(
     /**
      * 是否以响应方形态起链路（只发 DETECT marker，等对端 SYN 后回 SYN|ACK）。
      *
-     * 真车蓝牙 iAP2 两侧均置 true（见 [Iap2BluetoothClient] / [Iap2BluetoothServer]）：
-     * 2026-12-28 issue #29 完整落地——换代奥迪 A5L 等车机在收到我方主动 SYN 后
-     * 3~25ms 内直接关闭 RFCOMM（0 字节回包），改响应方起步后可达 0x1D01。
-     * 默认 false 保持发起方语义，供既有回环单测的 mock 配件端使用。
+     * 默认 false = 原版发起方起步（marker + SYN）。真车蓝牙链路仅在
+     * `Iap2ResponderGate` 确认奥迪 PPC 或原版连续失败 ≥5 次时才置 true——
+     * 1.3.27 的全局 `true` 已回退，避免「等手机先发 SYN」的车机互等超时。
      */
     private val responderStart: Boolean = false,
 ) : Closeable {
@@ -49,6 +48,9 @@ class Iap2LinkChannel(
     private var txFrameLogs = 0
 
     val isAlive: Boolean get() = !terminated
+
+    /** 本轮链路是否曾进入 NORMAL（供起步形态门控统计「原版连续协商失败次数」）。 */
+    val linkWasReady: Boolean get() = synchronized(lock) { readySignalled }
 
     /**
      * 对端**控制帧**计数（任何 ctl 帧，含纯 ACK）；链路层心跳 `ff 55 02 00 ee 10` 不计。

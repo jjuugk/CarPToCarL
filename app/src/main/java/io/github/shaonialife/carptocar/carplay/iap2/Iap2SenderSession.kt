@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.carplay.iap2
 
+import io.github.shaonialife.carptocar.bt.Iap2ResponderGate
 import io.github.shaonialife.carptocar.carplay.ProtocolGeneration
 import io.github.shaonialife.carptocar.carplay.transport.Iap2LinkChannel
 import io.github.shaonialife.carptocar.protocol.ProtocolAudit
@@ -2675,6 +2676,12 @@ class Iap2SenderSession(
         val model = params[1]?.value?.asStringOrEmpty()
         val manufacturer = params[2]?.value?.asStringOrEmpty()
         log("iap2 rx=0x1d01 车机身份 name=$name model=$model manufacturer=$manufacturer")
+        // 奥迪 PPC 平台识别（0x1D01 参 4=Android fingerprint、参 5=SoC）；
+        // 只喂给蓝牙 iAP2 起步形态门控，不改任何已通车型报文。
+        val ppcIds = AudiPpcSignature.fromIdentificationBody(frame.body)
+        if (Iap2ResponderGate.onIdentification(ppcIds, log)) {
+            log("PROFILE: platform=Audi-PPC(E³1.2/TQ3C/Exynos Auto V9) 依据[${AudiPpcSignature.describe(ppcIds)}]")
+        }
         // 参 6/7 = 车机声明「它会发送/它可接收」的消息 ID 清单。
         // 参 7（它可接收）直接告诉我们它是否认可 0x4300 —— 真车排查的关键证据。
         val sends = params[6]?.value?.asU16List()

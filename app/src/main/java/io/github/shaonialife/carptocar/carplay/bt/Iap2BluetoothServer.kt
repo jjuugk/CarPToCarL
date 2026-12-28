@@ -11,6 +11,7 @@ import io.github.shaonialife.carptocar.bt.BtCompatPrefs
 import io.github.shaonialife.carptocar.bt.BtIdentityProbeSockets
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.BtSocketClosePool
+import io.github.shaonialife.carptocar.bt.Iap2ResponderGate
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carplay.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.carplay.iap2.Iap2SenderSession
@@ -270,7 +271,7 @@ class Iap2BluetoothServer(
             // 登记对端：音频配置守卫（BtProfiles.guardAudioProfiles）据此知道盯哪台设备
             BtSessionGate.notePeerActive(peerAddress)
             onPeerConnected()
-            Thread({ runSession(socket, myGeneration) }, "iap2-bt-session").apply {
+            Thread({ runSession(socket, myGeneration, peerAddress, peerName) }, "iap2-bt-session").apply {
                 isDaemon = true
                 start()
             }
@@ -280,7 +281,12 @@ class Iap2BluetoothServer(
     private fun runSession(
         socket: BluetoothSocket,
         myGeneration: Long,
+        peerAddress: String?,
+        peerName: String?,
     ) {
+        // 起步形态门控：默认原版发起方；仅确认奥迪 PPC 或原版连续失败 ≥5 次才用响应方起步
+        val startDecision =
+            Iap2ResponderGate.decide(peerAddress, peerName) { line -> log("BT: $line") }
         val stream =
             try {
                 BtSocketStream(socket.inputStream, socket.outputStream) {
@@ -291,6 +297,12 @@ class Iap2BluetoothServer(
                 // 否则每断一次 accept 的并发上限就少一格，最后整个监听停滞。
                 log("SESSION 失败: 无法打开蓝牙流 - ${error.message}")
                 closePool.closeAsync(socket) { socket.close() }
+                Iap2ResponderGate.onSessionEnded(
+                    peerAddress,
+                    peerName,
+                    responderStart = startDecision.responderStart,
+                    linkEstablished = false,
+                ) { line -> log("BT: $line") }
                 return
             }
         val channel =
@@ -298,7 +310,7 @@ class Iap2BluetoothServer(
                 stream,
                 name = "iap2-bt",
                 log = { line -> log(line) },
-                responderStart = true,
+                responderStart = startDecision.responderStart,
             )
         val previous =
             synchronized(channelLock) {
@@ -343,6 +355,12 @@ class Iap2BluetoothServer(
                 }
             }
             channel.close()
+            Iap2ResponderGate.onSessionEnded(
+                peerAddress,
+                peerName,
+                responderStart = startDecision.responderStart,
+                linkEstablished = channel.linkWasReady,
+            ) { line -> log("BT: $line") }
             // 两条完全不同的撤退路径，日志必须能分辨（否则用户以为「蓝牙连上就断 = App 有 bug」）：
             //  - sessionActive=true：AirPlay 已在 WiFi 上跑起来，接收端把 iAP2 迁到控制通道
             //    隧道（VirtualIap2Link）后**主动关掉 RFCOMM**。WinPlay 1.2.4 实测：

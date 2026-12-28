@@ -3,6 +3,7 @@ package io.github.shaonialife.carptocar.carplay.airplay
 import android.content.Context
 import android.os.SystemClock
 import io.github.shaonialife.carptocar.audio.OpusEncoder
+import io.github.shaonialife.carptocar.bt.Iap2ResponderGate
 import io.github.shaonialife.carptocar.carplay.iap2.CarPlayNowPlaying
 import io.github.shaonialife.carptocar.carplay.iap2.CarPlayUplinkHealth
 import io.github.shaonialife.carptocar.carplay.iap2.Iap2Csm
@@ -1762,6 +1763,9 @@ class AirPlayClient(
         // 只看这一行就够，不必再去人肉翻描述符十六进制
         val hidVerdicts = ArrayList<Pair<String, HidDescriptorSummary.Verdict>>()
         infoRoot?.let { root ->
+            // /info 的 firmwareRevision + hardwareRevision + bluetoothIDs 是比 0x1D01 更早
+            // 可用的奥迪 PPC 证据，命中后喂给蓝牙 iAP2 起步形态门控（只门控，不改报文）。
+            Iap2ResponderGate.onAirPlayInfo(root, log)
             val skipped = setOf("displays")
             val summary =
                 root.entries.joinToString("; ") { (key, value) ->

@@ -12,6 +12,7 @@ import androidx.core.content.ContextCompat
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
 import io.github.shaonialife.carptocar.bt.BtKeepConnectedOption
 import io.github.shaonialife.carptocar.bt.BtProfiles
+import io.github.shaonialife.carptocar.bt.Iap2ResponderGate
 import io.github.shaonialife.carptocar.bt.PersonalAudioClassifier
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
 import io.github.shaonialife.carptocar.carplay.bt.Iap2BluetoothDiscovery.Attempt
@@ -850,6 +851,21 @@ class Iap2BluetoothClient(
         socket: BluetoothSocket,
         myGeneration: Long,
     ) {
+        val peerAddress =
+            try {
+                socket.remoteDevice.address
+            } catch (_: SecurityException) {
+                null
+            }
+        val peerName =
+            try {
+                socket.remoteDevice.name
+            } catch (_: SecurityException) {
+                null
+            }
+        // 起步形态门控：默认原版发起方；仅确认奥迪 PPC 或原版连续失败 ≥5 次才用响应方起步
+        val startDecision =
+            Iap2ResponderGate.decide(peerAddress, peerName) { line -> log("BT-C: $line") }
         val stream =
             StreamDuplexStream(socket.inputStream, socket.outputStream) {
                 runCatching { socket.close() }
@@ -859,7 +875,7 @@ class Iap2BluetoothClient(
                 stream,
                 name = "iap2-bt-car",
                 log = { line -> log(line) },
-                responderStart = true,
+                responderStart = startDecision.responderStart,
             )
         val previous =
             synchronized(channelLock) {
@@ -872,12 +888,6 @@ class Iap2BluetoothClient(
                 BtSessionGate.claimControl(channel, inbound = false)
             }
         previous?.close()
-        val peerAddress =
-            try {
-                socket.remoteDevice.address
-            } catch (_: SecurityException) {
-                null
-            }
         // 真正建链了：登记对端，音频配置守卫据此知道该盯哪台车机。
         BtSessionGate.notePeerActive(peerAddress)
         try {
@@ -922,6 +932,12 @@ class Iap2BluetoothClient(
             currentSocket.compareAndSet(socket, null)
             runCatching { socket.close() }
             channel.close()
+            Iap2ResponderGate.onSessionEnded(
+                peerAddress,
+                peerName,
+                responderStart = startDecision.responderStart,
+                linkEstablished = channel.linkWasReady,
+            ) { line -> log("BT-C: $line") }
             log("BT-C: 本轮会话结束（客户端仍在运行，将自动重连）")
             // 只统计「本轮到死都没拿到 0x4301 且是自然结束」的轮次：用户主动停止、或为换链路
             // 而退役控制会话，都不是车机的态度，计进去会让「连续两轮」变得廉价。
