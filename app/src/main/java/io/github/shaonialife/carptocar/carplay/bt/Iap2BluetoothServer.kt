@@ -293,7 +293,13 @@ class Iap2BluetoothServer(
                 closePool.closeAsync(socket) { socket.close() }
                 return
             }
-        val channel = Iap2LinkChannel(stream, name = "iap2-bt") { line -> log(line) }
+        val channel =
+            Iap2LinkChannel(
+                stream,
+                name = "iap2-bt",
+                log = { line -> log(line) },
+                responderStart = true,
+            )
         val previous =
             synchronized(channelLock) {
                 if (!running || generation.get() != myGeneration) {

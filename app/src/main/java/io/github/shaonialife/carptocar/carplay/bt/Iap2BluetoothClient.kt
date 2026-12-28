@@ -849,7 +849,13 @@ class Iap2BluetoothClient(
             StreamDuplexStream(socket.inputStream, socket.outputStream) {
                 runCatching { socket.close() }
             }
-        val channel = Iap2LinkChannel(stream, name = "iap2-bt-car") { line -> log(line) }
+        val channel =
+            Iap2LinkChannel(
+                stream,
+                name = "iap2-bt-car",
+                log = { line -> log(line) },
+                responderStart = true,
+            )
         val previous =
             synchronized(channelLock) {
                 if (!running || generation.get() != myGeneration) {

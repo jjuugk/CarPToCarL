@@ -17,6 +17,13 @@
 
 ---
 
+### 1.3.27 —— 2026-12-28（蓝牙 iAP2 完整改响应方起步，修复换代奥迪 A5L 协商秒断）
+
+- **蓝牙 iAP2 完整切响应方起步（issue #29）**：`Iap2LinkChannel` 新增 `responderStart` 参数，`Iap2BluetoothClient` / `Iap2BluetoothServer` 两条真车蓝牙链路均置 `true`——只发 `FF 55 02 00 EE 10` DETECT marker，等车机发 SYN 后回 SYN|ACK，不再主动发我方 SYN。此前换代奥迪 A5L（1.3.25 日志 `Audi_MMI_5247`）在 RFCOMM 建立后收到我方 `ctl=0x80` 纯 SYN 即 3~25ms 内 0 字节回包关闭；issue #29 中用户实测的 `engine.startResponder()` 一行改动此前只留在实验分支 `exp/iap2-responder-mode`，1.3.26 合并的是 LSP 版本分叉解析与默认关闭的 EAK/按序重组，未覆盖这一秒断形态。
+- **单测**：新增 `Iap2LinkChannelResponderTest`，验证 responder 起步在车机 SYN 前只发 marker、收到车机 SYN 后回 `0xC0` SYN|ACK 并进入 NORMAL，同时验证默认发起方行为不变（供回环单测的 mock 配件端使用）。
+- **风险提示**：全局响应方起步不再主动向等 SYN 的配件端发起协商，DiPlay/xcertplay 等「手机先发 SYN」形态需实车回归。
+- **本次发布验证**：JDK 17 / Gradle 8.10.2 下 `testReleaseUnitTest`（1371 项 0 失败）、`lintVitalRelease`、`assembleRelease` 与合规守卫均通过；`versionCode=10327`，签名 SHA-256 `8e5b727f…eef2bd` 与 1.3.26 一致，可直接覆盖升级。APK 3,551,339 字节，SHA-256 `ecd1628e…579e6`。实车回归待确认。
+
 ### 1.3.26 —— 2026-12-25（车联自动拉起独立开关 + 蓝牙交接延迟 + iAP2 补齐）
 
 - **车联自动拉起独立开关**：首页「车联画面源」卡片新增「自动拉起车联」开关（默认开），与「画面源接管」开关解耦。关闭后连接时不再自动拉起车联入口，但点击「拉起车联画面源」按钮仍可手动拉起；接管开关只决定是否启动本地 CarLife 守候，关闭自动拉起不影响常驻劫持。偏好存储升到 `car_link_launch_v2`，丢弃旧版与接管开关共用时写入的 false，升级后按默认开生效。

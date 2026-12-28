@@ -16,6 +16,15 @@ class Iap2LinkChannel(
     private val stream: DuplexStream,
     name: String = "iap2-link",
     private val log: (String) -> Unit = {},
+    /**
+     * 是否以响应方形态起链路（只发 DETECT marker，等对端 SYN 后回 SYN|ACK）。
+     *
+     * 真车蓝牙 iAP2 两侧均置 true（见 [Iap2BluetoothClient] / [Iap2BluetoothServer]）：
+     * 2026-12-28 issue #29 完整落地——换代奥迪 A5L 等车机在收到我方主动 SYN 后
+     * 3~25ms 内直接关闭 RFCOMM（0 字节回包），改响应方起步后可达 0x1D01。
+     * 默认 false 保持发起方语义，供既有回环单测的 mock 配件端使用。
+     */
+    private val responderStart: Boolean = false,
 ) : Closeable {
     private val engine = Iap2LinkEngine()
     private val lock = Object()
@@ -209,7 +218,7 @@ class Iap2LinkChannel(
     private fun runReader() {
         try {
             synchronized(lock) {
-                engine.start(nowMillis())
+                if (responderStart) engine.startResponder(nowMillis()) else engine.start(nowMillis())
                 drainOutputLocked()
             }
             val buffer = ByteArray(4096)
