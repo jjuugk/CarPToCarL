@@ -17,6 +17,14 @@
 
 ---
 
+### 1.3.28 —— 2026-12-28（体检与入网检查补齐定位权限检测，解释 SSID 快路径降级）
+
+- **定位权限检测补齐**：实测「有定位权限能读真实 SSID → 3s 提前复用车机热点；没有 → 约 20s 慢路径」。Android 13+ 入网只要求 `NEARBY_WIFI_DEVICES`，不再要 `ACCESS_FINE_LOCATION`，导致读不到真实 SSID 时静默退到慢路径且界面无任何解释。
+- **连接前体检（13 → 14 项）**：新增 `LOCATION_PERMISSION("「位置信息」权限", Severity.WARNING)`，与原有 `LOCATION_SERVICE` 共用 `canReadWifiSsid()` 判据，明确写出「读不到真实 SSID → 无法按 SSID 提前复用 → 慢路径约 15~20s」；不升级为 BLOCKING、不新增自家弹窗。
+- **一键获取可补齐**：`PermissionRepair.missingPermissions()` 在 Android 13+ 一并申请 `ACCESS_FINE_LOCATION`，`Step.PERMISSIONS` 文案同步更新；`MainActivity.ensureBluetoothReady()` 与 `SessionController.joinCarWifiOnce()` 在连接前 / 入网前各打一行降级日志，不改入网决策。
+- **遗留边界**：13+ 首次连接权限申请仍只含 `NEARBY_WIFI_DEVICES` 等必选权限，FINE_LOCATION 需通过体检页「一键获取」补；`refreshPreflight()` 仅按 BLOCKING 变红，WARNING 项视觉上仍是次要提示。
+- **本次发布验证**：JDK 17 / Gradle 8.10.2 下 `testReleaseUnitTest`（1373 项 0 失败）、`lintVitalRelease`、`assembleRelease` 与合规守卫均通过；`versionCode=10328`，签名 SHA-256 `8e5b727f…eef2bd` 与 1.3.27 一致，可直接覆盖升级。APK 3,552,427 字节，SHA-256 `f6f15c3e…6107`。连接耗时与实车回归待确认。
+
 ### 1.3.27 —— 2026-12-28（蓝牙 iAP2 完整改响应方起步，修复换代奥迪 A5L 协商秒断）
 
 - **蓝牙 iAP2 完整切响应方起步（issue #29）**：`Iap2LinkChannel` 新增 `responderStart` 参数，`Iap2BluetoothClient` / `Iap2BluetoothServer` 两条真车蓝牙链路均置 `true`——只发 `FF 55 02 00 EE 10` DETECT marker，等车机发 SYN 后回 SYN|ACK，不再主动发我方 SYN。此前换代奥迪 A5L（1.3.25 日志 `Audi_MMI_5247`）在 RFCOMM 建立后收到我方 `ctl=0x80` 纯 SYN 即 3~25ms 内 0 字节回包关闭；issue #29 中用户实测的 `engine.startResponder()` 一行改动此前只留在实验分支 `exp/iap2-responder-mode`，1.3.26 合并的是 LSP 版本分叉解析与默认关闭的 EAK/按序重组，未覆盖这一秒断形态。
