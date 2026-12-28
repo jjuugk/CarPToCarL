@@ -261,4 +261,33 @@ class AccessoryDeclarationTest {
         val nameOnly = Iap2Csm.param(30, Iap2Csm.u8(0, 7) + Iap2Csm.string(1, "HUD"))
         assertTrue(AccessoryDeclaration.parseComponents(nameOnly).guidanceLimits.isEmpty())
     }
+    // ---- 别克 E5（B233）0x4E0D 问候豁免 ----
+
+    @Test
+    fun buickE5ExemptLetsUndeclaredWirelessUpdateThroughStrictMode() {
+        identification(gmReceiveList)
+        AccessoryDeclaration.setStrictDeclaredOnly(true)
+        AccessoryDeclaration.buickE5WirelessExempt = true
+        assertTrue(note(0x4E0D))
+        assertEquals(1, lines.size)
+        assertTrue(lines.single().contains("别克 B233 问候豁免"))
+        // 豁免只管 0x4E0D：同轮 0x4E0E 仍按严格模式裁掉
+        assertFalse(note(0x4E0E))
+        assertEquals(2, lines.size)
+        // 第二次 0x4E0D 走去重，不重复刷日志
+        assertTrue(note(0x4E0D))
+        assertEquals(2, lines.size)
+    }
+
+    @Test
+    fun buickE5ExemptIsClearedByReset() {
+        identification(gmReceiveList)
+        AccessoryDeclaration.setStrictDeclaredOnly(true)
+        AccessoryDeclaration.buickE5WirelessExempt = true
+        AccessoryDeclaration.reset()
+        identification(gmReceiveList)
+        AccessoryDeclaration.setStrictDeclaredOnly(true)
+        assertFalse(AccessoryDeclaration.buickE5WirelessExempt)
+        assertFalse(note(0x4E0D))
+    }
 }

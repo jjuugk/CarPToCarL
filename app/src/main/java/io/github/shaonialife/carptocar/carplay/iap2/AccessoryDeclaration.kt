@@ -134,6 +134,16 @@ object AccessoryDeclaration {
     @Volatile
     private var snapshot = Snapshot()
 
+    /**
+     * 别克 E5（B233）的 0x4E0D（WirelessCarPlayUpdate）严格模式豁免。
+     *
+     * 该车机实测成功日志在「可收清单未声明 0x4E0D」时照发并完整连通；严格模式裁掉它
+     * 后真机握手停在 0x4301 之前。只对识别为 model=b233 的轮次开启（由
+     * `Iap2SenderSession` 每轮覆盖赋值，[reset] 时一并归零）。
+     */
+    @Volatile
+    var buickE5WirelessExempt: Boolean = false
+
     /** 每条「链路 + 消息号」本轮只留一条越权日志（催问会反复触发）。 */
     private val logged = HashSet<String>()
 
@@ -161,6 +171,7 @@ object AccessoryDeclaration {
             logged.clear()
             strictDeclaredOnly = false
         }
+        buickE5WirelessExempt = false
     }
 
     /**
@@ -350,6 +361,17 @@ object AccessoryDeclaration {
     ): Boolean {
         val snap = snapshot
         if (!snap.declared || messageId in snap.receiveIds) return true
+        // 别克 E5（B233）0x4E0D 豁免：与严格模式裁剪共用去重键，每轮只留一条日志。
+        if (messageId == Iap2MessageIds.WIRELESS_CARPLAY_UPDATE && buickE5WirelessExempt) {
+            val key = "$channel|$messageId"
+            if (synchronized(lock) { logged.add(key) }) {
+                log(
+                    "iap2 车机可收清单未声明 0x4e0d (WirelessCarPlayUpdate) $channel " +
+                        "reason=accessory-did-not-advertise —— 别克 B233 问候豁免，按实车成功形态放行",
+                )
+            }
+            return true
+        }
         if (messageId in PROTOCOL_SKELETON) {
             // 骨架帧不裁，但也不静默：清单里真的没有它时留一条（每轮一条），
             // 便于回答「这台车到底把哪些号当可选能力声明」。

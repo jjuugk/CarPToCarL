@@ -349,6 +349,14 @@ class Iap2LinkEngine(
     var onPeerDetect: (() -> Unit)? = null
 
     /**
+     * 收到的对端链路 DETECT marker（`FF 55 02 00 EE 10`）个数。
+     *
+     * 对端控制会话停摆时 marker 仍能证明链路存活，供别克 B233 轮询 0x4301 时判活。
+     */
+    var receivedMarkerCount: Int = 0
+        private set
+
+    /**
      * 是否在「对端明显拒绝链路」时立即终止（默认开）。
      *
      * 判据不是猜控制字节，而是反复收到非 DETECT 的握手应答、且一条 LSP 都没采纳
@@ -391,6 +399,12 @@ class Iap2LinkEngine(
     private var markerDeadline: Long? = null
     private var syncDeadline: Long? = null
     private var retransmitDeadline: Long? = null
+
+    /**
+     * 旧帧重传挂起（别克 B233 的 0x4300 静默窗口）：挂起期间不重发未 ACK 旧帧，
+     * 新帧入队与入向裸 ACK 不受影响——窗口内重发旧帧会被车机判为乱序并重置链路。
+     */
+    private var retransmissionSuspended = false
     private var pendingAcknowledgement = false
     private var pendingEakAcknowledgement = false
 
@@ -529,6 +543,8 @@ class Iap2LinkEngine(
         markerDeadline = null
         syncDeadline = null
         retransmitDeadline = null
+        retransmissionSuspended = false
+        receivedMarkerCount = 0
         pendingAcknowledgement = false
         pendingEakAcknowledgement = false
         inboundReorder.clear()
@@ -539,10 +555,31 @@ class Iap2LinkEngine(
         pendingEvents.clear()
     }
 
-    /** 仅对收到的 DETECT 单次回显，不挂周期性重发定时器。 */
-    fun respondToDetect() {
-        appendOutput(MARKER)
+    /** 仅对收到的 DETECT 单次回显，不挂周期性重发定时器。返回是否已写入输出。 */
+    fun respondToDetect(): Boolean = appendOutput(MARKER)
+
+    /**
+     * 挂起旧帧重传（别克 B233 的 0x4300 静默窗口）：丢弃现有未 ACK 帧的重传资格并清空
+     * deadline。新帧仍照常入队发送，只是不自动重发。
+     *
+     * @return 被丢弃重传资格的未 ACK 帧数（用于日志）
+     */
+    fun suspendRetransmission(): Int {
+        val dropped = unacknowledged.size
+        unacknowledged.clear()
+        retransmitDeadline = null
+        retransmissionSuspended = true
+        return dropped
     }
+
+    /** 恢复旧帧重传（收到 0x4301 后），按仍滞留的未 ACK 帧重算 deadline。 */
+    fun resumeRetransmission() {
+        retransmissionSuspended = false
+        retransmitDeadline = unacknowledged.minOfOrNull { it.deadlineMillis }
+    }
+
+    /** 是否还有未被 ACK 的已发帧（B233 发 0x4300 前的 ACK 排空轮询用）。 */
+    fun hasUnacknowledged(): Boolean = unacknowledged.isNotEmpty()
 
     fun feed(
         bytes: ByteArray,
@@ -587,7 +624,12 @@ class Iap2LinkEngine(
 
     fun pollEvent(): Event? = if (pendingEvents.isEmpty()) null else pendingEvents.removeFirst()
 
-    fun nextDeadlineMillis(): Long? = listOfNotNull(markerDeadline, syncDeadline, retransmitDeadline).minOrNull()
+    fun nextDeadlineMillis(): Long? =
+        listOfNotNull(
+            markerDeadline,
+            syncDeadline,
+            if (retransmissionSuspended) null else retransmitDeadline,
+        ).minOrNull()
 
     fun advanceTime(nowMillis: Long) {
         if (state == State.DEAD) return
@@ -610,7 +652,7 @@ class Iap2LinkEngine(
                 syncDeadline = nowMillis + SYNC_RESEND_MILLIS
             }
         }
-        if (retransmitDeadline != null && retransmitDeadline!! <= nowMillis) {
+        if (!retransmissionSuspended && retransmitDeadline != null && retransmitDeadline!! <= nowMillis) {
             retransmitDeadline = null
             if (state == State.NORMAL) retransmitDue(nowMillis)
         }
@@ -921,6 +963,7 @@ class Iap2LinkEngine(
             (0 until MARKER.size).all { receive[it] == MARKER[it] }
         ) {
             receive.discard(MARKER.size)
+            receivedMarkerCount++
             onPeerDetect?.invoke()
             return true
         }
@@ -1071,6 +1114,8 @@ class Iap2LinkEngine(
                 )
             }
         if (targets.isEmpty()) return
+        // 别克 B233 静默窗口内不响应 EAK 触发的单包重传（裸 ACK 与新帧入队不 gate）。
+        if (retransmissionSuspended) return
         for (target in targets) {
             target.retransmissions += 1
             if (exhausted(target, maxRetransmissions)) {
