@@ -7740,6 +7740,35 @@ object SessionController {
                             // 回调原子补发、而 videoSessionFrameBase 尚未赋值的时序竞态。
                             val handoffFrameBase = CarLifeHijack.framesDelivered
                             client.onFirstRecordAccepted {
+                                // 「保持蓝牙连接」：不发 disableBluetooth，经典蓝牙控制通道与通话(HFP)
+                                // 常连，但主动断开车机媒体音频(A2DP/LE)，让位给 CarPlay 音频流。
+                                if (BtKeepConnectedOption.enabled && !client.cancelled) {
+                                    Bg.run("bt-media-audio-drop") {
+                                        val ctx = appContext ?: return@run
+                                        if (!ownsAttempt(attempt) || currentClient !== client || client.cancelled) {
+                                            return@run
+                                        }
+                                        val peer =
+                                            BtSessionGate.activePeerAddress ?: TargetDevicePrefs.get(ctx)?.address
+                                        if (peer == null) {
+                                            appendLog(
+                                                "BT-HANDOFF: 「保持蓝牙连接」已开——跳过 disableBluetooth，" +
+                                                    "未拿到目标车机地址，无法主动断开媒体音频",
+                                            )
+                                            return@run
+                                        }
+                                        val droppedMedia = BtProfiles.disconnectMediaAudio(ctx, peer)
+                                        appendLog(
+                                            "BT-HANDOFF: 「保持蓝牙连接」已开——跳过 disableBluetooth，" +
+                                                (if (droppedMedia.isEmpty()) {
+                                                    "车机媒体音频本就未连接"
+                                                } else {
+                                                    "已断开媒体音频 ${droppedMedia.joinToString("/")}"
+                                                }) +
+                                                "，保留通话(HFP)与经典蓝牙控制通道",
+                                        )
+                                    }
+                                }
                                 // RECORD 200 OK 后按 Table 23-26 通知接收端交接蓝牙控制通道到 Wi-Fi，
                                 // 同时以被动优先窗口等待主动发起 Wi-Fi iAP2 的车机（超时再补发 DETECT，不与车机抢跑）。
                                 if (activeSetup.bluetoothIds.isNotEmpty() && !client.cancelled) {
@@ -7757,13 +7786,7 @@ object SessionController {
                                                 optionEnabled = BtHandoffDelayOption.enabled,
                                                 deliveredFrames = delivered,
                                             )
-                                        if (decision == null) {
-                                            appendLog(
-                                                "BT-HANDOFF: 「保持蓝牙连接」已开——跳过 disableBluetooth，" +
-                                                    "经典蓝牙控制通道常连，不做蓝牙→Wi-Fi 交接",
-                                            )
-                                            return@run
-                                        }
+                                        if (decision == null) return@run
                                         val waitMs = decision
                                         if (waitMs > 0) {
                                             val deadline = android.os.SystemClock.uptimeMillis() + waitMs

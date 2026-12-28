@@ -46,6 +46,22 @@ object BtProfiles {
             BluetoothProfile.LE_AUDIO,
         )
 
+    /** 仅媒体音频配置文件——「保持蓝牙连接」开关打开时只断这两项，保留通话(HFP)。 */
+    private val mediaProfiles: List<Int> =
+        listOf(
+            BluetoothProfile.A2DP,
+            BluetoothProfile.LE_AUDIO,
+        )
+
+    /**
+     * 本轮应断开的配置文件清单（纯逻辑，便于单测）。
+     *
+     * [BtKeepConnectedOption] 打开时只选媒体音频，通话(HFP)与 iAP2 RFCOMM 控制通道常连；
+     * 关闭时保持原行为（三项全断）。
+     */
+    internal fun profilesToDrop(keepConnected: Boolean): List<Int> =
+        if (keepConnected) mediaProfiles else profiles
+
     private fun profileName(profile: Int): String =
         when (profile) {
             BluetoothProfile.HEADSET -> "通话(HFP)"
@@ -71,17 +87,67 @@ object BtProfiles {
         context: Context,
         address: String,
     ): List<String> =
-        profiles.mapNotNull { id ->
-            val p = proxy(context, id) ?: return@mapNotNull null
-            val connected =
-                try {
-                    @Suppress("DEPRECATION")
-                    p.connectedDevices.any { it.address.equals(address, ignoreCase = true) }
-                } catch (_: Throwable) {
-                    false
-                }
-            if (connected) profileName(id) else null
+        connectedProfileIds(context, address, profiles).map(::profileName)
+
+    /** 指定配置文件集合中，该地址当前在线的 id。 */
+    private fun connectedProfileIds(
+        context: Context,
+        address: String,
+        ids: List<Int>,
+    ): List<Int> =
+        ids.filter { id ->
+            val p = proxy(context, id) ?: return@filter false
+            try {
+                @Suppress("DEPRECATION")
+                p.connectedDevices.any { it.address.equals(address, ignoreCase = true) }
+            } catch (_: Throwable) {
+                false
+            }
         }
+
+    /**
+     * 仅断开该设备的媒体音频（A2DP / LE_AUDIO），**保留通话(HFP)与 iAP2 RFCOMM 控制链路**。
+     *
+     * 用于 [BtKeepConnectedOption]：经典蓝牙不交接、通话不断，但车机媒体音频必须让位给
+     * CarPlay 音频流。与 [disconnectAddress] 的关键差别是**绝不**升级到设备级
+     * `BluetoothDevice.disconnect()`——那会连同整条 ACL、HFP 与 RFCOMM 一起拆掉。
+     *
+     * @return 断开前在线的媒体音频配置文件名称（空 = 本来就没连，无需动作）
+     */
+    fun disconnectMediaAudio(
+        context: Context,
+        address: String,
+    ): List<String> {
+        val beforeIds =
+            try {
+                connectedProfileIds(context, address, mediaProfiles)
+            } catch (_: SecurityException) {
+                return emptyList()
+            }
+        if (beforeIds.isEmpty()) return emptyList()
+        val before = beforeIds.map(::profileName)
+        val device = remoteDevice(context, address)
+        adapterState(context)?.let { state ->
+            DebugFileLog.append(
+                context,
+                "BT-PROFILE: 请求断开媒体音频 $before · 适配器态=${stateName(state)} · $address",
+            )
+        }
+        for (id in beforeIds) {
+            val proxy = proxy(context, id)
+            if (proxy != null && device != null) disconnectProfile(proxy, device)
+        }
+        val deadline = SystemClock.uptimeMillis() + 1_500L
+        while (SystemClock.uptimeMillis() < deadline) {
+            if (connectedProfileIds(context, address, mediaProfiles).isEmpty()) break
+            try {
+                Thread.sleep(120)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+        return before
+    }
 
     /**
      * 尽力断开该设备的全部配置文件连接。
@@ -187,11 +253,14 @@ object BtProfiles {
         val started = SystemClock.uptimeMillis()
         var drops = 0
         var idlePolls = 0
+        val targetProfiles = profilesToDrop(BtKeepConnectedOption.enabled)
         // 断开一次之后不再按固定轮询追踢：车机把 HFP/A2DP 拉回来的间隔比 POLL 还短时，
         // 「连上→被断→ACL 掉→RFCOMM 建链失败→再拉回」会锁死成死循环（MGU-81 一轮 13 次）。
         var sleepMillis = AudioProfileGuardPolicy.POLL_MILLIS
         onEvent(
-            "BT-GUARD: 开始盯音频配置文件（每 ${AudioProfileGuardPolicy.POLL_MILLIS}ms 一次，" +
+            "BT-GUARD: 开始盯音频配置文件" +
+                (if (BtKeepConnectedOption.enabled) "（仅媒体音频 A2DP/LE，保留通话 HFP）" else "") +
+                "（每 ${AudioProfileGuardPolicy.POLL_MILLIS}ms 一次，" +
                 "最多断开 ${AudioProfileGuardPolicy.MAX_DROPS} 次且逐次退避，" +
                 "上限 ${AudioProfileGuardPolicy.MAX_MILLIS / 1000}s，iAP2 会话建立即收工）",
         )
@@ -228,7 +297,7 @@ object BtProfiles {
                 }
             } else {
                 idlePolls = 0
-                val before = connectedNames(context, address)
+                val before = connectedProfileIds(context, address, targetProfiles).map(::profileName)
                 if (before.isNotEmpty()) {
                     // 二次确认（并再查一次 RFCOMM）：这几步本身要几十~几百毫秒，
                     // 车机可能刚好在这期间连进来。连接既已建立就别再动它——
@@ -242,7 +311,12 @@ object BtProfiles {
                         )
                         return drops
                     }
-                    val dropped = disconnectAddress(context, address)
+                    val dropped =
+                        if (BtKeepConnectedOption.enabled) {
+                            disconnectMediaAudio(context, address)
+                        } else {
+                            disconnectAddress(context, address)
+                        }
                     if (dropped.isNotEmpty()) {
                         drops++
                         onEvent(

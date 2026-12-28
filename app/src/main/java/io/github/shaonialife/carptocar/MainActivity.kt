@@ -3436,10 +3436,16 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     Bg.run("bt-pair-only") {
                         repeat(2) { attempt ->
-                            val dropped = BtProfiles.disconnect(app, device)
+                            val dropped =
+                                if (BtKeepConnectedOption.enabled) {
+                                    BtProfiles.disconnectMediaAudio(app, address)
+                                } else {
+                                    BtProfiles.disconnect(app, device)
+                                }
                             if (dropped.isNotEmpty()) {
                                 log(
                                     "BT-PAIR: 已断开配对后自动建立的 ${dropped.joinToString("/")} 连接" +
+                                        (if (BtKeepConnectedOption.enabled) "（保留通话 HFP）" else "") +
                                         "（保持仅配对，避免车机拒绝 CarPlay）",
                                 )
                             }

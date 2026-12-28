@@ -1,5 +1,6 @@
 package io.github.shaonialife.carptocar.bt
 
+import android.bluetooth.BluetoothProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -82,6 +83,19 @@ class BtHandoffDelayPolicyTest {
                 optionEnabled = true,
                 deliveredFrames = 11L,
             ),
+        )
+    }
+
+    @Test
+    fun `保持蓝牙连接打开时只断媒体音频保留通话HFP`() {
+        val mediaOnly = BtProfiles.profilesToDrop(keepConnected = true)
+        assertEquals(listOf(BluetoothProfile.A2DP, BluetoothProfile.LE_AUDIO), mediaOnly)
+        assertFalse(mediaOnly.contains(BluetoothProfile.HEADSET))
+
+        val defaultSet = BtProfiles.profilesToDrop(keepConnected = false)
+        assertEquals(
+            listOf(BluetoothProfile.HEADSET, BluetoothProfile.A2DP, BluetoothProfile.LE_AUDIO),
+            defaultSet,
         )
     }
 }

@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
+import io.github.shaonialife.carptocar.bt.BtKeepConnectedOption
 import io.github.shaonialife.carptocar.bt.BtProfiles
 import io.github.shaonialife.carptocar.bt.PersonalAudioClassifier
 import io.github.shaonialife.carptocar.bt.TargetDevicePrefs
@@ -539,9 +540,12 @@ class Iap2BluetoothClient(
                         attempt.allowsAudioRetry(candidate.personalAudio) &&
                         !BtAudioHoldOption.enabled
                     ) {
-                        val dropped = BtProfiles.disconnect(context, device)
+                        val dropped = dropAudioProfilesForAttempt(context, device)
                         if (dropped.isNotEmpty() && canDial(myGeneration, recoveryPeers)) {
-                            log("BT-C: $name SDP 未给结论、直连失败——已断开 ${dropped.joinToString("/")} 再试一次")
+                            log(
+                                "BT-C: $name SDP 未给结论、直连失败——已断开 ${dropped.joinToString("/")} 再试一次" +
+                                    (if (BtKeepConnectedOption.enabled) "（保留通话 HFP）" else ""),
+                            )
                             probe = tryConnect(device)
                         }
                     }
@@ -586,7 +590,7 @@ class Iap2BluetoothClient(
                         if (!attempt.allowsAudioRetry(candidate.personalAudio) || BtAudioHoldOption.enabled) {
                             emptyList<String>()
                         } else {
-                            BtProfiles.disconnect(context, device)
+                            dropAudioProfilesForAttempt(context, device)
                         }
                     if (dropped.isEmpty() && BtAudioHoldOption.enabled) {
                         log("BT-C: $name 直连失败——「建链期不断开音频配置文件」已打开，不再断配置文件重试")
@@ -598,6 +602,7 @@ class Iap2BluetoothClient(
                             val left = BtProfiles.stillConnected(context, device.address)
                             log(
                                 "BT-C: $name 处于蓝牙已连接状态（${dropped.joinToString("/")}）——已断开重试" +
+                                    (if (BtKeepConnectedOption.enabled) "（保留通话 HFP）" else "") +
                                     if (left.isEmpty()) "" else "（仍有 ${left.joinToString("/")} 在线）",
                             )
                         }
@@ -1021,6 +1026,20 @@ class Iap2BluetoothClient(
             sleepQuietly(BACKOFF_POLL_MILLIS)
         }
     }
+
+    /**
+     * 出站重试前的配置文件断开：默认三项全断；「保持蓝牙连接」打开时只断媒体音频，
+     * 保留通话(HFP)与 iAP2 RFCOMM 控制通道。
+     */
+    private fun dropAudioProfilesForAttempt(
+        context: android.content.Context,
+        device: android.bluetooth.BluetoothDevice,
+    ): List<String> =
+        if (BtKeepConnectedOption.enabled) {
+            BtProfiles.disconnectMediaAudio(context, device.address)
+        } else {
+            BtProfiles.disconnect(context, device)
+        }
 }
 
 /**
