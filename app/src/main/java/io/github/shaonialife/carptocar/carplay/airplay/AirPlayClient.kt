@@ -3500,6 +3500,15 @@ class AirPlayClient(
         runCatching { probeAndFixVolume(host) }
     }
 
+    /**
+     * 456 时切到「真 iPhone 格式」的缓存：body 末尾补 CRLF。
+     *
+     * 首发报文保持逐字不变（已通车型零影响）；只有车机回 `456 Header Field Not Valid`
+     * 时才用标准格式重试一次，并在本会话内记住，供 [refreshVolume] 复用。
+     */
+    @Volatile
+    private var volumeCrlfRetry = false
+
     private fun probeAndFixVolume(host: String) {
         val url = "rtsp://$host:${endpoint.airPlayPort}/"
         val volume: Float? =
@@ -3530,14 +3539,33 @@ class AirPlayClient(
         // 增益停在静音位，症状就是「数据在流、喇叭无声」，而我们连日志都拿不到。
         try {
             val payload = String.format(java.util.Locale.US, "volume: %.6f", SAFE_VOLUME_DB)
-            val (status, body) =
+            var (status, body) =
                 request(
                     "SET_PARAMETER",
                     url,
-                    payload.toByteArray(Charsets.US_ASCII),
+                    (if (volumeCrlfRetry) "$payload\r\n" else payload).toByteArray(Charsets.US_ASCII),
                     timeoutMillis = 4_000,
                     contentType = "text/parameters",
                 )
+            // 456 Header Field Not Valid（2026-12-29 A7L 450.14 日志实证）：
+            // RFC 2326 与真 iPhone 抓包的 text/parameters 每行以 CRLF 结束——
+            // `volume: -20.000000\r\n` 共 20B（含末尾 CRLF），我方原实现发 17B 无 CRLF。
+            // 部分固件宽松放行，450.14 严格校验该字段 → 456。仅命中 456 才补 CRLF
+            // 重试一次，不改首发报文、不影响已通车型；仍失败只记日志，不碰主链路。
+            if (status.contains(" 456 ") && !volumeCrlfRetry) {
+                val (retryStatus, retryBody) =
+                    request(
+                        "SET_PARAMETER",
+                        url,
+                        "$payload\r\n".toByteArray(Charsets.US_ASCII),
+                        timeoutMillis = 4_000,
+                        contentType = "text/parameters",
+                    )
+                volumeCrlfRetry = true
+                status = retryStatus
+                body = retryBody
+                log("AIRPLAY: 456 Header Field Not Valid → 按 RFC 2326 补 CRLF 重试（$retryStatus ${retryBody.size}B）")
+            }
             log(
                 if (volume == null) {
                     "AIRPLAY: 车机不支持音量查询 → 仍下发音量 $SAFE_VOLUME_DB dB（$status ${body.size}B）"
