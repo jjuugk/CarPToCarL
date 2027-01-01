@@ -220,6 +220,12 @@ class CarLifeHuClient(
      * 让引擎在「已有编码器」的状态下重建一次。只做一次，避免把引擎打进反复重建。
      */
     private val settleReinit: Boolean = true,
+    /**
+     * OPPO / ColorOS 兼容模式（仅由 [CarLifeHijack] 在检测到 OPPO 设备时传 true）：
+     * 启用 4.0 起协议阶梯、空包保活、PAUSE+START 逼 I 帧、OPPO 特征配置等适配。
+     * false 时所有行为与官方荣耀 / 百度引擎路径逐字节一致。
+     */
+    private val oppoMode: Boolean = false,
     private val monotonicMillis: () -> Long = { android.os.SystemClock.uptimeMillis() },
     private val connectSocket: ((Int) -> Socket)? = null,
 ) {
@@ -339,6 +345,38 @@ class CarLifeHuClient(
     private var lastFrameAt = 0L
 
     /**
+     * [OPPO] 最近一次「引擎还在跑」的证据时刻（uptimeMillis）——任何 12B 包都算，含空包。
+     * 12 字节空包是编码器 `dequeueInputBuffer(50000)` 超时产物，证明引擎活着只是丢帧。
+     */
+    @Volatile
+    private var lastEngineTickAt = 0L
+
+    /** [OPPO] 引擎自报「我在后台」的空包数（`[11] == 2`）。 */
+    @Volatile
+    var backgroundPacketCount = 0L
+        private set
+
+    /** [OPPO] 编码器背压丢帧计数（`[11] == 1`）。 */
+    @Volatile
+    var encoderBusyDrops = 0L
+        private set
+
+    /** [OPPO] 空包日志限流。 */
+    private val emptyFrameLog = LogThrottle(10_000L)
+
+    /** [OPPO] 引擎最近一次自报「已切后台」，收到真实视频帧即清零。 */
+    @Volatile
+    var engineBackgrounded = false
+        private set
+
+    /** [OPPO] 引擎距上一次「还在跑」的证据过去了多久（ms）。引擎真死时才会一直涨。 */
+    fun engineIdleMillis(): Long {
+        val at = lastEngineTickAt
+        if (at == 0L) return Long.MAX_VALUE
+        return android.os.SystemClock.uptimeMillis() - at
+    }
+
+    /**
      * 音频通道（9240 媒体 / 9241 TTS）的运行状态。
      *
      * 为什么需要（2026-11-01 日志 090105 定谳）：WiFi 入网会把荣耀 CarLife 引擎重启，
@@ -431,6 +469,10 @@ class CarLifeHuClient(
     private var reinitCount = 0
     private var encoderInitPending = false
     private var pendingEncoderForce = false
+
+    /** [OPPO] 连续「PAUSE+START 逼 I 帧」却没救回画面的次数。来帧即清零。 */
+    @Volatile
+    private var idrRescueStreak = 0
 
     /**
      * 98311 被「等 98386 确认」门禁压下时开始等待的时刻（`monotonicMillis()`）。
@@ -1004,7 +1046,7 @@ class CarLifeHuClient(
      */
     private fun sendVersionNegotiation(): Boolean {
         val deadline = System.currentTimeMillis() + 15_000
-        for ((major, minor) in CarLifeProtocol.PROTOCOL_VERSION_LADDER) {
+        for ((major, minor) in CarLifeProtocol.protocolVersionLadder(oppoMode)) {
             if (!running.get() || versionMatched) break
             if (System.currentTimeMillis() >= deadline) break
             log("CARLIFE: 版本协商尝试 ${major}.${minor}")
@@ -1024,7 +1066,10 @@ class CarLifeHuClient(
             log("CARLIFE: 协议 $major.$minor 未匹配，降级下一档")
         }
         if (!versionMatched) {
-            log("CARLIFE: 全阶梯（3.2/3.0/2.0/1.0）15s 内均未匹配，放弃本次连接")
+            log(
+                if (oppoMode) "CARLIFE: 全阶梯（4.0/3.2/3.0/2.0/1.0）15s 内均未匹配，放弃本次连接"
+                else "CARLIFE: 全阶梯（3.2/3.0/2.0/1.0）15s 内均未匹配，放弃本次连接",
+            )
             stop()
             return false
         }
@@ -1060,7 +1105,7 @@ class CarLifeHuClient(
             CarLifeProtocol.MD_VERSION_MATCH -> {
                 versionMatched = true
                 flushPendingEncoderInit()
-                send(CarLifeProtocol.HU_STATISTICS, CarLifeProtocol.statisticsInfo())
+                send(CarLifeProtocol.HU_STATISTICS, CarLifeProtocol.statisticsInfo(oppoMode))
             }
 
             CarLifeProtocol.MD_INFO -> {
@@ -1071,7 +1116,7 @@ class CarLifeHuClient(
                 // （而且这条 HU_INFO 比 AirPlay /info 更早到，首轮尤其关键）。
                 send(
                     CarLifeProtocol.HU_INFO,
-                    CarLifeProtocol.deviceInfo("${requestedWidth}x$requestedHeight"),
+                    CarLifeProtocol.deviceInfo("${requestedWidth}x$requestedHeight", oppoMode = oppoMode),
                 )
                 // 关键：车机必须主动推进，不能等手机下发鉴权
                 Thread {
@@ -1120,7 +1165,7 @@ class CarLifeHuClient(
                             "DISABLE_RESOLUTION_OPTION=1 分辨率直通，CONTENT_ENCRYPTION=0 不加密，MEDIA_LYRIC_SUPPORT=1 歌词" +
                                 (mediaSampleRate?.let { "，MEDIA_SAMPLE_RATE=$it（${if (it == 1) "48k" else "44.1k"}）" } ?: "") + "）",
                     )
-                    send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, mediaSampleRate = mediaSampleRate))
+                    send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, mediaSampleRate = mediaSampleRate, oppoMode = oppoMode))
                     Thread.sleep(1200)
                     log("CARLIFE: 主动推送 98311 视频编码初始化 ${requestedWidth}x$requestedHeight@$videoFps")
                     sendEncoderInit()
@@ -1448,7 +1493,7 @@ class CarLifeHuClient(
         if (reason != "命中" && connectType != PROBE_DEFAULT_TYPE) {
             connectType = PROBE_DEFAULT_TYPE
             runCatching {
-                send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, mediaSampleRate = mediaSampleRate))
+                send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, mediaSampleRate = mediaSampleRate, oppoMode = oppoMode))
             }
             log("CARLIFE: [探测] 已复位 CONNECT_TYPE=$connectType")
         }
@@ -1544,11 +1589,41 @@ class CarLifeHuClient(
                 // 帧头 [4..7] 是引擎给的毫秒时间戳（[8..11] 是包类型），此前一直被丢掉。
                 // 按无符号读：若是 currentTimeMillis 量级，当 Int 读会变成负数。
                 val sourceTimestampMs = readU32(header, 4).toLong() and 0xFFFF_FFFFL
+                if (length <= 0) {
+                    if (oppoMode) {
+                        // [OPPO] 12B 空包：[11]==2 后台 / 否则编码器背压丢帧；都证明引擎还活着。
+                        val now = android.os.SystemClock.uptimeMillis()
+                        lastEngineTickAt = now
+                        if ((header[11].toInt() and 0xFF) == 2) {
+                            backgroundPacketCount++
+                            engineBackgrounded = true
+                            if (emptyFrameLog.allow("bg")) {
+                                log(
+                                    "CARLIFE: 引擎报「已切后台」空包（累计 $backgroundPacketCount）——" +
+                                        "Car+ 界面不在前台，不可能出画",
+                                )
+                            }
+                        } else {
+                            encoderBusyDrops++
+                            if (emptyFrameLog.allow("busy")) {
+                                log(
+                                    "CARLIFE: 编码器背压丢帧 $encoderBusyDrops 次" +
+                                        "（引擎活着，输入缓冲 50ms 内不够用；不是画面帧）",
+                                )
+                            }
+                        }
+                    }
+                    continue
+                }
                 val payload = ByteArray(length)
-                if (length > 0) data.readFully(payload)
-                if (length <= 0) continue
+                data.readFully(payload)
                 videoFrameCount++
                 lastFrameAt = android.os.SystemClock.uptimeMillis()
+                if (oppoMode) {
+                    lastEngineTickAt = lastFrameAt
+                    if (engineBackgrounded) engineBackgrounded = false
+                    idrRescueStreak = 0
+                }
                 reinitCount = 0
                 windowFrames++
                 // 关键帧里带 SPS：解析出码流真实分辨率，触摸坐标以它为准。
@@ -1633,6 +1708,39 @@ class CarLifeHuClient(
             // 高频重发只会自己也变成负担，而间隔内一旦来帧 reinitCount 会被清零。
             val need = (NO_FRAME_REINIT_MS * (1 + reinitCount / 3)).coerceAtMost(MAX_REINIT_INTERVAL_MS)
             if (idle < need) continue
+            if (oppoMode) {
+                // [OPPO] 先分清「引擎死了」和「引擎活着但没画面」：仍在发空包时不重建编码器。
+                val tickIdle = engineIdleMillis()
+                if (tickIdle <= ENGINE_ALIVE_WINDOW_MS && idle < ENGINE_ALIVE_MAX_SILENT_MS) {
+                    if (emptyFrameLog.allow("alive-noframe")) {
+                        log(
+                            "CARLIFE: ${idle / 1000}s 无画面，但引擎仍在发空包" +
+                                "（${tickIdle}ms 前）——不重建编码器，继续等画面变化",
+                        )
+                    }
+                    continue
+                }
+                reinitCount = (reinitCount + 1).coerceAtMost(1_000)
+                if (idrRescueStreak < MAX_IDR_RESCUES) {
+                    idrRescueStreak++
+                    log(
+                        "CARLIFE: ${idle / 1000}s 无视频帧（引擎静默 ${tickIdle / 1000}s）——" +
+                            "第 $idrRescueStreak 次用 PAUSE+START 逼 I 帧（不重建编码器）",
+                    )
+                    lastFrameAt = android.os.SystemClock.uptimeMillis()
+                    requestKeyFrameViaPauseStart()
+                } else {
+                    idrRescueStreak = 0
+                    log(
+                        "CARLIFE: ${idle / 1000}s 无视频帧（引擎静默 ${tickIdle / 1000}s）——" +
+                            "PAUSE+START 已试 $MAX_IDR_RESCUES 次无效，第 $reinitCount 次重发 98311" +
+                            "（socket 存活，保持连接不重建）",
+                    )
+                    lastFrameAt = android.os.SystemClock.uptimeMillis()
+                    resendEncInit()
+                }
+                continue
+            }
             reinitCount = (reinitCount + 1).coerceAtMost(1_000)
             log(
                 "CARLIFE: ${idle / 1000}s 无视频帧——第 $reinitCount 次重发 98311" +
@@ -1641,6 +1749,26 @@ class CarLifeHuClient(
             lastFrameAt = android.os.SystemClock.uptimeMillis()
             resendEncInit()
         }
+    }
+
+    /**
+     * [OPPO] 用 98314(PAUSE) → 98313(START) 逼引擎吐一个 I 帧。
+     * START 必须发出去，所以放 finally；任何异常都不跳过。
+     */
+    private fun requestKeyFrameViaPauseStart() {
+        Thread {
+            try {
+                send(CarLifeProtocol.HU_VIDEO_ENC_PAUSE, ByteArray(0))
+                Thread.sleep(IDR_RESCUE_PAUSE_MS)
+            } catch (_: InterruptedException) {
+                // 会话停止也要补 START，否则下次连上引擎还是暂停态
+            } finally {
+                runCatching { send(CarLifeProtocol.VIDEO_ENC_START, ByteArray(0)) }
+            }
+        }.apply {
+            isDaemon = true
+            name = "carlife-idr-rescue"
+        }.start()
     }
 
     /** 重连 9242。成功返回 true（已挂上新的读线程）。 */
@@ -1990,7 +2118,7 @@ class CarLifeHuClient(
                         (mediaSampleRate?.let { "，MEDIA_SAMPLE_RATE=$it（${if (it == 1) "48k" else "44.1k"}）" } ?: "") + "）",
             )
         }
-        send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, mediaSampleRate = mediaSampleRate))
+        send(CarLifeProtocol.HU_FEATURE_CONFIG, CarLifeProtocol.featureConfig(connectType, mediaSampleRate = mediaSampleRate, oppoMode = oppoMode))
     }
 
     /**
@@ -2717,6 +2845,18 @@ class CarLifeHuClient(
 
         /** 视频通道连上但多久不出帧就重发编码初始化。 */
         private const val NO_FRAME_REINIT_MS = 10_000L
+
+        /** [OPPO] 「引擎还活着」判定窗：3 秒内有过任意 12B 包即认为在跑。 */
+        private const val ENGINE_ALIVE_WINDOW_MS = 3_000L
+
+        /** [OPPO] 引擎活着但连续 30 秒无画面时仍强拉一次编码器。 */
+        private const val ENGINE_ALIVE_MAX_SILENT_MS = 30_000L
+
+        /** [OPPO] PAUSE→START 之间的间隔。 */
+        private const val IDR_RESCUE_PAUSE_MS = 150L
+
+        /** [OPPO] PAUSE+START 连续失败几次后退回重建编码器。 */
+        private const val MAX_IDR_RESCUES = 2
 
         /**
          * 98311 去重时间窗（毫秒）。

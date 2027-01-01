@@ -25,6 +25,12 @@ internal object CarLifeProtocol {
     const val MD_INFO = 65540
     const val HU_INFO = 98307
     const val HU_AUTHEN_ACK = 98380
+
+    /** 手机请求鉴权（0x1004B）。OPPO/ColorOS 引擎用此 id。 */
+    const val MD_AUTHEN_RESULT = 65611
+
+    /** 鉴权应答（0x1804A）。与 carbridge 的 `HU_AUTHEN_RESULT` 同一个 id。 */
+    const val HU_AUTHEN_RESULT = 98378
     const val HU_VIDEO_ENC_INIT = 98311
     const val VIDEO_ENC_START = 98313
 
@@ -551,7 +557,32 @@ internal object CarLifeProtocol {
             1 to 0,
         )
 
+    /**
+     * OPPO 引擎（`com.baidu.carlife.oppo`，由 `com.oplus.ocar` 拉起）的协议版本阶梯：
+     * **4.0 → 3.2 → 3.0 → 2.0 → 1.0**。
+     *
+     * 2026-11-09 在 OPPO 真机上把主版本钉成 4.0 后引擎才按协商档位建编码器；
+     * 4.0 若不回 MD_VERSION_MATCH 会等满 1.2 秒后自动降 3.2，最坏只是每轮多 1.2 秒。
+     * 仅对 OPPO 生效：官方荣耀引擎按 bytecode 3.2 是平衡点，4.0 会触发强制鉴权。
+     */
+    val PROTOCOL_VERSION_LADDER_OPPO =
+        arrayOf(
+            4 to 0,
+            3 to 2,
+            3 to 0,
+            2 to 0,
+            1 to 0,
+        )
+
+    /** 按是否 OPPO 设备选择版本阶梯；非 OPPO 返回官方 3.2 起阶梯。 */
+    fun protocolVersionLadder(oppoMode: Boolean): Array<Pair<Int, Int>> =
+        if (oppoMode) PROTOCOL_VERSION_LADDER_OPPO else PROTOCOL_VERSION_LADDER
+
     fun protocolVersion(): ByteArray = protocolVersion(3, 2)
+
+    /** 按 OPPO 模式选择首档协议版本（OPPO 4.0 / 官方 3.2）。 */
+    fun protocolVersion(oppoMode: Boolean): ByteArray =
+        if (oppoMode) protocolVersion(4, 0) else protocolVersion(3, 2)
 
     /** 指定 (major, minor) 的版本协商载荷 `CarlifeProtocolVersion{1:major, 2:minor}`。 */
     fun protocolVersion(
@@ -559,11 +590,13 @@ internal object CarLifeProtocol {
         minor: Int,
     ): ByteArray = pbVarint(1, major) + pbVarint(2, minor)
 
-    fun statisticsInfo(): ByteArray =
+    fun statisticsInfo(oppoMode: Boolean = false): ByteArray =
         pbString(1, "12345678") + // cuid
             pbString(2, "4.0.0") + // versionName
             pbVarint(3, 16) + // versionCode
-            pbString(4, "20029999") // channel
+            pbString(4, "20029999") + // channel
+            // OPPO 引擎（carbridge 同款）要求补 5/6/7 为 0，否则统计包被视为不完整上报。
+            if (oppoMode) pbVarint(5, 0) + pbVarint(6, 0) + pbVarint(7, 0) else ByteArray(0)
 
     /**
      * 车机设备信息（98307 HU_INFO）。字段号必须与官方车机版 `CarlifeDeviceInfoProto` 一致：
@@ -577,9 +610,10 @@ internal object CarLifeProtocol {
      */
     fun deviceInfo(
         display: String = "1280x720",
+        oppoMode: Boolean = false,
     ): ByteArray =
         pbString(1, "Android") +
-            pbString(2, "msm8998") +
+            pbString(2, if (oppoMode) "universal" else "msm8998") +
             pbString(3, "unknown") +
             pbString(4, "baidu") +
             pbString(5, "arm64-v8a") +
@@ -607,6 +641,12 @@ internal object CarLifeProtocol {
     const val I_FRAME_INTERVAL_DEFAULT = 20
 
     /**
+     * OPPO `carlife.oppo` 8.6.8 引擎不读 `I_FRAME_INTERVAL`（5 个 dex 中零引用），
+     * 这里沿用与 carbridge 对齐时的 300；仅 OPPO 模式下使用。
+     */
+    const val I_FRAME_INTERVAL_OPPO = 300
+
+    /**
      * 特征配置：CONNECT_TYPE + I 帧间隔 + 分辨率直通 + 内容加密 + 歌词支持。
      *
      * 2026-10-25 逆向 `FeatureConfigManager.excute()`（手机引擎）实证两条关键开关：
@@ -629,6 +669,7 @@ internal object CarLifeProtocol {
         useVehicleResolution: Boolean = true,
         mediaLyricSupport: Boolean = true,
         contentEncryption: Boolean = false,
+        oppoMode: Boolean = false,
         /**
          * 引擎媒体 PCM 采样率宣告（`MEDIA_SAMPLE_RATE`）。
          *
@@ -640,18 +681,27 @@ internal object CarLifeProtocol {
         mediaSampleRate: Int? = null,
     ): ByteArray {
         val items = ArrayList<ByteArray>()
-        items += pbString(1, "I_FRAME_INTERVAL") + pbVarint(2, iFrameInterval)
+        // OPPO 引擎按 USB_MTU 判断链路形态；缺失时会停在「未知连接」分支不推进鉴权。
+        if (oppoMode) items += pbString(1, "USB_MTU") + pbVarint(2, 16384)
+        items += pbString(1, "I_FRAME_INTERVAL") + pbVarint(2, if (oppoMode) I_FRAME_INTERVAL_OPPO else iFrameInterval)
         items += pbString(1, "CONNECT_TYPE") + pbVarint(2, connectType)
         items += pbString(1, "DISABLE_RESOLUTION_OPTION") + pbVarint(2, if (useVehicleResolution) 1 else 0)
         items += pbString(1, "CONTENT_ENCRYPTION") + pbVarint(2, if (contentEncryption) 1 else 0)
-        items += pbString(1, "MEDIA_LYRIC_SUPPORT") + pbVarint(2, if (mediaLyricSupport) 1 else 0)
+        // OPPO 引擎不认 MEDIA_LYRIC_SUPPORT，统一显式写 0。
+        items += pbString(1, "MEDIA_LYRIC_SUPPORT") + pbVarint(2, if (!oppoMode && mediaLyricSupport) 1 else 0)
         if (mediaSampleRate != null) {
             items += pbString(1, "MEDIA_SAMPLE_RATE") + pbVarint(2, mediaSampleRate)
         }
         var list = ByteArray(0)
         for (item in items) list += pbBytes(2, item)
         val cnt = items.size
-        return pbVarint(1, cnt) + list + pbVarint(3, 0) + pbString(4, "CarPToCarL") + pbString(5, "00:11:22:33:44:55")
+        // OPPO：车机标识用官方车机版名字 CarLife_PC，且不发 field 3（carbridge 实证）。
+        // 非 OPPO：保持官方 CarPToCarL 报文逐字节不变。
+        return if (oppoMode) {
+            pbVarint(1, cnt) + list + pbString(4, "CarLife_PC") + pbString(5, "00:11:22:33:44:55")
+        } else {
+            pbVarint(1, cnt) + list + pbVarint(3, 0) + pbString(4, "CarPToCarL") + pbString(5, "00:11:22:33:44:55")
+        }
     }
 
     /**

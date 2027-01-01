@@ -62,6 +62,42 @@ class FeatureConfigTest {
     }
 
     @Test
+    fun oppoModeKeepsOfficialPathUntouched() {
+        // 非 OPPO 设备必须保持官方清单逐字节不变（5 项 + CarPToCarL 标识 + field3=0）
+        val payload = CarLifeProtocol.featureConfig()
+        val text = asText(payload)
+        assertEquals(5, payload[1].toInt())
+        assertTrue(text.contains("CarPToCarL"))
+        assertTrue(!text.contains("USB_MTU"))
+    }
+
+    @Test
+    fun oppoModeAddsUsbMtuAndUsesOfficialHuName() {
+        // OPPO carlife.oppo 引擎：USB_MTU 必须在前、歌词显式 0、标识 CarLife_PC 且不发 field3
+        val payload = CarLifeProtocol.featureConfig(oppoMode = true)
+        val text = asText(payload)
+        assertEquals("OPPO 模式 6 项", 6, payload[1].toInt())
+        assertTrue("必须带 USB_MTU：$text", text.contains("USB_MTU"))
+        assertTrue("OPPO 标识 CarLife_PC：$text", text.contains("CarLife_PC"))
+        assertTrue("OPPO 不得再发 CarPToCarL：$text", !text.contains("CarPToCarL"))
+        val lyricAt = text.indexOf("MEDIA_LYRIC_SUPPORT")
+        assertTrue(lyricAt >= 0)
+        val lyricValueIndex = lyricAt + "MEDIA_LYRIC_SUPPORT".length + 1
+        assertEquals("OPPO 模式歌词固定 0", 0, payload[lyricValueIndex].toInt())
+    }
+
+    @Test
+    fun protocolLadderStartsWith40OnlyForOppo() {
+        assertEquals(3 to 2, CarLifeProtocol.protocolVersionLadder(oppoMode = false).first())
+        assertEquals(4 to 0, CarLifeProtocol.protocolVersionLadder(oppoMode = true).first())
+        // 阶梯后面的降级档保持一致
+        assertEquals(
+            CarLifeProtocol.PROTOCOL_VERSION_LADDER.toList(),
+            CarLifeProtocol.protocolVersionLadder(oppoMode = true).drop(1),
+        )
+    }
+
+    @Test
     fun mediaSampleRateCarriedWhenSet() {
         // 指定率：新增一项，条数变 6；值 1=48k、0=44.1k（引擎的判定是 ==1）。
         for ((value, label) in listOf(1 to "48k", 0 to "44.1k")) {
