@@ -303,7 +303,7 @@ object AapLinkManager {
             audioChannelReady = audios.any { it.started },
             videoFrames = frames,
             videoDataSent = video?.streamSent?.toLong() ?: 0L,
-            videoDataWritten = video?.streamWrites?.toLong() ?: 0L,
+            videoDataWritten = frames,
             videoAcks = video?.streamAcks?.toLong() ?: 0L,
             videoDropped = video?.droppedFrames ?: 0L,
             videoPending = video?.pendingFrames ?: 0,
@@ -342,13 +342,11 @@ object AapLinkManager {
         val trusted = AapHeadUnitTrust.trusted(ctx).size
         diag(
             "AA diag switches: test_pattern=${on(testPattern)} " +
-                "start_after_focus=${on(AaStartAfterFocusOption.enabled)} " +
                 "effective_canvas=${on(AaEffectiveSizeOption.enabled)} " +
                 "cert_strict=${on(certStrict)}(trusted=$trusted)",
         )
         val active = ArrayList<String>()
         if (testPattern) active.add("test_pattern")
-        if (AaStartAfterFocusOption.enabled) active.add("start_after_focus")
         if (AaEffectiveSizeOption.enabled) active.add("effective_canvas")
         if (certStrict) active.add("cert_strict")
         diag("AA diag ACTIVE: ${if (active.isEmpty()) "NONE（全部默认）" else active.joinToString(", ")}")
@@ -507,7 +505,6 @@ object AapLinkManager {
                 log = aapLog,
                 pins = trustPins,
                 peerKey = if (trustPins != null) AapHeadUnitTrust.PEER_KEY else null,
-                startAfterFocus = AaStartAfterFocusOption.enabled,
                 listener =
                     HostListener(
                         onVideoReady = ::attachSourceIfNeeded,
@@ -1009,8 +1006,7 @@ object AapLinkManager {
             val detail =
                 "AA audio ready streams=${all.joinToString {
                     "${it.streamType.name}=" +
-                        "${it.config?.samplingRate}/${it.config?.numberOfChannels}ch " +
-                        "opts=[${it.allConfigs.joinToString { c -> "${c.samplingRate}/${c.numberOfChannels}" }}]"
+                        "${it.config?.samplingRate}/${it.config?.numberOfChannels}ch"
                 }} " +
                     "media=${audioSink.isRunning} nav=${navAudioSink.isRunning}"
             Log.i(TAG, detail)
@@ -1083,10 +1079,6 @@ object AapLinkManager {
             nowPlaying.start(host?.playback)
             // 仪表/HUD 导航诱导：CarLife 0x10030 或高德，按同一判据二选一。
             startNaviGuide()
-            if (BuildConfig.DEBUG) {
-                val querySent = host?.requestCarConnectedDevices() == true
-                diag("AA car connected-device query sent=$querySent")
-            }
             diag("AA session RUNNING audioFocusRequestSent=$audioFocusRequestSent playback=${host?.playback != null}")
             Log.i(TAG, "AA session RUNNING audioFocusRequestSent=$audioFocusRequestSent playback=${host?.playback != null}")
         }

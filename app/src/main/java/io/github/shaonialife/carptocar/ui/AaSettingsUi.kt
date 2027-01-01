@@ -8,7 +8,6 @@ import androidx.appcompat.widget.SwitchCompat
 import io.github.shaonialife.carptocar.R
 import io.github.shaonialife.carptocar.aap.AapHeadUnitTrust
 import io.github.shaonialife.carptocar.aap.AaEffectiveSizeOption
-import io.github.shaonialife.carptocar.aap.AaStartAfterFocusOption
 import io.github.shaonialife.carptocar.aap.AaFocusRecoveryOption
 import io.github.shaonialife.carptocar.aap.AaForce48kOption
 import io.github.shaonialife.carptocar.aap.AaVideoOptions
@@ -43,11 +42,6 @@ class AaSettingsUi(
         activity.findViewById<SwitchCompat>(R.id.switchAaVideoTestPattern).apply {
             isChecked = video.testPattern
             setOnCheckedChangeListener { _, checked -> AaVideoOptions.set(activity, "test_pattern", checked) }
-        }
-        // START 时机实验（AaStartAfterFocusOption）：先拿投影焦点再 START，默认关。
-        activity.findViewById<SwitchCompat>(R.id.switchAaStartAfterFocus).apply {
-            isChecked = AaStartAfterFocusOption.enabled
-            setOnCheckedChangeListener { _, checked -> AaStartAfterFocusOption.save(activity, checked) }
         }
         // 分辨率申请口径（AaEffectiveSizeOption）：按有效区申请，默认开。
         activity.findViewById<SwitchCompat>(R.id.switchAaEffectiveCanvas).apply {

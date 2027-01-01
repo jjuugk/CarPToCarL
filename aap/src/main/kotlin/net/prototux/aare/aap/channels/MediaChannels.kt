@@ -69,13 +69,6 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
      */
     @Volatile var ackless = false
         private set
-    /**
-     * Escape from the ackless one-way door. A head unit that stops ACKing after a process freeze
-     * would otherwise keep this stream ackless for the rest of the session. See [AcklessRecovery].
-     */
-    private val acklessRecovery = AcklessRecovery()
-    /** No ACK for this long after going ackless: re-arm ACK pacing and resync the stream. */
-    @Volatile var acklessRecoverMs = ACKLESS_RECOVER_MS
     /** Messages tried (sent or dropped) since the last ack, or since the stream started. */
     private val sinceAck = AtomicInteger(0)
     @Volatile private var ackSeen = false
@@ -85,9 +78,6 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
     @Volatile var ackStallMs = ACK_STALL_MS
     /** This stream (since START), for diagnostics: DATA messages sent, ack messages, longest wait for an ack with data in flight. */
     @Volatile var streamSent = 0
-        private set
-    /** DATA writes completed by the session's transport writer (not merely queued). */
-    @Volatile var streamWrites = 0
         private set
     @Volatile var streamAcks = 0
         private set
@@ -129,7 +119,7 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
                 streamAcks++
                 lastAckNs = now
                 // Acks are back: let the car pace us again (its window is its flow control).
-                if (ackless) { ackless = false; acklessRecovery.cleared(); unacked.set(0) }
+                if (ackless) { ackless = false; unacked.set(0) }
                 val n = ackedCount(ack)
                 // Never go negative: some head units ack frames sent before a restart.
                 unacked.updateAndGet { maxOf(0, it - n) }
@@ -228,14 +218,11 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
         unacked.set(0)
         sinceAck.set(0)
         lastAckNs = System.nanoTime()
-        streamSent = 0; streamWrites = 0; streamAcks = 0; maxAckGapMs = 0
+        streamSent = 0; streamAcks = 0; maxAckGapMs = 0
         val start = Start.newBuilder().setSessionId(mediaSession).setConfigurationIndex(configIndex)
         if (dropsOverflow) {
             start.setAckMode(ACK_MODE_DROP_OVERFLOW).setMediaOptions(startMediaOptions())
             ackless = true
-            acklessRecovery.marked(System.nanoTime())
-        } else {
-            acklessRecovery.cleared()
         }
         send(MediaMsg.START, start.build(), dataPriority)
         started = true
@@ -266,63 +253,37 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
     protected fun noteAttempt() {
         if (ackless) return
         val count = sinceAck.incrementAndGet()
-        val now = System.nanoTime()
         val stalled = if (!ackSeen) count > 2 * maxUnacked + ACKLESS_AFTER
-            else count > 2 * maxUnacked + ACKLESS_AFTER && (now - lastAckNs) / 1_000_000 >= ackStallMs
-        if (stalled) {
-            ackless = true
-            acklessRecovery.marked(now)
-            unacked.set(0)
-        }
+            else count > 2 * maxUnacked + ACKLESS_AFTER && (System.nanoTime() - lastAckNs) / 1_000_000 >= ackStallMs
+        if (stalled) stopWaitingForAcks()
     }
 
-    /** Whether the in-flight window has room for one more message. */
-    protected fun canSend(): Boolean {
-        if (ackless || unacked.get() < maxUnacked) return true
-        val now = System.nanoTime()
-        if ((now - lastAckNs) / 1_000_000 < ackStallMs) return false
-        // A full window prevents noteAttempt from running. Recover only after silence;
-        // the next valid ACK restores normal pacing in onMessage.
-        session.log.w("$name: ACK window stalled for ${ackAgeMs}ms, resuming without ACK pacing")
+    private fun stopWaitingForAcks() {
         ackless = true
-        acklessRecovery.marked(now)
         unacked.set(0)
-        return true
     }
 
     /**
-     * Escape hatch for the ackless one-way door: a head unit that stops ACKing after a process
-     * freeze (or any long silence) would otherwise stay ackless for the whole session. Once the
-     * head unit has been [ackless] and un-answered for [acklessRecoverMs], re-arm the window and
-     * give the stream a chance to resynchronise; a real ACK then puts us back under its pacing.
-     * Called from the send path so it needs no extra timer thread. Skipped for [dropsOverflow],
-     * where ackless-from-START is the intended, permanent mode.
+     * Stops waiting for acks if the window has been full since [fullSinceNs] (System.nanoTime) and
+     * no ack came for [ackStallMs] of that time; whether it did. For a stream that holds messages
+     * back while the window is full instead of offering them to [noteAttempt].
      */
-    protected fun maybeRecoverAckless() {
-        if (!ackless || dropsOverflow) return
-        if (!acklessRecovery.due(System.nanoTime(), acklessRecoverMs)) return
-        ackless = false
-        acklessRecovery.cleared()
-        unacked.set(0)
-        sinceAck.set(0)
-        lastAckNs = System.nanoTime()
-        session.log.w("$name: no ACK for ${acklessRecoverMs}ms while ackless, re-arming window and resyncing")
-        onAckStallRecovered()
+    protected fun giveUpOnAcks(fullSinceNs: Long): Boolean {
+        val now = System.nanoTime()
+        // Both, as the last ack may be long gone when a still picture starts moving and fills the window.
+        if (minOf(now - fullSinceNs, now - lastAckNs) / 1_000_000 < ackStallMs) return false
+        stopWaitingForAcks()
+        return true
     }
 
-    /** Called when a long ackless stretch is re-armed; subclasses resend config/keyframe here. */
-    protected open fun onAckStallRecovered() {}
-
-    val inFlight: Int get() = unacked.get()
-    val ackAgeMs: Long get() = (System.nanoTime() - lastAckNs) / 1_000_000
-    fun outputDiagnostics(): String = session.outputDiagnostics()
+    /** Whether the in-flight window has room for one more message. */
+    protected fun canSend() = ackless || unacked.get() < maxUnacked
 
     /**
      * Sends a DATA message. [buf] must have 10 bytes of headroom before [offset] (id + timestamp),
      * which this fills in so the payload is never copied.
      */
     protected fun sendData(buf: ByteArray, offset: Int, length: Int, timestampUs: Long, priority: Int, onSent: (() -> Unit)? = null) {
-        maybeRecoverAckless()
         val start = offset - 10
         require(start >= 0) { "need 10 bytes of headroom" }
         buf[start] = (MediaMsg.DATA shr 8).toByte()
@@ -333,10 +294,7 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
         noteAttempt()
         if (ackless) unacked.set(0)
         val plain = if (start == 0) buf else buf.copyOfRange(start, offset + length)
-        session.sendRaw(id, plain, length + 10, priority = priority, onSent = {
-            streamWrites++
-            onSent?.invoke()
-        })
+        session.sendRaw(id, plain, length + 10, priority = priority, onSent = onSent)
     }
 
     protected fun sendCodecConfigData(data: ByteArray, offset: Int, length: Int, priority: Int) {
@@ -350,7 +308,6 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
     override fun onClosed() {
         ready = false
         started = false
-        acklessRecovery.cleared()
     }
 
     companion object {
@@ -363,32 +320,7 @@ abstract class MediaSinkChannel(service: Service, name: String, private val code
         const val ACKLESS_AFTER = 16
         /** No ack for this long (window full) from a head unit that did ack: it has stalled (#82). */
         const val ACK_STALL_MS = 2_000L
-        /** Ackless with no reply for this long: re-arm the window and resync (freeze recovery). */
-        const val ACKLESS_RECOVER_MS = 8_000L
     }
-}
-
-/**
- * Tracks how long a stream has been ackless without a reply, so [MediaSinkChannel] can escape a
- * stall that would otherwise last the whole session. Deliberately tiny and clock-injected: the
- * timing rules are covered by unit tests with a fake clock instead of real sleeps.
- */
-internal class AcklessRecovery {
-    @Volatile private var markedNs = 0L
-
-    /** Note that ackless mode was just entered; a second mark while still ackless is ignored. */
-    fun marked(nowNs: Long) {
-        if (markedNs == 0L) markedNs = nowNs
-    }
-
-    /** A real ACK (or a fresh stream) ends the ackless stretch. */
-    fun cleared() {
-        markedNs = 0L
-    }
-
-    /** Whether [afterMs] elapsed since the mark without being cleared. */
-    fun due(nowNs: Long, afterMs: Long): Boolean =
-        markedNs != 0L && (nowNs - markedNs) / 1_000_000 >= afterMs
 }
 
 /**
@@ -402,16 +334,13 @@ class VideoChannel(
     val codec: MediaCodecType = MediaCodecType.MEDIA_CODEC_VIDEO_H264_BP,
     /** Allow drop overflow mode on this head unit (see [dropsOverflow]); off by default. */
     private val allowDropOverflow: Boolean = false,
+    /** How long a UI config reply waits for a frame; tests on slow machines give it longer. */
+    private val uiReplyWaitMs: Long = UI_REPLY_WAIT_MS,
     /**
-     * 先申请投影、等车机说「投影在屏上了」再 START（默认关）。
-     *
-     * 历史顺序是 START 先发、焦点请求紧随其后，注释里的理由是「不能要求车机显示一个它
-     * 还没启动的流」。但奥迪 3874 上出现过相反的症状：START 到达时车机 HMI 仍停在连接页
-     * （NATIVE），解码器分配被跳过；117 ms 后车机切到 PROJECTED 也不会回头补 init，
-     * 于是链路层 ACK 一直正常而 `videoAvailable` 永远为 false，3 秒后弹「请查看移动设备」。
-     * 打开这个开关就能单变量验一次「START 时机」。
+     * START the stream only once the head unit gives the projection focus, not as soon as it sends
+     * its Config (vehicles.json `startVideoOnFocus`). Off by default.
      */
-    private val startAfterFocus: Boolean = false,
+    private val startOnFocus: Boolean = false,
 ) : MediaSinkChannel(service, "video", codec) {
 
     interface Listener {
@@ -433,6 +362,9 @@ class VideoChannel(
          * frame has followed.
          */
         fun onUiConfig(config: UiConfig, applied: () -> Unit) = applied()
+
+        /** Every focus message from the head unit, before it's acted on: [asked] when it was a request, not an answer. For the log. */
+        fun onVideoFocusMessage(mode: VideoFocusMode, asked: Boolean) {}
     }
 
     val configs: List<VideoConfiguration> = service.mediaSinkService.videoConfigsList
@@ -449,6 +381,8 @@ class VideoChannel(
     private class Pending(val buf: ByteArray, val offset: Int, val length: Int, val ptsUs: Long, val key: Boolean, val recycle: (ByteArray) -> Unit)
     private val pending = ArrayDeque<Pending>()
     private val lock = Any()
+    /** When a frame first found the in-flight window full (System.nanoTime), 0 while it has room. */
+    private var windowFullSinceNs = 0L
     @Volatile private var codecConfig: ByteArray? = null
     /** A UI config request that came before the configuration was chosen: applied once it is. */
     @Volatile private var earlyUiRequest: UpdateUiConfigRequest? = null
@@ -484,8 +418,20 @@ class VideoChannel(
     @Volatile private var waitTimer = false
     /** Moves on when the channel closes, so a pending start from an older Config is dropped. */
     @Volatile private var generation = 0
-    /** [startAfterFocus]：档位已选、焦点已申请，START 还没发（等车机的焦点通知或超时）。 */
-    @Volatile private var startPending = false
+    /**
+     * Guards the decision to START or STOP the stream: [focused], [focusHeard], [indexChosen] and
+     * [startedUnanswered] against the stream's own state. The Config's start runs on the session's
+     * scheduler, the car's focus on the reader thread and the fallback on the app's: unlocked, a
+     * START could be missed or sent twice. Never held while calling the listener.
+     */
+    private val startLock = Any()
+    /** The configuration is chosen and [startIndex] holds it: a focus may start the stream. */
+    private var indexChosen = false
+    /**
+     * With [startOnFocus], [assumeProjectedIfUnanswered] started the stream before the car said
+     * anything: its first projected focus replaces that stream with a fresh one.
+     */
+    private var startedUnanswered = false
 
     override fun ignoresConfig() = configured
 
@@ -509,57 +455,36 @@ class VideoChannel(
         }
         val index = listener.chooseConfiguration(configs, configIndices).coerceIn(0, configs.size - 1)
         chosen = configs[index]
-        startIndex = index
-        focusHeard = false
         synchronized(lock) { sentAt.clear() }
-        if (startAfterFocus) {
-            // 实验顺序：先要投影，等车机把投影页放上屏（或超时兜底）再 START。
-            startPending = true
-            session.log.i("video: start-after-focus on - asking for PROJECTED before START")
-            send(MediaMsg.VIDEO_FOCUS_REQUEST, projectedFocusRequest(), dataPriority)
-            session.schedule({ startWithoutFocus(gen) }, START_AFTER_FOCUS_MS, TimeUnit.MILLISECONDS)
-            return
+        synchronized(startLock) {
+            startIndex = index
+            indexChosen = true
+            focusHeard = false
+            // A Mazda Connect unit (Visteon) that got START before focus took every frame, acked it,
+            // and kept its own screen. With [startOnFocus], [setFocus] starts the stream once the car
+            // hands over its screen, the codec config and a key frame following.
+            if (!startOnFocus || (focused && !started)) startStream(index)
         }
-        beginStream(index, gen)
-        // Ask to be shown; head units answer with a focus notification. At the data priority so
-        // it follows START: the head unit must not be asked to show a stream it hasn't started.
-        send(MediaMsg.VIDEO_FOCUS_REQUEST, projectedFocusRequest(), dataPriority)
-    }
-
-    /** START the stream (if this generation is still current) and hand the config to the encoder. */
-    private fun beginStream(index: Int, gen: Int) {
-        synchronized(lock) {
-            if (gen != generation) return
-        }
-        startStream(index)
         listener.onVideoStart(index, configs[index])
         earlyUiRequest?.let { earlyUiRequest = null; onUiConfigRequest(it) }
+        // Ask to be shown; head units answer with a focus notification. At the data priority so
+        // it follows START (when the stream starts here): the head unit must not be asked to show
+        // a stream it hasn't started.
+        send(MediaMsg.VIDEO_FOCUS_REQUEST, VideoFocusRequestNotification.newBuilder()
+            .setMode(VideoFocusMode.VIDEO_FOCUS_PROJECTED).setReason(VideoFocusReason.UNKNOWN).build(), dataPriority)
     }
-
-    /**
-     * [startAfterFocus] 的兜底：车机既不回焦点通知也不肯投影时，按历史顺序照常 START，
-     * 否则这条通道永远不出帧。1 秒足够覆盖真车的焦点往返（实测 60~300 ms）。
-     */
-    private fun startWithoutFocus(gen: Int) {
-        if (!startPending) return
-        startPending = false
-        session.log.w("video: no focus notification within ${START_AFTER_FOCUS_MS} ms - STARTing anyway")
-        beginStream(startIndex, gen)
-    }
-
-    private fun projectedFocusRequest() =
-        VideoFocusRequestNotification.newBuilder()
-            .setMode(VideoFocusMode.VIDEO_FOCUS_PROJECTED).setReason(VideoFocusReason.UNKNOWN).build()
 
     override fun onOtherMessage(msg: AapMessage) {
         when (msg.id) {
             MediaMsg.VIDEO_FOCUS_NOTIFICATION -> {
                 val n = VideoFocusNotification.parseFrom(msg.bodyBytes())
+                listener.onVideoFocusMessage(n.focus, asked = false)
                 setFocus(n.focus)
             }
             MediaMsg.VIDEO_FOCUS_REQUEST -> {
                 // Some head units ask us to change focus; we comply and confirm.
                 val r = VideoFocusRequestNotification.parseFrom(msg.bodyBytes())
+                listener.onVideoFocusMessage(r.mode, asked = true)
                 val projected = isProjected(r.mode)
                 // Confirm the projected mode it asked for (with or without input focus).
                 send(MediaMsg.VIDEO_FOCUS_NOTIFICATION, VideoFocusNotification.newBuilder()
@@ -592,7 +517,7 @@ class VideoChannel(
         listener.onUiConfig(next) {
             if (started && focused) {
                 uiReplies.add(next)
-                session.schedule({ if (uiReplies.remove(next)) sendUiConfigReply(next) }, UI_REPLY_WAIT_MS, TimeUnit.MILLISECONDS)
+                session.schedule({ if (uiReplies.remove(next)) sendUiConfigReply(next) }, uiReplyWaitMs, TimeUnit.MILLISECONDS)
             } else {
                 sendUiConfigReply(next) // nothing on the car's screen to wait for
             }
@@ -602,36 +527,67 @@ class VideoChannel(
     private fun sendUiConfigReply(config: UiConfig) =
         send(MediaMsg.UPDATE_UI_CONFIG_REPLY, UpdateUiConfigReply.newBuilder().setUiConfig(config).build(), dataPriority)
 
-    private fun setFocus(mode: VideoFocusMode) {
-        focusHeard = true
+    /**
+     * With [startOnFocus], for a car that never answered the focus request, even when asked again:
+     * starts the stream as if it had handed over its screen, since it may be waiting for video
+     * first. Any answer from the car, even a refusal, wins over this; and if the car's own focus
+     * comes later, the stream is started afresh then. Returns whether it applied.
+     */
+    fun assumeProjectedIfUnanswered(): Boolean =
+        startOnFocus && setFocus(VideoFocusMode.VIDEO_FOCUS_PROJECTED, assumed = true)
+
+    /** The car's focus, or with [assumed] the fallback's (see [assumeProjectedIfUnanswered]). Returns whether it applied. */
+    private fun setFocus(mode: VideoFocusMode, assumed: Boolean = false): Boolean {
         val projected = isProjected(mode)
-        val changed = projected != focused
-        focused = projected
-        session.log.i("video focus $mode projected=$projected changed=$changed")
-        if (projected) {
-            // 实验顺序（[startAfterFocus]）：车机已经把投影页放到屏上，现在才 START——此时
-            // 它处于 PROJECTED，解码器会按投影画布分配。
-            if (startPending) {
-                startPending = false
-                session.log.i("video: projection granted before START - starting the stream now")
-                beginStream(startIndex, generation)
-            } else if (!started) {
+        val changed: Boolean
+        synchronized(startLock) {
+            if (assumed && (focusHeard || !indexChosen || started)) return false
+            focusHeard = true
+            changed = projected != focused
+            focused = projected
+            if (projected) {
+                // The fallback started this stream before the car said anything; now that it hands
+                // over its screen, give it a START after its focus, as [startOnFocus] is there for.
+                if (!assumed && startedUnanswered) {
+                    session.log.i("video: the car's focus came after the fallback start; starting the stream afresh")
+                    stopStream()
+                }
+                startedUnanswered = false
                 // Some head units throw their decoder away while they show their own screen (the
                 // reverse camera on LG GEN5, #109) and only build a new one on a START: if we stopped
                 // the stream for a full native focus, start a fresh session now so the picture returns.
-                startStream(startIndex)
+                // With [startOnFocus], a focus before the Config waits for it: [startFromConfig] starts then.
+                if (!started && (!startOnFocus || indexChosen)) {
+                    startStream(startIndex)
+                    startedUnanswered = assumed
+                }
+                synchronized(lock) { needKeyFrame = true; while (pending.isNotEmpty()) pending.removeFirst().let { it.recycle(it.buf) } }
+                // Resend the codec config after the (re)start, the same as at connection.
+                codecConfig?.let { sendCodecConfigData(it, 0, it.size, Priority.VIDEO) }
+            } else if (mode == VideoFocusMode.VIDEO_FOCUS_NATIVE) {
+                // Full native: the head unit shows its own screen (reverse, "exit to car"). Stop the
+                // stream so it can tear its decoder down cleanly; we re-START when projection returns.
+                // A transient native (a brief overlay) keeps the stream open; we just stop feeding it.
+                stopStream()
+                startedUnanswered = false
             }
-            synchronized(lock) { needKeyFrame = true; while (pending.isNotEmpty()) pending.removeFirst().let { it.recycle(it.buf) } }
-            // Resend the codec config after the (re)start, the same as at connection.
-            codecConfig?.let { sendCodecConfigData(it, 0, it.size, Priority.VIDEO) }
-        } else if (mode == VideoFocusMode.VIDEO_FOCUS_NATIVE) {
-            // Full native: the head unit shows its own screen (reverse, "exit to car"). Stop the
-            // stream so it can tear its decoder down cleanly; we re-START when projection returns.
-            // A transient native (a brief overlay) keeps the stream open; we just stop feeding it.
-            stopStream()
         }
         if (changed || projected) listener.onVideoFocus(projected)
+        return true
     }
+
+    /**
+     * How the head unit takes the running stream, for the connection log: whether it acks frames tells
+     * a car that takes them and shows something else from one that ignores them (#39).
+     */
+    fun report(): String = "sent $streamSent, $streamAcks acks, window $maxUnacked, in flight ${unacked.get()}, " +
+        "waiting $pendingFrames, dropped $droppedFrames, longest ack wait $maxAckGapMs ms, last latency $ackLatencyMs ms" +
+        (if (ackless) ", no acks from the car, sending unpaced" else "") +
+        (if (!started) ", stopped" else "") + if (!focused) ", no focus" else ""
+
+    /** [report] as the session ended; the state it describes is reset then. */
+    @Volatile var closingReport: String? = null
+        private set
 
     /** Asks the head unit to show its own UI (e.g. the driver chose "exit" on the phone). */
     fun requestNativeFocus() {
@@ -653,13 +609,14 @@ class VideoChannel(
      * Queues an encoded frame (with 10 bytes of headroom before [offset]). [recycle] gets the
      * buffer back once it has been written or dropped.
      */
-    fun sendFrame(buf: ByteArray, offset: Int, length: Int, ptsUs: Long, keyFrame: Boolean, recycle: (ByteArray) -> Unit): Boolean {
-        if (!started || !focused) { recycle(buf); return false }
+    fun sendFrame(buf: ByteArray, offset: Int, length: Int, ptsUs: Long, keyFrame: Boolean, recycle: (ByteArray) -> Unit) {
+        if (!started || !focused) { recycle(buf); return }
         synchronized(lock) {
+            checkAckStall()
             if (needKeyFrame && !keyFrame) {
                 droppedFrames++
                 recycle(buf)
-                return false
+                return
             }
             if (keyFrame) {
                 // A key frame supersedes everything still waiting.
@@ -671,27 +628,29 @@ class VideoChannel(
                 recycle(buf); droppedFrames++
                 congestionDrops++; pendingFrames = 0
                 needKeyFrame = true
-                // Avoid channel-lock → sink-lock inversion against the source delivery thread.
-                session.schedule({ listener.onKeyFrameNeeded() }, 0, TimeUnit.MILLISECONDS)
-                return false
+                listener.onKeyFrameNeeded()
+                return
             }
             pending.addLast(Pending(buf, offset, length, ptsUs, keyFrame, recycle))
             pump()
-            return true
         }
     }
 
-    /** Drop queued reference frames when the source encoder changes generation. */
-    fun awaitKeyFrame() {
-        synchronized(lock) {
-            needKeyFrame = true
-            while (pending.isNotEmpty()) { pending.removeFirst().let { it.recycle(it.buf) }; droppedFrames++ }
-            pendingFrames = 0
+    /**
+     * A head unit that never acks video, or stops, would freeze the picture for good: nothing is
+     * sent while the window is full. After [ackStallMs] the frames flow without its acks, until one comes.
+     */
+    private fun checkAckStall() {
+        when {
+            canSend() -> windowFullSinceNs = 0
+            windowFullSinceNs == 0L -> windowFullSinceNs = System.nanoTime()
+            giveUpOnAcks(windowFullSinceNs) -> session.log.i("$name: no ack for $ackStallMs ms with $maxUnacked in flight, no longer waiting for them")
         }
     }
 
     override fun onAcked() {
         synchronized(lock) {
+            windowFullSinceNs = 0
             // Acks are cumulative: whatever is beyond the in-flight count has been acked, and the
             // newest of those gives the latency.
             var acked = -1L
@@ -699,59 +658,6 @@ class VideoChannel(
             if (acked >= 0) ackLatencyMs = (System.nanoTime() - acked) / 1_000_000
             pump()
         }
-    }
-
-    /**
-     * Called from inside [pump] (channel lock already held) after a long ackless stretch. The head
-     * unit may have torn its decoder down during the freeze, so give the next frames everything
-     * they need to restart on its side: fresh codec config, a forced key frame, and a new request
-     * to show the projection. Nothing here opens a new media session — the running one still owns
-     * the buffers — we only re-prime it.
-     */
-    override fun onAckStallRecovered() {
-        needKeyFrame = true
-        while (pending.isNotEmpty()) {
-            pending.removeFirst().let { it.recycle(it.buf) }
-            droppedFrames++
-        }
-        pendingFrames = 0
-        sentAt.clear()
-        codecConfig?.let { sendCodecConfigData(it, 0, it.size, Priority.VIDEO) }
-        if (started) {
-            send(MediaMsg.VIDEO_FOCUS_REQUEST, VideoFocusRequestNotification.newBuilder()
-                .setMode(VideoFocusMode.VIDEO_FOCUS_PROJECTED).setReason(VideoFocusReason.UNKNOWN).build(), dataPriority)
-        }
-        // The encoder lives on the source thread; ask off-lock so a synchronous callback can't
-        // re-enter this channel while its lock is held.
-        session.schedule({ listener.onKeyFrameNeeded() }, 0, TimeUnit.MILLISECONDS)
-        session.log.w("video: ACK stall recovery - resent codec config, forced key frame, re-requested projected focus")
-    }
-
-    /**
-     * Re-prime the stream from an external (off-lock) caller such as the focus-retry path:
-     * resend codec config, force a fresh IDR and re-request projected focus so a head unit
-     * that dropped its decoder can resync. Mirrors the NATIVE→PROJECTED / fresh-picture
-     * recovery used by other AA head-unit implementations. Does not open a new media session.
-     */
-    fun reprimeForFocusRetry() {
-        synchronized(lock) {
-            needKeyFrame = true
-            while (pending.isNotEmpty()) {
-                pending.removeFirst().let { it.recycle(it.buf) }
-                droppedFrames++
-            }
-            pendingFrames = 0
-            sentAt.clear()
-            codecConfig?.let { sendCodecConfigData(it, 0, it.size, Priority.VIDEO) }
-            if (started) {
-                send(MediaMsg.VIDEO_FOCUS_REQUEST, VideoFocusRequestNotification.newBuilder()
-                    .setMode(VideoFocusMode.VIDEO_FOCUS_PROJECTED).setReason(VideoFocusReason.UNKNOWN).build(), dataPriority)
-            }
-        }
-        // The encoder lives on the source thread; ask off-lock so a synchronous callback can't
-        // re-enter this channel while its lock is held.
-        session.schedule({ listener.onKeyFrameNeeded() }, 0, TimeUnit.MILLISECONDS)
-        session.log.w("video: focus-retry re-prime - resent codec config, forced key frame, re-requested projected focus")
     }
 
     private fun pump() {
@@ -771,10 +677,10 @@ class VideoChannel(
     }
 
     override fun onClosed() {
+        closingReport = report()
         super.onClosed()
-        focused = false
+        synchronized(startLock) { focused = false; indexChosen = false; startedUnanswered = false }
         configured = false; waitTimer = false; generation++
-        startPending = false
         uiReplies.clear(); earlyUiRequest = null
         synchronized(lock) { while (pending.isNotEmpty()) pending.removeFirst().let { it.recycle(it.buf) }; sentAt.clear(); pendingFrames = 0 }
     }
@@ -786,8 +692,6 @@ class VideoChannel(
         const val WAIT_CONFIG_START_MS = 500L
         /** The longest a UI config reply waits for a frame with the new layout. */
         const val UI_REPLY_WAIT_MS = 250L
-        /** [startAfterFocus]：等车机焦点通知的兜底时间，超时就按历史顺序 START。 */
-        const val START_AFTER_FOCUS_MS = 1000L
 
         /** Our projection is on screen, with or without input focus (native, transient native: not). */
         private fun isProjected(mode: VideoFocusMode) =
@@ -827,10 +731,6 @@ class AudioChannel(
     /** The configuration this stream plays, the one its START announces (see [chooseConfig]). */
     val config: AudioConfiguration?
         get() = service.mediaSinkService.audioConfigsList.getOrNull(configIndex)
-
-    /** All configurations the head unit advertised for this stream (for host-side selection). */
-    val allConfigs: List<AudioConfiguration>
-        get() = service.mediaSinkService.audioConfigsList
 
     private val configIndex: Int
         get() = chooseConfig(streamType, service.mediaSinkService.audioConfigsList, configIndices, session.headUnitAtLeast(1, 6))

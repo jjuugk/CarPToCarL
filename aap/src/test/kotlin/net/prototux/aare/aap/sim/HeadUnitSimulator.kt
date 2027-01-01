@@ -13,9 +13,7 @@ import aap_protobuf.service.control.message.AudioFocusStateTypeOuterClass.AudioF
 import aap_protobuf.service.control.message.AuthResponseOuterClass.AuthResponse
 import aap_protobuf.service.control.message.ByeByeReasonOuterClass.ByeByeReason
 import aap_protobuf.service.control.message.ByeByeRequestOuterClass.ByeByeRequest
-import aap_protobuf.service.control.message.CarConnectedDevicesOuterClass.CarConnectedDevices
 import aap_protobuf.service.control.message.ChannelOpenResponseOuterClass.ChannelOpenResponse
-import aap_protobuf.service.control.message.ConnectedDeviceOuterClass.ConnectedDevice
 import aap_protobuf.service.control.message.ConnectionConfigurationOuterClass.ConnectionConfiguration
 import aap_protobuf.service.control.message.HeadUnitInfoOuterClass.HeadUnitInfo
 import aap_protobuf.service.control.message.PingConfigurationOuterClass.PingConfiguration
@@ -25,8 +23,6 @@ import aap_protobuf.service.control.message.ServiceDiscoveryRequestOuterClass.Se
 import aap_protobuf.service.control.message.ServiceDiscoveryResponseOuterClass.ServiceDiscoveryResponse
 import aap_protobuf.service.control.message.UpdateUiConfigReplyOuterClass.UpdateUiConfigReply
 import aap_protobuf.service.control.message.UpdateUiConfigRequestOuterClass.UpdateUiConfigRequest
-import aap_protobuf.service.control.message.UserSwitchRequestOuterClass.UserSwitchRequest
-import aap_protobuf.service.control.message.UserSwitchResponseOuterClass.UserSwitchResponse
 import aap_protobuf.service.inputsource.InputSourceServiceOuterClass.InputSourceService
 import aap_protobuf.service.inputsource.message.FeedbackEventOuterClass.FeedbackEvent
 import aap_protobuf.service.inputsource.message.InputFeedbackOuterClass.InputFeedback
@@ -119,6 +115,10 @@ class HeadUnitSimulator(
     private val moreVideoConfigs: List<Config.Status> = emptyList(),
     /** The video configuration's UI config, if any (insets, margins, theme). */
     private val videoUiConfig: UiConfig? = null,
+    /** Send the service discovery response in the clear after TLS, like an older Sony XAV (#418). */
+    private val plaintextDiscovery: Boolean = false,
+    /** False: stays silent on video focus requests, like a car that waits for video first (#162). */
+    private val answerVideoFocus: Boolean = true,
 ) {
     /** False when encoding like a proto3 head unit: fields set to 0 are not written. */
     private val writeZeros = !omitZeroFields
@@ -153,6 +153,8 @@ class HeadUnitSimulator(
     @Volatile var ackVideo = true
     val pingsAnswered = AtomicInteger()
     val focusRequests = AtomicInteger()
+    /** On the video channel, in order: "start" for each START received, "focus" for each focus notification sent. */
+    val videoEvents = LinkedBlockingQueue<String>()
     val sensorRequests = ConcurrentHashMap.newKeySet<SensorType>()
     /** Every sensor request in arrival order: (type, min_update_period). */
     val sensorRequestLog = java.util.concurrent.LinkedBlockingQueue<Pair<SensorType, Long>>()
@@ -164,6 +166,8 @@ class HeadUnitSimulator(
     @Volatile var videoStart: Start? = null
     /** Every START the phone sent, by channel, latest last. */
     val starts = ConcurrentHashMap<Int, LinkedBlockingQueue<Start>>()
+    /** STOP messages on the video channel. */
+    val videoStops = AtomicInteger()
     /** UI configs the phone confirmed (UPDATE_UI_CONFIG_REPLY), in order. */
     val uiConfigReplies = LinkedBlockingQueue<UiConfig>()
     /** Video frames received when each UI config reply arrived. */
@@ -183,8 +187,6 @@ class HeadUnitSimulator(
     val pairingRequests = LinkedBlockingQueue<BluetoothPairingRequest>()
     /** Bluetooth authentication results the phone sent, in order. */
     val authResults = LinkedBlockingQueue<BluetoothAuthenticationResult>()
-    val userSwitchResponses = LinkedBlockingQueue<UserSwitchResponse>()
-    val connectedDeviceRequests = LinkedBlockingQueue<Unit>()
     /** False plays a head unit that never answers the phone's bye-bye. */
     @Volatile var answerByeBye = true
     /** False plays a head unit that never answers the phone's pings. */
@@ -279,7 +281,8 @@ class HeadUnitSimulator(
             }
             ControlMsg.SERVICE_DISCOVERY_REQUEST -> {
                 phoneRequest = ServiceDiscoveryRequest.parseFrom(m.bodyBytes())
-                send(0, ControlMsg.SERVICE_DISCOVERY_RESPONSE, discoveryResponse())
+                if (plaintextDiscovery) sendPlain(0, ControlMsg.SERVICE_DISCOVERY_RESPONSE, discoveryResponse().toByteArray())
+                else send(0, ControlMsg.SERVICE_DISCOVERY_RESPONSE, discoveryResponse())
                 discoveryRequest.countDown()
             }
             ControlMsg.PING_REQUEST -> {
@@ -300,20 +303,6 @@ class HeadUnitSimulator(
                 }
                 send(0, ControlMsg.AUDIO_FOCUS_NOTIFICATION, AudioFocusNotification.newBuilder().setFocusState(state).setUnsolicited(false).build())
             }
-            ControlMsg.CAR_CONNECTED_DEVICES_REQUEST -> {
-                connectedDeviceRequests.add(Unit)
-                send(
-                    0,
-                    ControlMsg.CAR_CONNECTED_DEVICES_RESPONSE,
-                    CarConnectedDevices.newBuilder()
-                        .addConnectedDevices(ConnectedDevice.newBuilder().setDeviceName("paired-device").setDeviceId(7))
-                        .setUnsolicited(false)
-                        .setFinalList(true)
-                        .build(),
-                )
-            }
-            ControlMsg.USER_SWITCH_RESPONSE ->
-                userSwitchResponses.add(UserSwitchResponse.parseFrom(m.bodyBytes()))
             ControlMsg.BYEBYE_REQUEST -> {
                 byeByeReason = ByeByeRequest.parseFrom(m.bodyBytes()).reason
                 byeBye.countDown()
@@ -333,8 +322,9 @@ class HeadUnitSimulator(
                 val start = Start.parseFrom(m.bodyBytes())
                 starts.computeIfAbsent(m.channel) { LinkedBlockingQueue() }.add(start)
                 sessionIds[m.channel] = start.sessionId
-                if (m.channel == video) videoStart = start
+                if (m.channel == video) { videoStart = start; videoEvents.add("start") }
             }
+            MediaMsg.STOP -> if (m.channel == video) videoStops.incrementAndGet()
             MediaMsg.UPDATE_UI_CONFIG_REPLY -> {
                 framesAtUiConfigReply.add(videoFrames.get())
                 uiConfigReplies.add(UpdateUiConfigReply.parseFrom(m.bodyBytes()).uiConfig)
@@ -342,9 +332,12 @@ class HeadUnitSimulator(
             MediaMsg.VIDEO_FOCUS_REQUEST -> {
                 focusRequests.incrementAndGet()
                 val r = VideoFocusRequestNotification.parseFrom(m.bodyBytes())
-                send(video, MediaMsg.VIDEO_FOCUS_NOTIFICATION, VideoFocusNotification.newBuilder()
-                    .setFocus(if (r.mode == VideoFocusMode.VIDEO_FOCUS_NATIVE) VideoFocusMode.VIDEO_FOCUS_NATIVE else VideoFocusMode.VIDEO_FOCUS_PROJECTED)
-                    .setUnsolicited(false).build())
+                if (answerVideoFocus) {
+                    videoEvents.add("focus")
+                    send(video, MediaMsg.VIDEO_FOCUS_NOTIFICATION, VideoFocusNotification.newBuilder()
+                        .setFocus(if (r.mode == VideoFocusMode.VIDEO_FOCUS_NATIVE) VideoFocusMode.VIDEO_FOCUS_NATIVE else VideoFocusMode.VIDEO_FOCUS_PROJECTED)
+                        .setUnsolicited(false).build())
+                }
             }
             MediaMsg.VIDEO_FOCUS_NOTIFICATION -> focusNotifications.add(VideoFocusNotification.parseFrom(m.bodyBytes()).focus)
             MediaMsg.CODEC_CONFIG -> {
@@ -427,12 +420,6 @@ class HeadUnitSimulator(
     /** Asks the phone for a video focus mode, as some head units do. */
     fun requestFocus(mode: VideoFocusMode) = send(video, MediaMsg.VIDEO_FOCUS_REQUEST,
         VideoFocusRequestNotification.newBuilder().setMode(mode).build())
-
-    fun requestUserSwitch(deviceName: String, deviceId: Int) = send(
-        0,
-        ControlMsg.USER_SWITCH_REQUEST,
-        UserSwitchRequest.newBuilder().setSelectedDevice(ConnectedDevice.newBuilder().setDeviceName(deviceName).setDeviceId(deviceId)).build(),
-    )
 
     /** The passkey or PIN the car shows while it pairs with the phone. */
     fun sendAuthenticationData(authData: String, method: BluetoothPairingMethod) = send(bluetooth, BluetoothMsg.AUTHENTICATION_DATA,

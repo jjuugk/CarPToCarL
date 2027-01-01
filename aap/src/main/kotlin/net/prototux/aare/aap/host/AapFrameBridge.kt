@@ -22,23 +22,13 @@ class AapFrameBridge(private val channel: VideoChannel) {
     @Volatile private var configSeeded = false
     @Volatile private var keyPending = true
 
-    /**
-     * Delivery diagnostics: submitted by the sink, written as DATA, acknowledged by the car,
-     * and currently queued. An ACK confirms receipt/transport progress, not successful display.
-     */
-    fun diagnosticState(): String =
-        "started=${channel.started} focused=${channel.focused} dataQueued=${channel.streamSent} " +
-            "dataWritten=${channel.streamWrites} " +
-            "ack=${channel.streamAcks} pending=${channel.pendingFrames} dropped=${channel.droppedFrames} " +
-            "ackMs=${channel.ackLatencyMs} sendMs=${channel.sendLatencyMs} " +
-            "inFlight=${channel.inFlight}/${channel.maxUnacked} ackAgeMs=${channel.ackAgeMs} ackless=${channel.ackless} " +
-            channel.outputDiagnostics()
+    /** Upstream channel delivery report (diagnostics only). */
+    fun diagnosticState(): String = channel.report()
 
     /** 源重建（换分辨率/引擎重连）：下一段流要重新给 config + IDR，但不碰计数器。 */
     fun onSourceRestart() {
         configSeeded = false
         keyPending = true
-        channel.awaitKeyFrame()
     }
 
     /** 预置 SPS/PPS（等价 VideoSink.seedCsd）。首帧自带 config 时会被覆盖。 */
@@ -67,17 +57,17 @@ class AapFrameBridge(private val channel: VideoChannel) {
             keyPending = true
             return false
         }
+        if (!channel.started || !channel.focused) return false
         val buf = acquire(bytes.size)
         System.arraycopy(bytes, 0, buf, HEADROOM, bytes.size)
-        val accepted = channel.sendFrame(buf, HEADROOM, bytes.size, ptsUs, key) { release(it) }
-        if (key && accepted) keyPending = false
-        return accepted
+        channel.sendFrame(buf, HEADROOM, bytes.size, ptsUs, key) { release(it) }
+        if (key) keyPending = false
+        return true
     }
 
-    /** 车机要求关键帧：下次 IDR 到来前 P 帧仍可丢，交给 AARE 的 needKeyFrame 闸门处理。 */
+    /** 车机要求关键帧：下次 IDR 到来前 P 帧仍可丢，核内同步标记 needKeyFrame。 */
     fun requestKeyFrame() {
         keyPending = true
-        channel.awaitKeyFrame()
     }
 
     private fun acquire(payloadSize: Int): ByteArray {

@@ -11,7 +11,6 @@ import io.github.shaonialife.carptocar.aap.AaEffectiveSizeOption
 import io.github.shaonialife.carptocar.aap.AaFocusRecoveryOption
 import io.github.shaonialife.carptocar.aap.AaForce48kOption
 import io.github.shaonialife.carptocar.aap.AaGuidanceIdleStopOption
-import io.github.shaonialife.carptocar.aap.AaStartAfterFocusOption
 import io.github.shaonialife.carptocar.aap.AapAppLog
 import io.github.shaonialife.carptocar.bt.BluetoothStateReceiver
 import io.github.shaonialife.carptocar.bt.BtAudioHoldOption
@@ -67,8 +66,6 @@ class SenderApp : Application() {
         VideoCanvasMode.load(this)
         // 首帧策略（缓存关键帧立即起播 / 等引擎当期 IDR）——attach 时读一次
         FirstFramePolicy.load(this)
-        // AA 视频 START 时机（默认开）：先拿投影焦点再 START。
-        AaStartAfterFocusOption.load(this)
         // AA 下 CarLife 分辨率申请口径（默认按有效区）——边距为 0 的车机行为不变。
         AaEffectiveSizeOption.load(this)
         // AA 音频焦点兜底（默认开）：焦点回调每次读，启动时载入一次。

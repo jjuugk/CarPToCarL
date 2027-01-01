@@ -18,16 +18,11 @@ import aap_protobuf.service.control.message.PingResponseOuterClass.PingResponse
 import aap_protobuf.service.control.message.ServiceDiscoveryRequestOuterClass.ServiceDiscoveryRequest
 import aap_protobuf.service.control.message.ServiceDiscoveryResponseOuterClass.ServiceDiscoveryResponse
 import aap_protobuf.service.control.message.ServiceDiscoveryUpdateOuterClass.ServiceDiscoveryUpdate
+import aap_protobuf.service.control.message.CallAvailabilityStatusOuterClass.CallAvailabilityStatus
 import aap_protobuf.service.control.message.VoiceSessionNotificationOuterClass.VoiceSessionNotification
 import aap_protobuf.service.control.message.VoiceSessionStatusOuterClass.VoiceSessionStatus
-import aap_protobuf.service.control.message.CallAvailabilityStatusOuterClass.CallAvailabilityStatus
-import aap_protobuf.service.control.message.CarConnectedDevicesOuterClass.CarConnectedDevices
-import aap_protobuf.service.control.message.CarConnectedDevicesRequestOuterClass.CarConnectedDevicesRequest
-import aap_protobuf.service.control.message.UserSwitchRequestOuterClass.UserSwitchRequest
-import aap_protobuf.service.control.message.UserSwitchResponseOuterClass.UserSwitchResponse
-import aap_protobuf.service.control.message.UserSwitchStatusOuterClass.UserSwitchStatus
-import aap_protobuf.shared.PhoneInfoOuterClass.PhoneInfo
 import aap_protobuf.shared.MessageStatusOuterClass.MessageStatus
+import aap_protobuf.shared.PhoneInfoOuterClass.PhoneInfo
 import com.google.protobuf.CodedInputStream
 import com.google.protobuf.InvalidProtocolBufferException
 import com.google.protobuf.MessageLite
@@ -239,7 +234,6 @@ class AapSession(
     private val pingsInFlight = ArrayDeque<Long>()
     /** The head unit answered one of the phone's pings: only then are unanswered pings capped. */
     @Volatile private var pingAnswered = false
-    @Volatile private var carConnectedDevicesRequestPending = false
     /** The phone's ping period: the head unit's ping configuration if it gives one. */
     @Volatile private var pingIntervalMs = DEFAULT_PING_INTERVAL_MS
 
@@ -251,7 +245,6 @@ class AapSession(
         val priority: Int, val seq: Long, val channel: Int, val control: Boolean, val encrypted: Boolean,
         val plain: ByteArray, val length: Int, val onSent: (() -> Unit)?,
     ) : Comparable<Outgoing> {
-        val enqueuedNs = System.nanoTime()
         override fun compareTo(other: Outgoing): Int =
             if (priority != other.priority) priority.compareTo(other.priority) else seq.compareTo(other.seq)
     }
@@ -286,25 +279,6 @@ class AapSession(
 
     /** Ends a wireless session because the user turned wireless projection off on the phone. */
     fun stopWirelessDisabled() = stop(wirelessDisabledReason(headUnitVersion))
-
-    /** Requests the head unit's list of devices it knows, used for switch-request diagnostics. */
-    fun requestCarConnectedDevices(): Boolean {
-        if (state != State.RUNNING) {
-            log.w("car connected-device query skipped in state $state")
-            return false
-        }
-        if (carConnectedDevicesRequestPending) return false
-        carConnectedDevicesRequestPending = true
-        log.i("requesting car connected-device list")
-        sendControl(ControlMsg.CAR_CONNECTED_DEVICES_REQUEST, CarConnectedDevicesRequest.getDefaultInstance())
-        schedule({
-            if (carConnectedDevicesRequestPending && state == State.RUNNING) {
-                carConnectedDevicesRequestPending = false
-                log.w("car connected-device list response timed out")
-            }
-        }, 5, TimeUnit.SECONDS)
-        return true
-    }
 
     // ------------------------------------------------------------------ sending
 
@@ -363,13 +337,6 @@ class AapSession(
 
     // ------------------------------------------------------------------ loops
 
-    fun outputDiagnostics(): String {
-        val oldest = queue.minOfOrNull { it.enqueuedNs }
-        val age = oldest?.let { (System.nanoTime() - it) / 1_000_000 } ?: 0
-        return "writeQueue=${queue.size} oldestQueueMs=$age " +
-            "writeBlockedMs=${if (writingSinceMs >= 0) now() - writingSinceMs else 0} slowestWriteMs=$slowestWriteMs"
-    }
-
     private fun writeLoop() {
         try {
             while (!closed.get()) {
@@ -418,8 +385,11 @@ class AapSession(
     private fun dispatch(msg: AapMessage) {
         // Once TLS is up the head unit has no legitimate reason to send anything in the clear; drop it, don't end the session.
         if (tlsUp && !msg.encrypted) {
-            log.w("dropping plaintext frame after TLS is up: $msg")
-            return
+            if (!acceptsPlaintextDiscovery(msg, state)) {
+                log.w("dropping plaintext frame after TLS is up: $msg")
+                return
+            }
+            log.w("head unit sent its service discovery response in the clear, taking it")
         }
         if (msg.channel == 0 && !msg.control) {
             try {
@@ -440,6 +410,7 @@ class AapSession(
             when (msg.id) {
                 ControlMsg.CHANNEL_OPEN_RESPONSE -> onChannelOpenResponse(ch, msg)
                 ControlMsg.CHANNEL_CLOSE_NOTIFICATION -> {
+                    log.w("the car closed channel ${ch.id} (${ch.name})")
                     ch.opened = false
                     shutChannels.add(ch.id)
                     runHandler(ch) { ch.onClosed() }
@@ -540,8 +511,6 @@ class AapSession(
                 log.i("nav focus: ${n.focusType}")
                 callbacks.onNavFocus(this, n)
             }
-            ControlMsg.CAR_CONNECTED_DEVICES_RESPONSE -> onCarConnectedDevices(CarConnectedDevices.parseFrom(msg.bodyBytes()))
-            ControlMsg.USER_SWITCH_REQUEST -> onUserSwitchRequest(UserSwitchRequest.parseFrom(msg.bodyBytes()))
             ControlMsg.BYEBYE_REQUEST -> {
                 val reason = runCatching { ByeByeRequest.parseFrom(msg.bodyBytes()).reason }.getOrNull()
                 log.i("head unit says bye-bye: $reason")
@@ -562,30 +531,6 @@ class AapSession(
                 synchronized(recentlySent) { recentlySent.joinToString() }.ifEmpty { "nothing logged" })
             else -> log.d("unhandled control message $msg")
         }
-    }
-
-    private fun onCarConnectedDevices(response: CarConnectedDevices) {
-        carConnectedDevicesRequestPending = false
-        val devices = response.connectedDevicesList.joinToString { "${it.deviceName}#${it.deviceId}" }.ifEmpty { "none" }
-        log.i(
-            "car connected-device list count=${response.connectedDevicesCount} final=${response.finalList} " +
-                "unsolicited=${response.unsolicited} devices=[$devices]",
-        )
-    }
-
-    private fun onUserSwitchRequest(request: UserSwitchRequest) {
-        val selected = request.selectedDevice.takeIf { request.hasSelectedDevice() }
-        val matchesCurrentPhone = selected?.deviceName == phone.deviceName
-        val status = if (matchesCurrentPhone) UserSwitchStatus.STATUS_OK else UserSwitchStatus.ERROR_INVALID_REQUEST
-        log.i(
-            "user switch request device=${selected?.deviceName ?: "missing"} id=${selected?.deviceId ?: "missing"} " +
-                "phone=${phone.deviceName} status=$status",
-        )
-        val response = UserSwitchResponse.newBuilder()
-            .setStatus(status)
-            .apply { if (selected != null) setSelectedDevice(selected) }
-            .build()
-        sendControl(ControlMsg.USER_SWITCH_RESPONSE, response)
     }
 
     private fun onVersionRequest(msg: AapMessage) {
@@ -670,6 +615,18 @@ class AapSession(
         }, 10, TimeUnit.SECONDS)
     }
 
+    /**
+     * What the head unit sent that our protos don't know (#274). A unit listing no services gets a
+     * line either way: none unknown means it waits for something from the phone instead.
+     */
+    private fun logUnknownDiscoveryFields(body: ByteArray, services: Int) {
+        // Only a log: a quirk in the walk mustn't end a session that parsed.
+        val unknown = runCatching { UnknownFields.inDiscoveryResponse(body) }
+            .getOrElse { log.w("couldn't list the discovery response's unknown fields", it); return }
+        unknown.forEach { log.i("head unit, unknown discovery field: $it") }
+        if (services == 0 && unknown.isEmpty()) log.i("head unit lists no services, and sends no unknown fields")
+    }
+
     private fun onServiceDiscovery(msg: AapMessage) {
         if (state != State.DISCOVERY) {
             fail("service discovery response in state $state", null)
@@ -684,6 +641,7 @@ class AapSession(
         }
         discovery = resp
         log.i("head unit: ${describe(resp)}")
+        logUnknownDiscoveryFields(msg.bodyBytes(), resp.channelsCount)
         if (resp.sessionConfiguration != 0) log.i("head unit UI chrome: ${UiChrome(resp.sessionConfiguration)}")
         resp.connectionConfiguration?.pingConfiguration?.let { pc ->
             if (pc.hasIntervalMs() && pc.intervalMs > 0) pingIntervalMs = pc.intervalMs.toLong().coerceIn(250, 5_000)
@@ -936,6 +894,15 @@ class AapSession(
         }
     }
 }
+
+/**
+ * Whether a frame that came in the clear after TLS is still taken: only the service discovery
+ * response, on the control channel, while the session waits for it. Some older head units (a Sony
+ * XAV, protocol 1.5) send it unencrypted though everything around it is encrypted; dropping it
+ * ends the session at the discovery timeout. Once it's in the state moves on, so a second one is dropped.
+ */
+internal fun acceptsPlaintextDiscovery(msg: AapMessage, state: AapSession.State): Boolean =
+    state == AapSession.State.DISCOVERY && msg.channel == 0 && !msg.control && msg.id == ControlMsg.SERVICE_DISCOVERY_RESPONSE
 
 /**
  * A service channel the phone opened. Subclasses implement one service (video, audio, input...).

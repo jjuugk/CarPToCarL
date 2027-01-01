@@ -219,8 +219,8 @@ class AapAudioSink(
             "AA PCM ${ch?.streamType ?: "unbound"} inputBytes=$inputBytes queuedBytes=$sentBytes " +
                 "droppedSourceBytes=$droppedBytes reason=$reason maxInputGapMs=$maxInputGapMs ptsUs=$lastPtsUs " +
                 "format=${target?.rate}/${target?.channels} started=${ch?.started} focusPaused=$focusPaused " +
-                "sent=${ch?.streamSent} written=${ch?.streamWrites} ack=${ch?.streamAcks} " +
-                "inFlight=${ch?.inFlight}/${ch?.maxUnacked} ackAgeMs=${ch?.ackAgeMs} underflows=${ch?.underflows}",
+                "sent=${ch?.streamSent} ack=${ch?.streamAcks} " +
+                "maxAckGapMs=${ch?.maxAckGapMs} ackless=${ch?.ackless} underflows=${ch?.underflows}",
         )
         maxInputGapMs = 0
     }

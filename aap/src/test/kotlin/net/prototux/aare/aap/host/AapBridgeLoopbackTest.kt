@@ -1,7 +1,6 @@
 package net.prototux.aare.aap.host
 
 import aap_protobuf.service.media.sink.message.VideoConfigurationOuterClass.VideoConfiguration
-import aap_protobuf.service.control.message.UserSwitchStatusOuterClass.UserSwitchStatus
 import net.prototux.aare.aap.SocketTransport
 import net.prototux.aare.aap.sim.HeadUnitSimulator
 import org.junit.Assert.assertEquals
@@ -123,47 +122,6 @@ class AapBridgeLoopbackTest {
         assertEquals("no close error", null, closeError)
     }
 
-    @Test
-    fun answersConnectedDeviceAndUserSwitchRequestsWithoutInventingDevices() {
-        val server = ServerSocket(0)
-        val huSocket = Socket("127.0.0.1", server.localPort)
-        val phoneSocket = server.accept()
-        server.close()
-
-        val hu = HeadUnitSimulator(SocketTransport(huSocket))
-        val running = CountDownLatch(1)
-        val host = AapSessionHost(
-            transportFactory = { SocketTransport(phoneSocket) },
-            deviceName = "loopback",
-            listener = object : AapSessionHost.Listener {
-                override fun onVideoReady(channel: net.prototux.aare.aap.channels.VideoChannel, config: VideoConfiguration) = Unit
-                override fun onRunning() = running.countDown()
-            },
-        )
-
-        assertTrue("session starts", host.start())
-        hu.start()
-        assertTrue("session runs", running.await(10, TimeUnit.SECONDS))
-
-        assertTrue("phone requests the car's device list", host.requestCarConnectedDevices())
-        assertTrue("car receives device-list request", hu.connectedDeviceRequests.poll(5, TimeUnit.SECONDS) != null)
-
-        hu.requestUserSwitch("loopback", 7)
-        val accepted = hu.userSwitchResponses.poll(5, TimeUnit.SECONDS)
-        assertTrue("user switch response", accepted != null)
-        assertEquals(UserSwitchStatus.STATUS_OK, accepted!!.status)
-        assertEquals("loopback", accepted.selectedDevice.deviceName)
-        assertEquals(7, accepted.selectedDevice.deviceId)
-
-        hu.requestUserSwitch("another phone", 8)
-        val rejected = hu.userSwitchResponses.poll(5, TimeUnit.SECONDS)
-        assertTrue("mismatched device response", rejected != null)
-        assertEquals(UserSwitchStatus.ERROR_INVALID_REQUEST, rejected!!.status)
-
-        host.stop()
-        hu.stop()
-    }
-
     private fun contains(haystack: ByteArray, needle: ByteArray): Boolean {
         if (needle.isEmpty() || needle.size > haystack.size) return false
         outer@ for (start in 0..haystack.size - needle.size) {
@@ -171,56 +129,5 @@ class AapBridgeLoopbackTest {
             return true
         }
         return false
-    }
-
-    @Test
-    fun videoRecoversAfterAnAckWindowStallsAndReturnsToPacing() {
-        val server = ServerSocket(0)
-        val huSocket = Socket("127.0.0.1", server.localPort)
-        val phoneSocket = server.accept()
-        server.close()
-        val hu = HeadUnitSimulator(SocketTransport(huSocket), maxUnacked = 2)
-        val focused = CountDownLatch(1)
-        val host = AapSessionHost(
-            transportFactory = { SocketTransport(phoneSocket) },
-            deviceName = "loopback",
-            listener = object : AapSessionHost.Listener {
-                override fun onVideoReady(channel: net.prototux.aare.aap.channels.VideoChannel, config: VideoConfiguration) {
-                    channel.ackStallMs = 100
-                    channel.sendCodecConfig(sps + pps, 0, sps.size + pps.size)
-                }
-                override fun onVideoFocus(projected: Boolean) {
-                    if (projected) focused.countDown()
-                }
-            },
-        )
-        try {
-            assertTrue(host.start())
-            hu.start()
-            assertTrue(focused.await(10, TimeUnit.SECONDS))
-            val ch = host.video!!
-            val bridge = AapFrameBridge(ch)
-            bridge.seedCsd(sps + pps)
-            hu.ackVideo = false
-            repeat(4) { bridge.feed(keyFrame, it * 33_333L, true, false) }
-            val sent = ch.streamSent
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (ch.streamSent <= sent && System.nanoTime() < deadline) {
-                Thread.sleep(20)
-                bridge.feed(keyFrame, 200_000, true, false)
-            }
-            assertTrue("stalled window resumes sending", ch.streamSent > sent)
-            assertTrue("recovery enters ackless mode", ch.ackless)
-            hu.ackVideo = true
-            val ackDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
-            while (ch.ackless && System.nanoTime() < ackDeadline) {
-                bridge.feed(keyFrame, 300_000, true, false)
-                Thread.sleep(20)
-            }
-            assertTrue("ACK restores pacing", !ch.ackless)
-        } finally {
-            host.stop()
-            hu.stop()
-        }
     }
 }

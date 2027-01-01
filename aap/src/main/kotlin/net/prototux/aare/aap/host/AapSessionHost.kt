@@ -58,14 +58,6 @@ class AapSessionHost(
     private val pins: PinStore? = null,
     /** Identity of this head unit in [pins]; required when [pins] is set. */
     private val peerKey: String? = null,
-    /**
-     * 视频 START 的时机（默认开=先申请投影，收到车机 PROJECTED 通知或 1 秒兜底后再 START）。
-     *
-     * 打开后改为「先申请投影、收到车机 PROJECTED 通知（或 1 秒兜底）再 START」，
-     * 用来验证奥迪 3874 是否在 START 那一刻（HMI 还在 NATIVE）跳过了解码器分配。
-     * 只影响主屏视频通道，仪表通道与音频/输入全不受影响。
-     */
-    private val startAfterFocus: Boolean = false,
 ) {
     init {
         require(pins == null || peerKey != null) { "peerKey is required with pins" }
@@ -155,8 +147,6 @@ class AapSessionHost(
             false
         }
 
-    /** Requests the car's known-device list; useful for diagnosing its phone-switch handshake. */
-    fun requestCarConnectedDevices(): Boolean = session?.requestCarConnectedDevices() == true
     private val audio = CopyOnWriteArrayList<AudioChannel>()
     private val started = AtomicBoolean(false)
 
@@ -238,7 +228,7 @@ class AapSessionHost(
                             0 ->
                                 if (video == null) {
                                     val l = VideoListener(cluster = false)
-                                    VideoChannel(s, l, startAfterFocus = startAfterFocus).also {
+                                    VideoChannel(s, l).also {
                                         l.channel = it
                                         video = it
                                     }
