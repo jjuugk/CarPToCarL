@@ -128,10 +128,11 @@ internal class AaCodecPipeline(
     }
 
     private fun startEncoder() {
+        val targetBps = targetBitrate(width, height)
         val format =
             MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, (width.toLong() * height * fps / 8).coerceIn(2_000_000, 8_000_000).toInt())
+                setInteger(MediaFormat.KEY_BIT_RATE, targetBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
@@ -139,15 +140,43 @@ internal class AaCodecPipeline(
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
         val codec = selectCodec(format, true)
+        // 码率与引擎帧率解耦，且不随黑边/静态画面被 VBR 压到 1 Mbps 以下：
+        // 优先 CBR 打满目标码率，保证任何源帧率下文字/UI 细节都清晰；
+        // 设备不支持 CBR 时退回 VBR，但目标码率仍固定。
+        val bitrateMode =
+            runCatching {
+                val caps =
+                    codec.codecInfo
+                        .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                        .encoderCapabilities
+                if (caps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)) {
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                } else {
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                }
+            }.getOrDefault(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+        format.setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
+        var effectiveMode = bitrateMode
+        try {
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (e: Exception) {
+            if (bitrateMode != MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) throw e
+            // 少数芯片声明支持 CBR 却拒绝该码率配置：退回 VBR，保持目标码率不变，不能因此黑屏。
+            log("AA encoder CBR configure failed (${e.message}); falling back to VBR")
+            effectiveMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            format.setInteger(MediaFormat.KEY_BITRATE_MODE, effectiveMode)
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
         encoder = codec
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val surface = codec.createInputSurface()
         encoderSurface = surface
         gl = CodecGl(surface, width, height, content)
         codec.start()
         log(
             "AA encoder=${codec.name} hardware=${codec.codecInfo.isHardwareAccelerated} " +
-                "Baseline ${width}x$height@$fps B=0 mode=${if (testPattern) "test" else "transcode"}" +
+                "Baseline ${width}x$height@$fps B=0 bitrate=$targetBps " +
+                "rateMode=${if (effectiveMode == MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) "CBR" else "VBR"} " +
+                "mode=${if (testPattern) "test" else "transcode"}" +
                 (content?.let { " content=${it.left},${it.top}+${it.width()}x${it.height()}" } ?: " content=full"),
         )
     }
@@ -329,6 +358,13 @@ internal class AaCodecPipeline(
     }
 
     companion object {
+        /**
+         * 目标码率只由画布面积决定，**不含 fps**：引擎输出 15/30/60 帧时画质预算不变。
+         * 上限 8 Mbps 对齐 H.264 Baseline Level 4.2 的 VCL 上限，不会超出车机解码能力。
+         */
+        internal fun targetBitrate(width: Int, height: Int): Int =
+            (width.toLong() * height * 4).coerceIn(2_000_000L, 8_000_000L).toInt()
+
         internal fun levelFor(
             width: Int,
             height: Int,
