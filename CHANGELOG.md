@@ -17,6 +17,18 @@
 
 ---
 
+### 1.3.30 —— 2027-01-01（同步上游 AARE 协议核，扩展可连接车机）
+
+- **AA 协议核全量对齐上游 `prototux/AARE` main（`9a82bb05`）**：`aap/` 协议核（不含 `host/` 接入层）22 个 Kotlin 文件与上游保持一致，并合入 28 个上游核单测；仅保留 `AapSession.kt` 的 Kotlin 2.0.21 编译器适配（4 处全限定 protobuf 引用改 import 短名，等价改写、不改协议行为）。本项目只在画面/声音/触摸/按键映射宿主接入层做适配，协议核行为不再本地定制。
+- **上游带来的车机兼容扩展**：
+  - `AapSession`：TLS 建立后仍接受明文 `ServiceDiscoveryResponse`（AA 1.5 / Sony XAV 一类），新增未知发现字段日志（配合 `UnknownFields.kt`），便于排查「车机不列服务」；
+  - `MediaChannels`：新增 `checkAckStall()` / `giveUpOnAcks()`（ACK 窗口停滞时不再永久停等）、`startOnFocus`（先拿投影焦点再 START）、`assumeProjectedIfUnanswered()` 兜底与 `onVideoFocusMessage` 回调；
+  - `WirelessBootstrap`：新增 `sessionConnected()` / `setupRestarted`，识别车机在 TCP 未就绪时重启 WPP 握手，并脱敏 MAC/SSID 日志；
+  - `PinStore` / `ProtocolTrace`：新增 MAC、USB 序列号脱敏；另并入 `pcm/Pcm`、`pcm/PacedPcmQueue`、`wireless/SdpThrottle` 等上游新增文件。
+- **宿主层适配（协议核零改动）**：`AapSessionHost` 透传上游 `VideoChannel.startOnFocus = true`，主屏视频先申请投影焦点、收到 PROJECTED 再 START（1 秒后 `assumeProjectedIfUnanswered()` 兜底），恢复与 1.3.29 一致的起步时序，规避奥迪 MIB3H 等车机在 START 早于 HMI 进入投影态时弹提示窗口；移除核内既有本地行为/诊断定制（`startAfterFocus`、`AcklessRecovery`、`awaitKeyFrame`、设备列表/UserSwitch 应答、TLS 与帧解析诊断元数据），同步清理 `start_after_focus` 实验开关及设置项，诊断改用上游 `report()` 与宿主帧计数。
+- **画面行为边界**：取画、居中 1:1 摆位、重编码与 Annex-B 逐字节投递未变；START 时序与 ACK 停滞恢复改由上游语义驱动。1.3.31 曾尝试的 CBR 恒定码率因实测画面无改善已回滚，重编码配置与 1.3.29 一致。
+- **本次发布验证**：JDK 17 / Gradle 8.10.2 下合规守卫、`testReleaseUnitTest`、`lintVitalRelease`、`assembleRelease` 与 `:aap:test`、`app:testDebugUnitTest` 均通过；`versionCode=10330`，签名 SHA-256 `8e5b727f…eef2bd` 与 1.3.29 一致，可直接覆盖升级。新增车型的实车回归仍待用户确认。
+
 ### 1.3.29 —— 2026-12-28（设备名真机化、蓝牙常连开关、奥迪 PPC 起步门控）
 
 - **协议自报设备名改为手机蓝牙名**：`DeviceIdentity.deviceNameOr(context, override)` 统一取手机蓝牙名；`Iap2SenderSession` 的 `0x4E09`、`BtSession`、`VirtualIap2Link`、`AirPlayClient.buildSessionSetupBody()` 的 `name` 均改为真机名；保留 `model="iPhone14,2"` / `osName="iPhone OS"` 以维持 iAP2/AirPlay 画像；体检文案与协议对照文档同步。
