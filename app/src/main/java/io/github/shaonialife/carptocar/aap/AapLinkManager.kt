@@ -505,6 +505,9 @@ object AapLinkManager {
                 log = aapLog,
                 pins = trustPins,
                 peerKey = if (trustPins != null) AapHeadUnitTrust.PEER_KEY else null,
+                // 先等车机交出投影焦点再发 video START（上游 startOnFocus + 1 秒兜底），
+                // 与主屏画面接入时序保持一致，避免 START 早于车机 HMI 进入投影态时弹提示窗口。
+                startVideoOnFocus = true,
                 listener =
                     HostListener(
                         onVideoReady = ::attachSourceIfNeeded,

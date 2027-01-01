@@ -28,6 +28,7 @@ import net.prototux.aare.aap.channels.SensorChannel
 import net.prototux.aare.aap.channels.VideoChannel
 import net.prototux.aare.aap.channels.WifiProjectionChannel
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -58,6 +59,13 @@ class AapSessionHost(
     private val pins: PinStore? = null,
     /** Identity of this head unit in [pins]; required when [pins] is set. */
     private val peerKey: String? = null,
+    /**
+     * 主屏视频是否等车机交出投影焦点后再 START（透传上游 `VideoChannel.startOnFocus`，默认关）。
+     *
+     * 这只启用协议核已有的公开选项，不改核行为；宿主在发出焦点申请后 1 秒用上游
+     * `assumeProjectedIfUnanswered()` 兜底，避免车机不回焦点时画面卡住。
+     */
+    private val startVideoOnFocus: Boolean = false,
 ) {
     init {
         require(pins == null || peerKey != null) { "peerKey is required with pins" }
@@ -228,7 +236,7 @@ class AapSessionHost(
                             0 ->
                                 if (video == null) {
                                     val l = VideoListener(cluster = false)
-                                    VideoChannel(s, l).also {
+                                    VideoChannel(s, l, startOnFocus = startVideoOnFocus).also {
                                         l.channel = it
                                         video = it
                                     }
@@ -311,7 +319,20 @@ class AapSessionHost(
         override fun onVideoStart(
             index: Int,
             config: VideoConfiguration,
-        ) = if (cluster) listener.onClusterVideoReady(channel, config) else listener.onVideoReady(channel, config)
+        ) {
+            if (cluster) {
+                listener.onClusterVideoReady(channel, config)
+            } else {
+                listener.onVideoReady(channel, config)
+                if (startVideoOnFocus) {
+                    val ch = channel
+                    // 车机不回投影焦点时的 1 秒兜底；车机先回焦点则上游 setFocus 先赢，此处空操作。
+                    session?.schedule({
+                        if (video === ch) ch.assumeProjectedIfUnanswered()
+                    }, 1000, TimeUnit.MILLISECONDS)
+                }
+            }
+        }
 
         override fun onVideoFocus(projected: Boolean) {
             if (!cluster) listener.onVideoFocus(projected)
