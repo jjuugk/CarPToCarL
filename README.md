@@ -81,7 +81,7 @@ AA（Android Auto / AAP）这条链路的实现**参考了下列公开项目**�
 | --- | --- | --- |
 | [prototux/AARE](https://github.com/prototux/AARE)（v1.6.0） | GPL-3.0-or-later | **唯一实际编入 APK 的第三方协议实现**：`aap/` module 内的 AAP 协议核（Kotlin 协议栈 + protobuf 生成类）。`FocusRetry` 移植自其 v1.4.0，音频队列常量借鉴其 backlog 策略。完整版权与许可见 [NOTICE](NOTICE) §7。 |
 | [opencardev/aasdk](https://github.com/opencardev/aasdk) / [openauto](https://github.com/opencardev/openauto) | GPL-3.0-or-later | AAP 的 protobuf 定义由 AARE 从 aasdk 引入（`protobuf/`）；单测里的车机模拟器参考 aasdk/openauto 的握手时序。本仓**没有**直接使用其 C++ 代码。 |
-| [Nitsuya/AADisplay](https://github.com/Nitsuya/AADisplay) 与 [Stashboy/AADisplay](https://github.com/Stashboy/AADisplay) | GPL-3.0 | 参考其在真实奥迪 MIB3 上验证的触控坐标域、视频档位 `preferred` 顺序、投影服务/通道编排与 iAP2 时序结论；仅借鉴设计与实测结论，**未复制其代码**。 |
+| [Nitsuya/AADisplay](https://github.com/Nitsuya/AADisplay) 与 [Stashboy/AADisplay](https://github.com/Stashboy/AAPwned) | GPL-3.0 | 参考其在真实奥迪 MIB3 上验证的触控坐标域、视频档位 `preferred` 顺序、投影服务/通道编排与 iAP2 时序结论；仅借鉴设计与实测结论，**未复制其代码**。 |
 | [iscle/android-auto-certificates](https://github.com/iscle/android-auto-certificates) | 证书数据集合 | AA 证书**数据来源**：仅由用户在设置里主动点击下载，校验 Google Automotive Link CA 指纹、签名、有效期与私钥匹配后才保存；**不含协议代码，也不随 APK 预置**。 |
 | Google Desktop Head Unit（DHU） | 官方验证工具 | 只用于协议联调和日志取证，不是代码来源。 |
 
