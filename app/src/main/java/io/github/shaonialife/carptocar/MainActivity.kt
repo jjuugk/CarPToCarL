@@ -1630,6 +1630,7 @@ class MainActivity : AppCompatActivity() {
             }
             // 保存/清除都直接影响「启动连接」门禁，立刻同步提示行与按钮状态
             refreshMacGate()
+            if (result != null) refreshPreflight()
         }
 
         // 测试台直连（2026-11-11）：把 PC 上跑的 tools/mock/mock_carplay_sink.py 当成
